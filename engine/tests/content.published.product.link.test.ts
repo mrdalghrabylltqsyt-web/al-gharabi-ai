@@ -82,6 +82,16 @@ async function login(): Promise<Record<string, string>> {
   return { 'Content-Type': 'application/json', Authorization: `Bearer ${body.token}` };
 }
 function readState(): any { return JSON.parse(readFileSync(join(stateDir, '.gharabi-state.json'), 'utf8')); }
+/** الكتابة على القرص مؤجّلة؛ ننتظر ظهور الأثر بدل قراءة لحظية تسبق الحفظ (كانت تتذبذب في CI). */
+async function waitForState<T>(read: () => T | undefined, timeoutMs = 5000): Promise<T | undefined> {
+  const deadline = Date.now() + timeoutMs;
+  let last: T | undefined;
+  while (Date.now() < deadline) {
+    try { last = read(); if (last) return last; } catch { /* الملف قيد الكتابة */ }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return last;
+}
 
 async function main(): Promise<void> {
   if (!existsSync(tsxCli)) { console.error('tsx CLI غير موجود — شغّل npm install أولاً.'); process.exit(1); }
@@ -126,7 +136,7 @@ async function main(): Promise<void> {
     check('الربط نجح', patch.success === true, JSON.stringify(patch).slice(0, 200));
     check('الحالة بقيت published (لم تُصبح edited)', patch.post?.status === 'published', String(patch.post?.status));
     check('معرّف المنتج محفوظ على المنشور', patch.post?.productId === PRODUCT_ID, String(patch.post?.productId));
-    const rec1 = (readState().workspace.publishRecords || []).find((r: any) => String(r.postId) === postId);
+    const rec1 = await waitForState(() => (readState().workspace.publishRecords || []).find((r: any) => String(r.postId) === postId));
     check('سجل النشر المرتبط حُدِّث بالمنتج', rec1?.productId === PRODUCT_ID, JSON.stringify(rec1?.productId));
 
     group('3) محاولة تغيير حالة منشور منشور تُرفض (منع نشر مزدوج)');
