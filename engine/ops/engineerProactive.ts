@@ -251,7 +251,42 @@ export function buildForecasts(f: ForecastInput): Forecast[] {
 // -----------------------------------------------------------------------------
 // نظافة التنبيهات
 // -----------------------------------------------------------------------------
-export interface HygieneNotification { id: string; read?: boolean; severity?: string; type?: string; title?: string; createdAt?: string; userId?: string | null }
+export interface HygieneNotification { id: string; read?: boolean; severity?: string; type?: string; title?: string; createdAt?: string; userId?: string | null; dedupeKey?: string | null }
+
+/**
+ * المنصة المقصودة في تنبيه إعادة الربط: من `dedupeKey` الصريح، أو نوع خاص
+ * (`youtube_reauth_needed`)، أو عنوان النوع العام (`platform_reauth_needed`) —
+ * النوع العام وحده لا يحمل اسم المنصة. يُرجع null حين لا دليل، فلا تخمين.
+ */
+export function reauthPlatformOf(n: { type?: string; title?: string; dedupeKey?: string | null }): string | null {
+  const d = String(n.dedupeKey || '').trim();
+  const fromKey = /^reauth:([a-z_]+)$/.exec(d);
+  if (fromKey) return fromKey[1];
+  const type = String(n.type || '');
+  const specific = /^([a-z_]+)_reauth_needed$/.exec(type);
+  if (specific && specific[1] !== 'platform') return specific[1];
+  if (type === 'platform_reauth_needed') {
+    const title = String(n.title || '');
+    const known: [string, RegExp][] = [
+      ['youtube', /youtube|يوتيوب/i], ['facebook', /facebook|فيسبوك/i], ['instagram', /instagram|إنستغرام|انستغرام/i],
+      ['threads', /threads|ثريدز/i], ['tiktok', /tiktok|تيك\s*توك/i], ['telegram', /telegram|تيليجرام|تلغرام/i],
+      ['whatsapp', /whatsapp|واتساب/i], ['google_business', /google business|google_business|نشاطي التجاري/i],
+    ];
+    return known.find(([, re]) => re.test(title))?.[0] || null;
+  }
+  return null;
+}
+
+/** مفتاح التكرار الحقيقي: حالة إعادة الربط أولاً، ثم dedupeKey الصريح، ثم النوع+العنوان. */
+export function notificationFamilyKey(n: HygieneNotification): string {
+  const platform = reauthPlatformOf(n);
+  if (platform) return `reauth:${platform}`;
+  const d = String(n.dedupeKey || '').trim();
+  if (!d) return `${n.type || ''}|${String(n.title || '').trim()}`;
+  const esc = /^owner_escalation:[^:]+:(.+)$/.exec(d);
+  if (esc) return `owner_escalation|${esc[1]}`;
+  return `${n.type || ''}|${d}`;
+}
 
 /**
  * ما يُعلَّم مقروءاً (لا يُحذف شيء): معلوماتي أقدم من 7 أيام، تحذير أقدم من 21 يوماً، والمكرر
@@ -277,7 +312,7 @@ export function notificationHygiene(
   const unread = rows.filter((n) => n && !n.read && (!n.userId || n.userId === 'owner'))
     .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   for (const n of unread) {
-    const key = `${n.type || ''}|${String(n.title || '').trim()}`;
+    const key = notificationFamilyKey(n);
     if (n.severity === 'critical') {
       if (cleared$(n)) { ids.add(n.id); clearedIds.push(n.id); cleared += 1; continue; }
       if (seenCritical.has(key)) { ids.add(n.id); duplicates += 1; } else seenCritical.add(key);

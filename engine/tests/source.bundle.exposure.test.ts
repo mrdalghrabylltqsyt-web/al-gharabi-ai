@@ -151,6 +151,10 @@ async function run(): Promise<void> {
     check('control: SPA fallback still served 200', spa.status === 200, `status=${spa.status}`);
     const unknownApi = await statusOf(`${BASE}/api/definitely-not-a-route`);
     check('control: unknown /api still JSON 404', unknownApi.status === 404, `status=${unknownApi.status}`);
+    // ملف شاشة مفقود (بصمة نسخة سابقة) يجب أن يفشل 404 صريحاً، لا أن يُخدَم index.html
+    // بحالة 200 (فيقرأ المتصفح HTML مكان JavaScript ويرفع TypeError غامضاً).
+    const missingAsset = await statusOf(`${BASE}/assets/definitely-missing-${Date.now()}.js`);
+    check('★ missing asset => 404 not SPA HTML', missingAsset.status === 404 && !/text\/html/i.test(missingAsset.contentType), `status=${missingAsset.status} type=${missingAsset.contentType}`);
     // لا حجب زائد: أصل واجهة حقيقي (JS) يجب أن يعمل.
     const assetsDir = path.join(process.cwd(), 'dist', 'assets');
     const firstJs = existsSync(assetsDir) ? readdirSync(assetsDir).find((f) => f.endsWith('.js')) : undefined;

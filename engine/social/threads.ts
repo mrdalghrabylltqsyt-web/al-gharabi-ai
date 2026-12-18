@@ -207,10 +207,10 @@ function classifyThreadsProviderError(message: string, providerCode: number | nu
   return 'CLIENT_ERROR';
 }
 
-/** جسم تجديد الرمز الطويل: grant_type=th_exchange_token بلا client_secret (وثيقة Threads). */
+/** جسم تجديد الرمز الطويل: grant_type=th_refresh_token (وثيقة Threads؛ th_exchange_token للتبادل لا للتجديد). */
 export function buildThreadsRefreshBody(accessToken: string): URLSearchParams {
   const body = new URLSearchParams();
-  body.set('grant_type', 'th_exchange_token');
+  body.set('grant_type', 'th_refresh_token');
   body.set('access_token', accessToken);
   return body;
 }
@@ -306,15 +306,14 @@ export class ThreadsClient {
   }
 
   /**
-   * يجدّد الرمز الطويل عبر GET /refresh_access_token?grant_type=th_exchange_token.
+   * يجدّد الرمز الطويل عبر GET /refresh_access_token?grant_type=th_refresh_token.
    * لا رمز بلا `access_token` حقيقي في الاستجابة (لا نجاح وهمي).
    */
   async refreshLongLivedToken(accessToken: string): Promise<ThreadsResult<{ accessToken: string; expiresIn?: number }>> {
     if (!accessToken) return { ok: false, data: null, error: 'رمز الوصول مطلوب للتجديد.' };
     try {
       const u = new URL(threadsGraphUrl('/refresh_access_token', this.baseUrl));
-      u.searchParams.set('grant_type', 'th_exchange_token');
-      u.searchParams.set('access_token', accessToken);
+      u.search = buildThreadsRefreshBody(accessToken).toString();
       const res = await this.fetchImpl(u.toString(), { method: 'GET' });
       const data = await res.json().catch(() => null);
       const parsed = parseThreadsRefreshResponse(data);

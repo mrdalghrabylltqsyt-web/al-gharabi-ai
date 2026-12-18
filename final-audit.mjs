@@ -2932,11 +2932,11 @@ add('phase6-safe-timer-test-present',
 
 // ---- Phase 7: frontend bundle splitting ----
 add('phase7-heavy-views-lazy',
-  app.includes('lazy(') && app.includes('<Suspense') &&
-  app.includes("lazy(() => import('./components/agent/CentralBrainView')") &&
-  app.includes("lazy(() => import('./components/system/CloudBackupView')") &&
-  app.includes("lazy(() => import('./components/agent/YouTubeOperationsView')"),
-  'Phase 7: اللوحات الثقيلة (العقل/الوكيل/النسخ السحابي) تُحمَّل عند الطلب عبر lazy+Suspense');
+  app.includes('lazyView(') && app.includes('<Suspense') &&
+  app.includes("lazyView(() => import('./components/agent/CentralBrainView')") &&
+  app.includes("lazyView(() => import('./components/system/CloudBackupView')") &&
+  app.includes("lazyView(() => import('./components/agent/YouTubeOperationsView')"),
+  'Phase 7: اللوحات الثقيلة (العقل/الوكيل/النسخ السحابي) تُحمَّل عند الطلب عبر lazyView+Suspense');
 add('phase7-kept-views-static',
   app.includes("import { DashboardView } from './components/dashboard/DashboardView'") &&
   app.includes("import { LoginView } from './components/auth/LoginView'") &&
@@ -3982,7 +3982,7 @@ add('watcher-advisory-not-authority',
   // 6) مكوّنات ERP القديمة lazy (code splitting) لا استيراداً ثابتاً.
   const legacyNames = ['ExecutiveCommandView', 'BusinessSuiteView', 'FinanceView', 'InventoryView', 'ReportsView', 'OperationsView'];
   add('app-legacy-erp-lazy',
-    legacyNames.every((n) => new RegExp(`const ${n} = lazy\\(\\(\\) => import\\('\\./components/`).test(app) && !new RegExp(`import \\{ ${n} \\}`).test(app)) &&
+    legacyNames.every((n) => new RegExp(`const ${n} = (?:lazy|lazyView)\\(\\(\\) => import\\('\\./components/`).test(app) && !new RegExp(`import \\{ ${n} \\}`).test(app)) &&
     app.includes("case 'finance': return <FinanceView />"),
     'مكوّنات ERP القديمة تُحمَّل عند الطلب (لا تثقل الحزمة) مع بقاء حالات التنقّل');
 
@@ -4250,8 +4250,9 @@ add('watcher-advisory-not-authority',
     threadsModule.includes('async exchangeLongLived(') &&
     threadsModule.includes('async refreshLongLivedToken(') &&
     threadsModule.includes('export function buildThreadsRefreshBody') &&
-    threadsModule.includes("body.set('grant_type', 'th_exchange_token')"),
-    'Threads يملك دورة حياة الرمز كاملة: تبادل + إطالة (th_exchange_token) + تجديد');
+    threadsModule.includes("body.set('grant_type', 'th_refresh_token')") &&
+    threadsModule.includes("u.searchParams.set('grant_type', 'th_exchange_token')"),
+    'Threads يملك دورة حياة الرمز كاملة: تبادل/إطالة (th_exchange_token) + تجديد (th_refresh_token)');
   add('threads-token-refresh-wired',
     server.includes('async function ensureThreadsAccessToken') &&
     server.includes('async function withThreadsToken') &&

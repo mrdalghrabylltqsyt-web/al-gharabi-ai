@@ -125,7 +125,7 @@ group('F) App.tsx: مكوّنات ERP القديمة lazy (لا استيراد �
   const legacy = ['ExecutiveCommandView', 'BusinessSuiteView', 'FinanceView', 'InventoryView', 'ReportsView', 'OperationsView'];
   for (const name of legacy) {
     const staticImport = new RegExp(`import \\{ ${name} \\}`);
-    const lazyImport = new RegExp(`const ${name} = lazy\\(\\(\\) => import\\('\\./components/`);
+    const lazyImport = new RegExp(`const ${name} = (?:lazy|lazyView)\\(\\(\\) => import\\('\\./components/`);
     check(`${name} lazy لا ثابت`, !staticImport.test(src) && lazyImport.test(src));
   }
   check('الحالات في switch باقية (لا كسر تنقّل)', src.includes("case 'finance': return <FinanceView />") && src.includes("case 'inventory': return <InventoryView />"));

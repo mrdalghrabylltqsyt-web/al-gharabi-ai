@@ -6,7 +6,7 @@
  * إعادة تحميل الصفحة مرة واحدة لتأخذ النسخة الجديدة — بحارس زمني كي لا تدخل حلقة إعادة تحميل إن كان
  * الملف مفقوداً فعلاً في النسخة الجديدة (حينها يُبلَّغ المهندس كالعادة).
  */
-const STALE_CHUNK_RE = /dynamically imported module|Importing a module script failed|ChunkLoadError|Loading chunk [\w-]+ failed|Unable to preload CSS|module script.*MIME type/i;
+const STALE_CHUNK_RE = /dynamically imported module|Importing a module script failed|Failed to load module script|ChunkLoadError|Loading chunk [\w-]+ failed|Unable to preload CSS|module script.*MIME type/i;
 const RELOAD_KEY = 'gharabi_stale_chunk_reload_at';
 const RELOAD_GUARD_MS = 60_000;
 

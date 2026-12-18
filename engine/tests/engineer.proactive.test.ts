@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { classifyFailure } from '../ops/defectLedger';
-import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, type ForecastInput } from '../ops/engineerProactive';
+import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, reauthPlatformOf, notificationFamilyKey, type ForecastInput } from '../ops/engineerProactive';
 
 const read = (p: string) => readFileSync(join(process.cwd(), p), 'utf8');
 let passed = 0; const failures: string[] = [];
@@ -93,6 +93,33 @@ check('★ الحرج المكرر: الأقدم يُعلَّم مقروءاً',
 check('★ تحذير زال سببه يُغلق قبل عمره', hc.ids.includes('k4'));
 check('★ بلا تحقق حي: لا يُغلق أي حرج متفرد', !notificationHygiene(crit, NOW).ids.includes('k1'));
 check('★ تحقق يرمي ⇒ يبقى الحرج', !notificationHygiene(crit, NOW, () => { throw new Error('x'); }).ids.includes('k1'));
+
+// إشعارا إعادة الربط لنفس المنصة يُكتبان من مسارين (youtube_* وplatform_*): dedupeKey يجمعهما.
+const reauthFamily = [
+  { id: 'ra1', severity: 'critical', type: 'youtube_reauth_needed', title: 'إعادة ربط YouTube مطلوبة', dedupeKey: 'reauth:youtube', createdAt: new Date(NOW - day).toISOString() },
+  { id: 'ra2', severity: 'critical', type: 'platform_reauth_needed', title: 'انقطاع ربط يوتيوب', dedupeKey: 'reauth:youtube', createdAt: new Date(NOW - 2 * day).toISOString() },
+  { id: 'ra3', severity: 'critical', type: 'platform_reauth_needed', title: 'تنبيه قديم بلا مفتاح', createdAt: new Date(NOW - 3 * day).toISOString() },
+];
+const hra = notificationHygiene(reauthFamily, NOW);
+check('★ إشعارا إعادة الربط لنفس المنصة = تكرار واحد (dedupeKey)', hra.ids.includes('ra2') && !hra.ids.includes('ra1') && hra.duplicates === 1);
+check('★ تنبيه إعادة ربط قديم بلا منصة في عنوانه لا يُخمَّن', !hra.ids.includes('ra3'));
+
+// تصعيدان لنفس العطل بكودَي حاجة مختلفين ليسا حالتين: المفتاح يُجرَّد من الكود.
+const sameIncident = [
+  { id: 'e1', severity: 'critical', type: 'engineer_escalation', title: 'المهندس المشرف يحتاجك: تعذّر تجديد رمز يوتيوب', dedupeKey: 'owner_escalation:platform_token_expired:defect:abc', createdAt: new Date(NOW - H).toISOString() },
+  { id: 'e2', severity: 'critical', type: 'engineer_escalation', title: 'المهندس المشرف يحتاجك: تعذّر تجديد رمز يوتيوب', dedupeKey: 'owner_escalation:platform_settings:defect:abc', createdAt: new Date(NOW - 2 * H).toISOString() },
+];
+const hsi = notificationHygiene(sameIncident, NOW);
+check('★ تصعيدان لنفس العطل بكودين مختلفين = تكرار واحد', hsi.ids.includes('e2') && !hsi.ids.includes('e1'));
+
+// كل نوع إعادة ربط يزول بالدليل الحي نفسه، وليس بعضها فقط.
+check('★ إشعار إعادة ربط أي منصة يزول عند connected+providerVerified', server.includes('const reauthPlatform = reauthPlatformOf(n)') && server.includes('c?.status === "connected" && c?.providerVerified === true'));
+check('★ النوع العام platform_reauth_needed تُستخرج منه المنصة من العنوان', reauthPlatformOf({ type: 'platform_reauth_needed', title: 'إعادة ربط YouTube مطلوبة' }) === 'youtube');
+check('★ لا تخمين منصة بلا دليل', reauthPlatformOf({ type: 'platform_reauth_needed', title: 'إعادة ربط مطلوبة' }) === null);
+check('★ مفتاح عائلة إعادة الربط واحد من المسارين', notificationFamilyKey({ id: 'ra-x', type: 'youtube_reauth_needed', title: 'إعادة ربط YouTube مطلوبة' }) === notificationFamilyKey({ id: 'ra-y', type: 'platform_reauth_needed', title: 'إعادة ربط يوتيوب مطلوبة' }));
+check('★ فشل مراقبة يوتيوب يزول عند دورة سليمة', server.includes('case "youtube_watcher_failure"') && server.includes('watcherState.consecutiveErrors || 0) === 0'));
+check('★ إنذار حصة يوتيوب يزول عند عودة الحصة', server.includes('case "youtube_quota_warning"') && server.includes('!q.thresholdReached && !q.exhausted'));
+
 
 // 7) التوصيل
 check('★ جولة فحص كل 10 دقائق + فحص ما بعد النشر', server.includes('void runProbeRound("deploy")') && server.includes('PROACTIVE_POLICY.probeIntervalMs'));

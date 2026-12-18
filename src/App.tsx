@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, lazy, Suspense } from 'react';
+import React, { useState, Suspense } from 'react';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
+import { lazyView } from './utils/lazyView';
 import { AppProvider, useApp } from './context/AppContext';
 import { Header } from './components/common/Header';
 import { Sidebar } from './components/common/Sidebar';
@@ -31,27 +32,27 @@ import { CheckCircle2, ShieldCheck } from 'lucide-react';
 // تحسين الأداء (Phase 7): لوحات العقل/الوكيل الثقيلة تُحمَّل عند الطلب فقط (code
 // splitting)، فلا يدفع مستخدم شاشة الدخول/اللوحة ثمن تحميلها في الحزمة الأولية.
 // تُبقى الحالات في switch كما هي، فيستمر كل فحص عقد (App.tsx يحتوي 'case ...') بالنجاح.
-const CentralAgentView = lazy(() => import('./components/agent/CentralAgentView').then((m) => ({ default: m.CentralAgentView })));
-const CentralAgentConsole = lazy(() => import('./components/agent/CentralAgentConsole').then((m) => ({ default: m.CentralAgentConsole })));
-const YouTubeOperationsView = lazy(() => import('./components/agent/YouTubeOperationsView').then((m) => ({ default: m.YouTubeOperationsView })));
-const CommercialBrainKillSwitch = lazy(() => import('./components/agent/CommercialBrainKillSwitch').then((m) => ({ default: m.CommercialBrainKillSwitch })));
-const CommercialInbox = lazy(() => import('./components/agent/CommercialInbox').then((m) => ({ default: m.CommercialInbox })));
-const BrainCommandView = lazy(() => import('./components/agent/BrainCommandView').then((m) => ({ default: m.BrainCommandView })));
-const CentralBrainView = lazy(() => import('./components/agent/CentralBrainView').then((m) => ({ default: m.CentralBrainView })));
-const MarketingAgentView = lazy(() => import('./components/agent/MarketingAgentView').then((m) => ({ default: m.MarketingAgentView })));
-const CloudBackupView = lazy(() => import('./components/system/CloudBackupView').then((m) => ({ default: m.CloudBackupView })));
-const LiveBrainRoom = lazy(() => import('./components/live/LiveBrainRoom').then((m) => ({ default: m.LiveBrainRoom })));
+const CentralAgentView = lazyView(() => import('./components/agent/CentralAgentView').then((m) => ({ default: m.CentralAgentView })));
+const CentralAgentConsole = lazyView(() => import('./components/agent/CentralAgentConsole').then((m) => ({ default: m.CentralAgentConsole })));
+const YouTubeOperationsView = lazyView(() => import('./components/agent/YouTubeOperationsView').then((m) => ({ default: m.YouTubeOperationsView })));
+const CommercialBrainKillSwitch = lazyView(() => import('./components/agent/CommercialBrainKillSwitch').then((m) => ({ default: m.CommercialBrainKillSwitch })));
+const CommercialInbox = lazyView(() => import('./components/agent/CommercialInbox').then((m) => ({ default: m.CommercialInbox })));
+const BrainCommandView = lazyView(() => import('./components/agent/BrainCommandView').then((m) => ({ default: m.BrainCommandView })));
+const CentralBrainView = lazyView(() => import('./components/agent/CentralBrainView').then((m) => ({ default: m.CentralBrainView })));
+const MarketingAgentView = lazyView(() => import('./components/agent/MarketingAgentView').then((m) => ({ default: m.MarketingAgentView })));
+const CloudBackupView = lazyView(() => import('./components/system/CloudBackupView').then((m) => ({ default: m.CloudBackupView })));
+const LiveBrainRoom = lazyView(() => import('./components/live/LiveBrainRoom').then((m) => ({ default: m.LiveBrainRoom })));
 
 // LEGACY ERP: أسطح خارج نطاق المشروع المعلن، مخفية من التنقل (LEGACY_ERP_NAV_ENABLED=false).
 // تُحمَّل عند الطلب فقط (code splitting) فلا تثقل الحزمة الأولية، مع بقاء الحالات في
 // switch فعّالة. ملاحظة: ExecutiveCommandView نفسه ينتقل إلى finance/inventory/reports/
 // operations ديناميكياً، لذا لا يجوز إزالتها — الإزالة تكسر مسارات تنقّل قائمة.
-const ExecutiveCommandView = lazy(() => import('./components/executive/ExecutiveCommandView').then((m) => ({ default: m.ExecutiveCommandView })));
-const BusinessSuiteView = lazy(() => import('./components/business/BusinessSuiteView').then((m) => ({ default: m.BusinessSuiteView })));
-const FinanceView = lazy(() => import('./components/finance/FinanceView').then((m) => ({ default: m.FinanceView })));
-const InventoryView = lazy(() => import('./components/inventory/InventoryView').then((m) => ({ default: m.InventoryView })));
-const ReportsView = lazy(() => import('./components/reports/ReportsView').then((m) => ({ default: m.ReportsView })));
-const OperationsView = lazy(() => import('./components/operations/OperationsView').then((m) => ({ default: m.OperationsView })));
+const ExecutiveCommandView = lazyView(() => import('./components/executive/ExecutiveCommandView').then((m) => ({ default: m.ExecutiveCommandView })));
+const BusinessSuiteView = lazyView(() => import('./components/business/BusinessSuiteView').then((m) => ({ default: m.BusinessSuiteView })));
+const FinanceView = lazyView(() => import('./components/finance/FinanceView').then((m) => ({ default: m.FinanceView })));
+const InventoryView = lazyView(() => import('./components/inventory/InventoryView').then((m) => ({ default: m.InventoryView })));
+const ReportsView = lazyView(() => import('./components/reports/ReportsView').then((m) => ({ default: m.ReportsView })));
+const OperationsView = lazyView(() => import('./components/operations/OperationsView').then((m) => ({ default: m.OperationsView })));
 
 // رسائل عودة تفويض Google Drive (بلا أي سرّ): تُقرأ من معامل dr في الرابط.
 const DR_RETURN_MESSAGES: Record<string, string> = {

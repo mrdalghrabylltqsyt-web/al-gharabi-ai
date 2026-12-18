@@ -20,6 +20,7 @@ import { normalizeEngineerState, emptyEngineerState } from '../ops/siteEngineer'
 
 let passed = 0;
 const failures: string[] = [];
+const read = (p: string) => fs.readFileSync(path.join(process.cwd(), p), 'utf8');
 function check(name: string, cond: boolean, detail = '') { if (cond) passed += 1; else failures.push(`${name}${detail ? ` — ${detail}` : ''}`); }
 
 const NOW = Date.parse('2026-12-18T08:00:00.000Z');
@@ -68,6 +69,20 @@ const line = '[dr-backup] outcome=failed state=failed trigger=scheduled decision
   check('failed cannot retry', canAttempt(cycle, NOW + 99999999).ok === false);
 }
 
+// 3ب) لا تكرار أعمى: فشل الإجراء نفسه مرتين ⇒ تصعيد بالسبب الجذري، لا محاولة ثالثة.
+{
+  const cycle = buildRepairCycle({ key: 'defect:repeat', fp: 'repeat', title: 'طلب فشل', rule: 'http:GET:/api/x:500', diagnosis: 'خطأ داخلي متكرر', evidence: ['500'], plan: { action: 'replay_route', path: '/api/x' } }, NOW);
+  recordAttempt(cycle, NOW);
+  recordVerification(cycle, { ok: false, method: 'live_check', detail: 'ما زال 500' }, NOW + 1000);
+  check('★ فشل واحد يبقي الدورة مفتوحة (محاولة ثانية مسموحة)', cycle.outcome === 'pending' && cycle.attempts === 1, cycle.outcome);
+  recordAttempt(cycle, NOW + 2 * 60000);
+  recordVerification(cycle, { ok: false, method: 'live_check', detail: 'ما زال 500 بعد إعادة الطلب' }, NOW + 2 * 60000 + 1000);
+  check('★ فشل الإجراء نفسه مرتين ⇒ failed بلا محاولة ثالثة', cycle.outcome === 'failed' && cycle.attempts === 2 && cycle.nextAttemptAt === null, `${cycle.outcome}/${cycle.attempts}`);
+  check('★ لا محاولة ثالثة مطابقة بعد الفشلين', canAttempt(cycle, NOW + 99999999).ok === false);
+  check('★ حد التكرار المطابق = 2', REPAIR_CYCLE_POLICY.maxIdenticalAttempts === 2);
+  check('★ التصعيد يذكر تكرار الإجراء والسبب الجذري', read('server.ts').includes('تكرر الإجراء «${cycle.actionDetail}» ${mem.attempts} مرات بلا أثر') && read('server.ts').includes('السبب الجذري: ${cycle.rootCause.summary}'));
+}
+
 // 4) لا إغلاق بلا تحقق: النجاح يُغلق بالدليل، والفشل لا يغلق
 {
   const cycle = buildRepairCycle({ key: 'k', title: 'ت', rule: 'cycle:watch', diagnosis: 'د', evidence: [], plan: { action: 'verify_server', path: '/api/health' }, incidentKind: 'cycle_stale' }, NOW);
@@ -92,6 +107,8 @@ const line = '[dr-backup] outcome=failed state=failed trigger=scheduled decision
   check('first escalation sends', first.send === true && first.duplicate === false);
   const second = escalateOwnerOnce(map, { key: 'defect:x', title: 'نسخة', need }, NOW + 3600000);
   check('second escalation suppressed', second.send === false && second.duplicate === true);
+  const changedNeed = escalateOwnerOnce(map, { key: 'defect:x', title: 'نسخة', need: { ...need, code: 'db_schema_change' } }, NOW + 3700000);
+  check('★ الحادثة نفسها لا تُصعَّد مرتين ولو تغيّر كود الحاجة', changedNeed.send === false && changedNeed.duplicate === true);
   const other = escalateOwnerOnce(map, { key: 'defect:y', title: 'نسخة أخرى', need }, NOW + 3600000);
   check('different incident sends once', other.send === true);
   clearOwnerEscalation(map, 'defect:x');
