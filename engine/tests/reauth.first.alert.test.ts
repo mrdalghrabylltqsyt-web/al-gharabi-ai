@@ -113,6 +113,41 @@ const check = (name: string, ok: boolean, info = '') => {
   check('★ بعد أسبوع: تذكير أسبوعي واحد', weekly.pending.length === 1 && /تذكير أسبوعي/.test(weekly.pending[0]?.title || ''));
 }
 
+// 6) إعادة التشغيل: الحالة المحفوظة بعد الإرسال لا تُكرر التنبيه ولا تُعيد المفتاح القديم.
+{
+  const legacyState = { ...defaultOwnerAlertState(), sentKeys: [baseKey] };
+  const first = markOwnerAlertSent(syncReauthAlerts(legacyState, [conn], ISO), NOW, 'sent');
+  const reloaded = normalizeOwnerAlertState(JSON.parse(JSON.stringify(first)));
+  check('★ بعد إعادة التحميل: التنبيه الأول مُرسل والمفتاح محفوظ', reloaded.pending.length === 0 && reloaded.sentKeys.includes(baseKey) && reloaded.reauthReminders.youtube?.lastSentAt === ISO);
+  let r = reloaded;
+  for (let i = 1; i <= 10; i++) r = syncReauthAlerts(r, [conn], new Date(NOW + i * MIN).toISOString());
+  check('★ 10 دورات بعد إعادة التشغيل: لا إرسال مكرر ولا مفتاح قديم يعود', r.pending.length === 0 && r.sentKeys.includes(baseKey) && r.reauthReminders.youtube?.lastSentAt === ISO);
+  const dueIso = new Date(NOW + OWNER_ALERT_REAUTH_REMINDER_MS + 1000).toISOString();
+  const due = syncReauthAlerts(r, [conn], dueIso);
+  check('★ الإيقاع يعتمد على lastSentAt: تذكير 1 بعد 3 أيام من الإرسال', due.pending.length === 1 && due.pending[0]?.key.endsWith(':reminder:1'));
+  const afterReload = normalizeOwnerAlertState(JSON.parse(JSON.stringify(markOwnerAlertSent(due, Date.parse(dueIso), 'sent'))));
+  let r2 = afterReload;
+  for (let i = 1; i <= 10; i++) r2 = syncReauthAlerts(r2, [conn], new Date(Date.parse(dueIso) + i * MIN).toISOString());
+  check('★ بعد تذكير مُرسل وإعادة تحميل: لا تكرار', r2.pending.length === 0 && r2.reauthReminders.youtube?.remindersSent === 1 && r2.reauthReminders.youtube?.lastSentAt === dueIso);
+}
+
+// 7) فشل قناة الإرسال: التنبيه لا يُفقد ولا يُكرر بلا حد.
+{
+  const first = syncReauthAlerts(defaultOwnerAlertState(), [conn], ISO);
+  const failed = markOwnerAlertSent(first, NOW, 'failed', 'send_failed');
+  check('★ فشل الإرسال يُبقي التنبيه معلّقاً', failed.pending.length === 1 && failed.sentKeys.length === 0 && failed.lastResult === 'failed');
+  let r = failed;
+  for (let i = 0; i < 100; i++) r = syncReauthAlerts(r, [conn], new Date(NOW + i * MIN).toISOString());
+  check('★ 100 دورة بعد فشل القناة = تنبيه واحد فقط', r.pending.length === 1 && r.sentKeys.length === 0);
+  const noProvider = markOwnerAlertSent(r, NOW, 'no_provider');
+  check('★ غياب المزوّد لا يفقد التنبيه ويُعلن السبب', noProvider.pending.length === 1 && noProvider.skippedNoProvider === 1 && noProvider.lastResult === 'no_provider');
+  let r2 = noProvider;
+  for (let i = 0; i < 100; i++) r2 = syncReauthAlerts(r2, [conn], new Date(NOW + i * MIN).toISOString());
+  check('★ 100 دورة بلا مزوّد = تنبيه واحد فقط', r2.pending.length === 1);
+  const recovered = markOwnerAlertSent(r2, NOW + MIN, 'sent');
+  check('★ نجاح القناة لاحقاً يُرسل مرة واحدة ويبدأ الإيقاع', recovered.pending.length === 0 && recovered.sentKeys.includes(baseKey) && recovered.reauthReminders.youtube?.lastSentAt === new Date(NOW + MIN).toISOString());
+}
+
 console.log('\n' + '='.repeat(60));
 if (failures.length) {
   console.error(`FAILED: ${failures.length} — passed ${passed}`);
