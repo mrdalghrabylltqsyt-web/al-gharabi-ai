@@ -25,6 +25,7 @@ import {
   refuseProductionDatabaseTarget,
   RP_001_COMMIT,
 } from '../../tools/dr/cloud-lib.mjs';
+import crypto from 'node:crypto';
 import { DriveStateStore } from '../../tools/dr/drive-auth-url.mjs';
 import { acquireLease, releaseLease, normalizeLease } from '../social/durableLease';
 import {
@@ -33,6 +34,8 @@ import {
   decideAutoBackupRun,
   normalizeBackupOutcome,
   isSuccessfulBackupResult,
+  isOwnerActionableBackupFailure,
+  backupOwnerAction,
   backupFreshness,
   parseLastRunAtMs,
   nextAutoBackupAtMs,
@@ -460,6 +463,8 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     deps.persistControl({ driveRefreshToken: encrypted, driveLastError: null });
     // تفويض جديد => يُبطل فحص الرمز المخبَّأ حتى لا يبقى «يلزم إعادة تفويض» بعد الربط.
     refreshDiagCache = null;
+    // زال سبب التنبيه الدائم: يُسمح بتنبية جديد إن عاد الفشل مستقبلاً (لا تكرار الآن).
+    clearOwnerAlert('backup_failed:drive_reauth_required');
 
     return respond(200, {
       success: true,
@@ -523,11 +528,13 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
    * لا يُعلن الإشعار مُسلَّماً إن لم تُنشأ التنبيهة فعلاً (بلا ادّعاء).
    */
   const ALERT_DEDUP_MS = 6 * 60 * 60 * 1000;
-  function notifyOwnerOnce(kind: 'backup_failed' | 'database_stale', title: string, body: string, severity: 'warning' | 'critical', dedupKey: string): { delivered: boolean; channel: string | null; error: string | null; deduped?: boolean } {
+  function notifyOwnerOnce(kind: 'backup_failed' | 'database_stale', title: string, body: string, severity: 'warning' | 'critical', dedupKey: string, opts: { persistent?: boolean } = {}): { delivered: boolean; channel: string | null; error: string | null; deduped?: boolean } {
     if (!deps.notifyOwner) return { delivered: false, channel: null, error: 'notifier_unavailable' };
     const alerts = control().driveAlerts || {};
     const lastAt = Number(alerts[dedupKey]?.atMs || 0);
-    if (lastAt && Date.now() - lastAt < ALERT_DEDUP_MS) {
+    // `persistent`: عطل بيد المالك (إعادة تفويض) يُرفع مرة واحدة ويبقى مكتوماً حتى يزول
+    // فعلاً (نجاح نسخة/تجديد) — لا تكرار كل نافذة، ولا إغراق لصندوق المالك.
+    if (lastAt && (opts.persistent || Date.now() - lastAt < ALERT_DEDUP_MS)) {
       return { delivered: false, channel: null, error: null, deduped: true };
     }
     const res = deps.notifyOwner({ kind, title, body, severity });
@@ -537,6 +544,15 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       deps.persistControl({ driveAlerts: alerts });
     }
     return res;
+  }
+
+  /** يزيل كتمان تنبيه بعد زوال سببه (إعادة ربط ناجحة/نسخة ناجحة) فيُسمح بتنبية جديد عند العودة. */
+  function clearOwnerAlert(dedupKey: string): void {
+    const alerts = control().driveAlerts || {};
+    if (!alerts[dedupKey]) return;
+    delete alerts[dedupKey];
+    control().driveAlerts = alerts;
+    deps.persistControl({ driveAlerts: alerts });
   }
 
   /**
@@ -707,10 +723,33 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       stageEnd('retention');
       console.log(`[dr-backup] stages ${Object.entries(stageMs).map(([k, v]) => `${k}=${Math.round(v / 1000)}s`).join(' ')} files=${files.length} uploaded=${result.uploaded ?? 0}`);
       recordBackupResult(result, trigger);
+      // فشل تفويض Drive ليس عطلاً داخلياً (500): سببه معروف وإصلاحه بيد المالك. يُرد 409
+      // بكود صريح ورابط جاهز، ويُرفع للمالك مرة واحدة حتى يعيد الربط — لا 500 ولا تكرار.
+      const ownerAction = result.state === 'failed' ? backupOwnerAction(result.reason) : null;
+      if (ownerAction) {
+        notifyOwnerOnce('backup_failed', ownerAction.title, ownerAction.message, 'critical', `backup_failed:${ownerAction.code}`, { persistent: true });
+        return {
+          status: 409,
+          body: {
+            success: false,
+            state: 'failed',
+            code: 'REAUTHORIZATION_NEEDED',
+            reason: result.reason ?? ownerAction.code,
+            reauthorizationNeeded: true,
+            nextAction: ownerAction.nextAction,
+            link: ownerAction.link,
+            linkLabel: ownerAction.linkLabel,
+            message: ownerAction.message,
+            errorDetails: result.errorDetails ?? null,
+            at: startedAt,
+          },
+        };
+      }
       // تنبيه المالك عند فشل النسخة (عبر القناة القائمة، بلا تكرار داخل النافذة).
       if (result.state === 'failed') {
         notifyOwnerOnce('backup_failed', 'فشل النسخة الاحتياطية', `تعذّر إنشاء نسخة احتياطية (${String(result.reason || 'backup_failed').slice(0, 80)}). راجع /api/dr/health.`, 'critical', `backup_failed:${String(result.reason || 'failed').slice(0, 60)}`);
       }
+      if (result.state === 'backed_up' || result.state === 'no_change') clearOwnerAlert('backup_failed:drive_reauth_required');
       const httpStatus = result.state === 'failed' ? 500 : 200;
       return {
         status: httpStatus,
@@ -742,8 +781,10 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     } catch (err: any) {
       const code = String(err?.code || err?.message || 'backup_failed').slice(0, 80);
       // فشل تجديد رمز Google: سبب حقيقي (لا عطل عام) + إجراء صريح = إعادة تفويض.
-      const tokenRefreshFailure = ['invalid_grant', 'invalid_client', 'invalid_request', 'token_refresh_unauthorized', 'token_refresh_other_error'].includes(code);
+      const ownerAction = backupOwnerAction(code);
+      const tokenRefreshFailure = ['invalid_grant', 'invalid_client', 'invalid_request', 'token_refresh_unauthorized', 'token_refresh_other_error'].includes(code) || Boolean(ownerAction);
       if (tokenRefreshFailure) {
+        const action = ownerAction || backupOwnerAction('drive_reauth_required')!;
         const failure = {
           state: 'failed',
           code: 'REAUTHORIZATION_NEEDED',
@@ -751,9 +792,12 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
           providerCode: err?.providerCode ?? null,
           message: 'رمز تفويض Google Drive غير صالح بعد الآن (رفضه Google): يلزم إعادة التفويض من زر «ربط Google Drive».',
           reauthorizationNeeded: true,
+          nextAction: action.nextAction,
+          link: action.link,
+          linkLabel: action.linkLabel,
         };
         recordBackupResult({ state: 'failed', reason: code }, trigger);
-        notifyOwnerOnce('backup_failed', 'النسخة الاحتياطية تحتاج إعادة تفويض Google', 'رفض Google رمز تفويض Drive (REAUTHORIZATION_NEEDED). أعد الربط من زر «ربط Google Drive».', 'critical', 'backup_failed:REAUTHORIZATION_NEEDED');
+        notifyOwnerOnce('backup_failed', action.title, action.message, 'critical', `backup_failed:${action.code}`, { persistent: true });
         return { status: 409, body: { success: false, ...failure } };
       }
       const failure = { state: 'failed', reason: code, message: 'فشل غير متوقّع أثناء النسخة.' };
@@ -1565,7 +1609,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
   const autoBackupIntervalMs = resolveAutoBackupIntervalMs(env as Record<string, string | undefined>);
 
   /** يحفظ نتيجة دورة الجدولة في الحالة (تصمد بعد restart، بلا أسرار). */
-  function recordAutoBackupRun(result: { state: string; recoveryPointId?: string | null; reason?: string | null }, trigger: string, startedMs: number): void {
+  function recordAutoBackupRun(result: { state: string; recoveryPointId?: string | null; reason?: string | null }, trigger: string, startedMs: number, tokenFingerprint?: string | null): void {
     const prev = control().driveAutoBackup || {};
     const ok = isSuccessfulBackupResult(result.state);
     const at = now();
@@ -1580,11 +1624,20 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       consecutiveFailures: ok ? 0 : (prev.consecutiveFailures || 0) + 1,
       lastRecoveryPointId: result.state === 'backed_up' ? result.recoveryPointId ?? null : prev.lastRecoveryPointId ?? null,
       lastError: ok ? null : result.reason ?? 'failed',
+      // بصمة الرمز لحظة فشل التفويض: تُستأنف المحاولة المجدولة فقط حين يتغيّر (إعادة ربط فعلية).
+      lastFailureTokenFingerprint: ok ? null : (isOwnerActionableBackupFailure(result.reason) ? (tokenFingerprint ?? prev.lastFailureTokenFingerprint ?? null) : prev.lastFailureTokenFingerprint ?? null),
       runCount: (prev.runCount || 0) + 1,
       intervalMs: autoBackupIntervalMs,
     };
     control().driveAutoBackup = entry;
     deps.persistControl({ driveAutoBackup: entry });
+  }
+
+  /** بصمة الرمز المشفّر (بلا قيمة سرّية) لمقارنة «هل أُعيد الربط؟» بين الدورات. */
+  function driveTokenFingerprint(): string | null {
+    const token = control().driveRefreshToken;
+    if (!token) return null;
+    try { return crypto.createHash('sha256').update(JSON.stringify(token)).digest('hex').slice(0, 16); } catch { return null; }
   }
 
   /** يسجّل تخطّي دورة (due/قيد التنفيذ) بلا تشغيل — يمنع «نسخة مكرّرة» ويسجّل السبب. */
@@ -1613,10 +1666,16 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     // حارس ضغط الاستهلاك يُؤجّل المجدول فقط، وبسقف 24 ساعة منذ آخر نسخة ناجحة؛
     // وبعد الفشل تُعاد المحاولة بعد 30 دقيقة بدل 6 ساعات (decideAutoBackupRun).
     const pressure = trigger === 'scheduled' && Boolean(deps.pressureDeferTick && deps.pressureDeferTick());
-    const decision = decideAutoBackupRun({ state, nowMs: startedMs, intervalMs: autoBackupIntervalMs, trigger, pressureDefer: pressure });
+    const tokenFingerprint = driveTokenFingerprint();
+    const decision = decideAutoBackupRun({ state, nowMs: startedMs, intervalMs: autoBackupIntervalMs, trigger, pressureDefer: pressure, tokenFingerprint });
     if (!decision.run && decision.reason === 'not_due') {
       const lastRunAtMs = parseLastRunAtMs(state);
       return { outcome: 'skipped', reason: 'not_due', nextRunAt: nextAutoBackupAtMs(lastRunAtMs, autoBackupIntervalMs) == null ? null : new Date(nextAutoBackupAtMs(lastRunAtMs, autoBackupIntervalMs)!).toISOString() };
+    }
+    if (!decision.run && decision.reason === 'owner_reauth_required') {
+      // لا نعيد محاولة ما لا يملكه المهندس: ننتظر إعادة ربط Drive (تغيّر بصمة الرمز).
+      recordAutoBackupSkip('owner_reauth_required');
+      return { outcome: 'skipped', reason: 'owner_reauth_required', ownerAction: backupOwnerAction(state?.lastError) };
     }
     if (backupRunning || autoBackupInFlight) {
       recordAutoBackupSkip('already_running');
@@ -1638,17 +1697,24 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     try {
       const { status, body } = await runFullBackup(trigger);
       const outcome = normalizeBackupOutcome(body);
-      recordAutoBackupRun(outcome, trigger, startedMs);
+      recordAutoBackupRun(outcome, trigger, startedMs, tokenFingerprint);
       const ok = isSuccessfulBackupResult(outcome.state);
       console.log(`[dr-backup] outcome=${ok ? 'ok' : 'failed'} state=${outcome.state} trigger=${trigger} decision=${decision.reason} recoveryPoint=${outcome.recoveryPointId ?? '-'}${ok ? '' : ` reason=${outcome.reason}`} ms=${Date.now() - startedMs}`);
+      if (ok) clearOwnerAlert('backup_failed:drive_reauth_required');
       if (!ok && deps.notifyOwner) {
-        notifyOwnerOnce('backup_failed', 'فشل النسخة الاحتياطية التلقائية', `تعذّر إنشاء النسخة (${String(outcome.reason || 'backup_failed').slice(0, 80)}). ستُعاد المحاولة بعد 30 دقيقة.`, 'critical', `auto_backup:${String(outcome.reason || 'failed').slice(0, 40)}`);
+        const ownerAction = backupOwnerAction(outcome.reason);
+        if (ownerAction) {
+          // سبب لا يملك المهندس إصلاحه: تنبيه واحد دائم برابط جاهز، بلا وعد بإعادة محاولة لا تنفع.
+          notifyOwnerOnce('backup_failed', ownerAction.title, ownerAction.message, 'critical', `backup_failed:${ownerAction.code}`, { persistent: true });
+        } else {
+          notifyOwnerOnce('backup_failed', 'فشل النسخة الاحتياطية التلقائية', `تعذّر إنشاء النسخة (${String(outcome.reason || 'backup_failed').slice(0, 80)}). ستُعاد المحاولة بعد 30 دقيقة.`, 'critical', `auto_backup:${String(outcome.reason || 'failed').slice(0, 40)}`);
+        }
       }
       // `state` في الرد يبقى كما كان (حالة النسخة أو كود الرفض) للتوافق؛ السجل المحفوظ يطبّعه إلى failed.
       return { outcome: ok ? 'ran' : 'failed', state: body.state ?? body.code ?? outcome.state, recoveryPointId: outcome.recoveryPointId, reason: outcome.reason, status, decision: decision.reason };
     } catch (err: any) {
       const reason = String(err?.code || err?.message || 'auto_backup_failed').slice(0, 120);
-      recordAutoBackupRun({ state: 'failed', reason }, trigger, startedMs);
+      recordAutoBackupRun({ state: 'failed', reason }, trigger, startedMs, tokenFingerprint);
       console.log(`[dr-backup] outcome=failed state=exception trigger=${trigger} reason=${reason.replace(/\s+/g, '_').slice(0, 80)}`);
       return { outcome: 'failed', reason };
     } finally {
@@ -1661,7 +1727,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     const base = buildAutoBackupStatus(control().driveAutoBackup, Date.now(), autoBackupIntervalMs);
     const freshness = backupFreshness(control().driveAutoBackup, Date.now());
     const tickMs = Math.max(60 * 1000, Math.min(AUTO_BACKUP_TICK_MS, autoBackupIntervalMs));
-    return { ...base, scheduled: autoBackupTimer !== null, tickMinutes: Math.round(tickMs / 60000), running: autoBackupInFlight, freshness, consecutiveFailures: control().driveAutoBackup?.consecutiveFailures ?? 0 };
+    return { ...base, scheduled: autoBackupTimer !== null, tickMinutes: Math.round(tickMs / 60000), running: autoBackupInFlight, freshness, consecutiveFailures: control().driveAutoBackup?.consecutiveFailures ?? 0, ownerAction: backupOwnerAction(control().driveAutoBackup?.lastError) };
   }
 
   /** يبدأ المؤقّت الداخلي (مرة واحدة). `.unref()` يمنع تعليق الإغلاق النظيف. */

@@ -15,6 +15,8 @@
  *  6. مهمة واحدة في كل مرة (العنكبوت في مكان واحد)، بمهلة لكل خطوة.
  */
 
+import { REPAIR_CYCLE_POLICY, pruneRepairState, type OwnerEscalation, type RepairCycle } from './repairCycle';
+
 export type EngineerModule =
   | 'core' | 'owner' | 'auth' | 'agents' | 'platforms' | 'external' | 'gate' | 'automation'
   | 'backup' | 'monitor' | 'storage' | 'memory' | 'products' | 'customers';
@@ -161,6 +163,10 @@ export interface EngineerReport {
   verification: string;
   summary: string;
   nextAction: string | null;
+  /** دورة الإصلاح: السبب الجذري والإجراء ونتيجة التحقق (ثلاثة حقول صريحة). */
+  rootCause?: string;
+  action?: string;
+  verificationResult?: string;
 }
 
 export interface IncidentMemory { attempts: number; lastAttemptAt: number | null; escalatedAt: number | null; firstSeenAt: number; title?: string; module?: string }
@@ -175,10 +181,14 @@ export interface EngineerState {
   actions: number[];
   checks: number;
   lastCheckAt: string | null;
+  /** دورة الإصلاح لكل عطل: الجذر ← الإجراء ← التحقق. */
+  repairCycles: Record<string, RepairCycle>;
+  /** تصعيدات المالك المُرسلة (لمرة واحدة لكل سبب). */
+  ownerEscalations: Record<string, OwnerEscalation>;
 }
 
 export function emptyEngineerState(): EngineerState {
-  return { enabled: true, baseline: {}, notified: {}, incidents: {}, reports: [], actions: [], checks: 0, lastCheckAt: null };
+  return { enabled: true, baseline: {}, notified: {}, incidents: {}, reports: [], actions: [], checks: 0, lastCheckAt: null, repairCycles: {}, ownerEscalations: {} };
 }
 
 /** تحميل آمن من المخزن (أي حقل تالف يُستبدل بالافتراضي). */
@@ -196,7 +206,36 @@ export function normalizeEngineerState(raw: any): EngineerState {
   const numMap = (o: any) => Object.fromEntries(Object.entries(o && typeof o === 'object' ? o : {}).filter(([, v]) => Number.isFinite(v as number))) as Record<string, number>;
   const baseline: Record<string, { t: number; v: number }> = {};
   for (const [k, v] of Object.entries(raw.baseline && typeof raw.baseline === 'object' ? raw.baseline : {})) { const b: any = v; if (b && Number.isFinite(b.t) && Number.isFinite(b.v)) baseline[k] = { t: b.t, v: b.v }; }
-  return { enabled: raw.enabled !== false, baseline, notified: numMap(raw.notified), incidents, reports, actions: Array.isArray(raw.actions) ? raw.actions.filter((x: any) => Number.isFinite(x)).slice(-50) : [], checks: Number(raw.checks) || 0, lastCheckAt: typeof raw.lastCheckAt === 'string' ? raw.lastCheckAt : null };
+  // دورات الإصلاح: أي حقل تالف يُسقَط ولا يُسقط الحالة كلها.
+  const repairCycles: Record<string, RepairCycle> = {};
+  if (raw.repairCycles && typeof raw.repairCycles === 'object') {
+    for (const [k, c] of Object.entries(raw.repairCycles as Record<string, any>)) {
+      if (!c || typeof c !== 'object' || typeof c.title !== 'string' || typeof c.startedAt !== 'string') continue;
+      const outcome = ['pending', 'fixed', 'failed', 'owner', 'developer'].includes(c.outcome) ? c.outcome : 'pending';
+      const rc = c.rootCause && typeof c.rootCause === 'object' ? c.rootCause : {};
+      const v = c.verification && typeof c.verification === 'object' ? c.verification : null;
+      repairCycles[k] = {
+        key: String(c.key || k), fp: c.fp ? String(c.fp) : null, title: String(c.title).slice(0, 200), rule: String(c.rule || '').slice(0, 120),
+        rootCause: { summary: String(rc.summary || '').slice(0, 300), rule: String(rc.rule || '').slice(0, 120), evidence: Array.isArray(rc.evidence) ? rc.evidence.slice(0, 3).map(String) : [] },
+        action: String(c.action || 'verify') as any, actionDetail: String(c.actionDetail || '').slice(0, 300), safe: c.safe !== false,
+        attempts: Number(c.attempts) || 0, maxAttempts: Number(c.maxAttempts) || REPAIR_CYCLE_POLICY.maxAttempts,
+        nextAttemptAt: c.nextAttemptAt ? String(c.nextAttemptAt) : null, outcome: outcome as any,
+        verification: v ? { ok: v.ok === true, method: String(v.method || 'real_check'), detail: String(v.detail || '').slice(0, 400), at: String(v.at || '') } : null,
+        ownerEscalation: c.ownerEscalation && typeof c.ownerEscalation === 'object' ? { ...c.ownerEscalation, code: c.ownerEscalation.code, reason: String(c.ownerEscalation.reason || ''), link: String(c.ownerEscalation.link || ''), linkLabel: String(c.ownerEscalation.linkLabel || ''), instructions: String(c.ownerEscalation.instructions || ''), at: String(c.ownerEscalation.at || ''), key: String(c.ownerEscalation.key || k), title: String(c.ownerEscalation.title || c.title) } : null,
+        startedAt: String(c.startedAt), updatedAt: String(c.updatedAt || c.startedAt),
+      };
+    }
+  }
+  const ownerEscalations: Record<string, OwnerEscalation> = {};
+  if (raw.ownerEscalations && typeof raw.ownerEscalations === 'object') {
+    for (const [k, e] of Object.entries(raw.ownerEscalations as Record<string, any>)) {
+      if (!e || typeof e !== 'object' || typeof e.code !== 'string' || typeof e.at !== 'string') continue;
+      ownerEscalations[k] = { code: e.code, reason: String(e.reason || '').slice(0, 300), link: String(e.link || 'live_room'), linkLabel: String(e.linkLabel || '').slice(0, 120), instructions: String(e.instructions || '').slice(0, 300), at: e.at, key: String(e.key || k), title: String(e.title || '').slice(0, 200) };
+    }
+  }
+  const state: EngineerState = { enabled: raw.enabled !== false, baseline, notified: numMap(raw.notified), incidents, reports, actions: Array.isArray(raw.actions) ? raw.actions.filter((x: any) => Number.isFinite(x)).slice(-50) : [], checks: Number(raw.checks) || 0, lastCheckAt: typeof raw.lastCheckAt === 'string' ? raw.lastCheckAt : null, repairCycles, ownerEscalations };
+  try { pruneRepairState(state, Date.now()); } catch { /* التقليم لا يُسقط التحميل */ }
+  return state;
 }
 
 const SEV_RANK: Record<IncidentSeverity, number> = { critical: 0, warning: 1 };
