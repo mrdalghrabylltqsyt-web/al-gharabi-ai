@@ -17,8 +17,6 @@
  * في الخادم (Resend القائم). إعادة استخدام كامل بلا نظام تنبيه ثانٍ.
  */
 
-import { withinPlatformVerificationGrace } from '../ops/platformVerification';
-
 export type OwnerAlertKind = 'commercial_draft' | 'social_escalation' | 'platform_reauth' | 'backup_stale' | 'ingest_failing' | 'storage_failing' | 'memory_pressure';
 
 export const OWNER_ALERT_KIND_LABELS_AR: Readonly<Record<OwnerAlertKind, string>> = Object.freeze({
@@ -46,13 +44,6 @@ export interface OwnerAlertItem {
   at: string;
 }
 
-export interface OwnerAlertReauthReminder {
-  /** عدد التذكيرات المُرسلة بعد التنبيه الأول (0 = لم يُرسل تذكير بعد). */
-  remindersSent: number;
-  /** وقت آخر إرسال (تنبيه أول أو تذكير) — أساس الفاصل. */
-  lastSentAt: string | null;
-}
-
 export interface OwnerAlertState {
   /** مفتاح تشغيل/إيقاف المالك — **الافتراضي مفعّل**. */
   enabled: boolean;
@@ -60,8 +51,6 @@ export interface OwnerAlertState {
   pending: OwnerAlertItem[];
   /** مفاتيح أُرسل بها تنبيه (لمنع تكرار نفس الحدث). */
   sentKeys: string[];
-  /** حالة تذكير إعادة الربط لكل منصة (بيد المالك فقط). */
-  reauthReminders: Record<string, OwnerAlertReauthReminder>;
   /** آخر وقت إرسال فعلي (ISO) — أساس نافذة الـ30 دقيقة. */
   lastSentAt: string | null;
   /** نتيجة آخر دورة إرسال (بلا سرّ). */
@@ -83,12 +72,6 @@ export const OWNER_ALERT_SNIPPET_MAX = 120;
 /** سقوف تمنع أي نمو غير محدود في الحالة المحفوظة. */
 export const OWNER_ALERT_MAX_PENDING = 200;
 export const OWNER_ALERT_MAX_SENT_KEYS = 500;
-export const OWNER_ALERT_MAX_REAUTH_REMINDERS = 50;
-
-/** تذكير إعادة الربط: كل 3 أيام كحد أقصى 5 تذكيرات، ثم أسبوعياً. */
-export const OWNER_ALERT_REAUTH_REMINDER_MS = 3 * 86400000;
-export const OWNER_ALERT_REAUTH_REMINDER_MAX = 5;
-export const OWNER_ALERT_REAUTH_WEEKLY_MS = 7 * 86400000;
 
 /** حالة ابتدائية: مفعّل، بلا أحداث. */
 export function defaultOwnerAlertState(): OwnerAlertState {
@@ -96,7 +79,6 @@ export function defaultOwnerAlertState(): OwnerAlertState {
     enabled: true,
     pending: [],
     sentKeys: [],
-    reauthReminders: {},
     lastSentAt: null,
     lastResult: null,
     lastError: null,
@@ -126,23 +108,11 @@ export function normalizeOwnerAlertState(raw: unknown): OwnerAlertState {
         .filter((x) => x.key.length > 0)
         .slice(-OWNER_ALERT_MAX_PENDING)
     : [];
-  const reauthReminders: Record<string, OwnerAlertReauthReminder> = {};
-  if (r.reauthReminders && typeof r.reauthReminders === 'object') {
-    for (const [platform, value] of Object.entries(r.reauthReminders as Record<string, unknown>).slice(0, OWNER_ALERT_MAX_REAUTH_REMINDERS)) {
-      if (!value || typeof value !== 'object') continue;
-      const v = value as Record<string, unknown>;
-      reauthReminders[String(platform)] = {
-        remindersSent: Number.isFinite(v.remindersSent) ? Math.max(0, Math.floor(Number(v.remindersSent))) : 0,
-        lastSentAt: typeof v.lastSentAt === 'string' ? v.lastSentAt : null,
-      };
-    }
-  }
   return {
     // الافتراضي مفعّل: أي قيمة غير false صريحة تُبقي التنبيه مفعّلاً.
     enabled: r.enabled === false ? false : true,
     pending,
     sentKeys: Array.isArray(r.sentKeys) ? (r.sentKeys as unknown[]).map((k) => String(k)).slice(-OWNER_ALERT_MAX_SENT_KEYS) : [],
-    reauthReminders,
     lastSentAt: typeof r.lastSentAt === 'string' ? r.lastSentAt : null,
     lastResult: (['sent', 'disabled', 'no_provider', 'empty', 'failed'] as OwnerAlertSendResult[]).includes(r.lastResult as OwnerAlertSendResult)
       ? (r.lastResult as OwnerAlertSendResult)
@@ -285,21 +255,10 @@ export function markOwnerAlertSent(
   const iso = new Date(nowMs).toISOString();
   if (result === 'sent') {
     const keys = [...state.sentKeys, ...state.pending.map((p) => p.key)].slice(-OWNER_ALERT_MAX_SENT_KEYS);
-    const reauthReminders = { ...state.reauthReminders };
-    for (const p of state.pending) {
-      if (p.kind !== 'platform_reauth' || !p.platform) continue;
-      const prev = reauthReminders[p.platform] || { remindersSent: 0, lastSentAt: null };
-      const isReminder = /:reminder:\d+$/.test(p.key);
-      reauthReminders[p.platform] = {
-        remindersSent: prev.remindersSent + (isReminder ? 1 : 0),
-        lastSentAt: iso,
-      };
-    }
     return {
       ...state,
       pending: [],
       sentKeys: keys,
-      reauthReminders,
       lastSentAt: iso,
       lastResult: 'sent',
       lastError: null,
@@ -323,82 +282,32 @@ export function setOwnerAlertEnabled(state: OwnerAlertState, enabled: boolean): 
 
 /**
  * يُزامن تنبيهات انقطاع الربط مع الحالات الحيّة: يُدرج حدثاً لكل منصة حالتها
- * `reauth_needed` (أو منقطعة بلا تجديد آلي) لم يُنبَّه عنها، ويُذكّر كل 3 أيام
- * بحد أقصى 5 تذكيرات ثم أسبوعياً. **يُزيل** مفتاحها وحالة تذكيرها عند استعادة
- * الاتصال (فلو انقطع ثانيةً يُنبَّه من جديد). لا بيانات عملاء.
+ * `reauth_needed` لم يُنبَّه عنها، و**يُزيل** مفتاحها عند استعادة الاتصال
+ * (فلو انقطع ثانيةً يُنبَّه من جديد). لا بيانات عملاء.
  */
 export function syncReauthAlerts(
   state: OwnerAlertState,
-  connections: Array<{ platform: string; status?: string; reason?: string | null; reauthRequired?: boolean; disconnectedSince?: string | null; providerVerified?: boolean; connectedAt?: string | null }>,
+  connections: Array<{ platform: string; status?: string; reason?: string | null }>,
   nowIso: string,
 ): OwnerAlertState {
   if (!state.enabled) return state;
   let next = state;
-  const nowMs = Date.parse(nowIso);
-  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
-  // لا إغلاق بمجرد كلمة connected: يلزم إثبات المزوّد (providerVerified) وإلا بقي التنبيه.
-  // استثناء: ربط جديد داخل فترة السماح يُغلق التنبيه القديم، ثم يعود بعد 30 دقيقة إن لم يُثبت.
-  const verified = new Set(connections.filter((c) => c.status === 'connected' && c.providerVerified !== false).map((c) => c.platform));
-  const freshUnverified = new Set(connections
-    .filter((c) => c.status === 'connected' && c.providerVerified === false && withinPlatformVerificationGrace(c.connectedAt, now))
-    .map((c) => c.platform));
-  const connected = new Set([...verified, ...freshUnverified]);
-  // استعادة الاتصال ⇒ إزالة مفتاح التنبيه وحالة التذكير لهذه المنصة، وأي تذكير معلّق لم يُرسل.
-  const staleKeys = next.sentKeys.filter((k) => {
+  const connected = new Set(connections.filter((c) => c.status === 'connected').map((c) => c.platform));
+  // استعادة الاتصال ⇒ إزالة مفتاح التنبيه لهذه المنصة.
+  const staleKeys = state.sentKeys.filter((k) => {
     if (!k.startsWith('platform_reauth:')) return false;
     const platform = k.split(':')[1];
     return connected.has(platform);
   });
   if (staleKeys.length) next = { ...next, sentKeys: next.sentKeys.filter((k) => !staleKeys.includes(k)) };
-  const pending = next.pending.filter((p) => !(p.kind === 'platform_reauth' && p.platform && connected.has(p.platform)));
-  if (pending.length !== next.pending.length) next = { ...next, pending };
-  const reminders = next.reauthReminders || {};
-  const staleReminders = Object.keys(reminders).filter((p) => connected.has(p));
-  if (staleReminders.length) {
-    const kept = { ...reminders };
-    for (const p of staleReminders) delete kept[p];
-    next = { ...next, reauthReminders: kept };
-  }
   for (const c of connections) {
-    const platform = String(c.platform || '');
-    if (!platform || connected.has(platform)) continue;
-    const unverified = c.status === 'connected' && c.providerVerified === false;
-    // ربط جديد لم يكتمل إثباته بعد: لا تنبيه في أول 30 دقيقة.
-    if (unverified && withinPlatformVerificationGrace(c.connectedAt, now)) continue;
-    const reauth = c.status === 'reauth_needed' || c.reauthRequired === true || unverified;
-    if (!reauth) continue;
-    const label = platformLabelAr(platform);
-    const sinceDays = c.disconnectedSince ? Math.floor((now - Date.parse(c.disconnectedSince)) / 86400000) : NaN;
-    const sinceText = Number.isFinite(sinceDays) && sinceDays >= 0 ? ` — منقطعة منذ ${sinceDays} يوماً` : '';
-    const baseKey = ownerAlertKey('platform_reauth', platform, 'reauth');
-    if (next.pending.some((p) => p.kind === 'platform_reauth' && p.platform === platform)) continue;
-    if (!next.sentKeys.includes(baseKey)) {
-      next = enqueueOwnerAlert(next, {
-        key: baseKey,
-        kind: 'platform_reauth',
-        platform,
-        title: `إعادة ربط ${label} مطلوبة`,
-        snippet: truncateAlertSnippet(`${c.reason || `انقطع رمز ${label}؛ أعد الربط من مركز ربط المنصات.`}${sinceText}`),
-        at: nowIso,
-      });
-      continue;
-    }
-    const reminder = (next.reauthReminders || {})[platform];
-    if (!reminder) {
-      // توافق خلفي: تنبيه أُرسل قبل إضافة التذكيرات — نبدأ العد من الآن بلا تكرار فوري.
-      next = { ...next, reauthReminders: { ...(next.reauthReminders || {}), [platform]: { remindersSent: 0, lastSentAt: nowIso } } };
-      continue;
-    }
-    const last = Date.parse(reminder.lastSentAt || '');
-    const interval = reminder.remindersSent < OWNER_ALERT_REAUTH_REMINDER_MAX ? OWNER_ALERT_REAUTH_REMINDER_MS : OWNER_ALERT_REAUTH_WEEKLY_MS;
-    if (!Number.isFinite(last) || now - last < interval) continue;
-    const n = reminder.remindersSent + 1;
+    if (c.status !== 'reauth_needed') continue;
     next = enqueueOwnerAlert(next, {
-      key: ownerAlertKey('platform_reauth', platform, `reminder:${n}`),
+      key: ownerAlertKey('platform_reauth', c.platform, 'reauth'),
       kind: 'platform_reauth',
-      platform,
-      title: n <= OWNER_ALERT_REAUTH_REMINDER_MAX ? `تذكير ${n}/${OWNER_ALERT_REAUTH_REMINDER_MAX}: إعادة ربط ${label} مطلوبة` : `تذكير أسبوعي: إعادة ربط ${label} مطلوبة`,
-      snippet: truncateAlertSnippet(`${c.reason || `ما زالت ${label} منقطعة؛ أعد الربط من مركز ربط المنصات.`}${sinceText}`),
+      platform: c.platform,
+      title: `إعادة ربط ${platformLabelAr(c.platform)} مطلوبة`,
+      snippet: truncateAlertSnippet(c.reason || `انقطع رمز ${platformLabelAr(c.platform)}؛ أعد الربط من مركز ربط المنصات.`),
       at: nowIso,
     });
   }
