@@ -116,7 +116,7 @@ check('★ تصعيدان لنفس العطل بكودين مختلفين = تك
 check('★ إشعار إعادة ربط أي منصة يزول عند connected+providerVerified', server.includes('const reauthPlatform = reauthPlatformOf(n)') && server.includes('c?.status === "connected" && c?.providerVerified === true'));
 check('★ النوع العام platform_reauth_needed تُستخرج منه المنصة من العنوان', reauthPlatformOf({ type: 'platform_reauth_needed', title: 'إعادة ربط YouTube مطلوبة' }) === 'youtube');
 check('★ لا تخمين منصة بلا دليل', reauthPlatformOf({ type: 'platform_reauth_needed', title: 'إعادة ربط مطلوبة' }) === null);
-check('★ مفتاح عائلة إعادة الربط واحد من المسارين', notificationFamilyKey({ type: 'youtube_reauth_needed', title: 'إعادة ربط YouTube مطلوبة' }) === notificationFamilyKey({ type: 'platform_reauth_needed', title: 'إعادة ربط يوتيوب مطلوبة' }));
+check('★ مفتاح عائلة إعادة الربط واحد من المسارين', notificationFamilyKey({ id: 'ra-x', type: 'youtube_reauth_needed', title: 'إعادة ربط YouTube مطلوبة' }) === notificationFamilyKey({ id: 'ra-y', type: 'platform_reauth_needed', title: 'إعادة ربط يوتيوب مطلوبة' }));
 check('★ فشل مراقبة يوتيوب يزول عند دورة سليمة', server.includes('case "youtube_watcher_failure"') && server.includes('watcherState.consecutiveErrors || 0) === 0'));
 check('★ إنذار حصة يوتيوب يزول عند عودة الحصة', server.includes('case "youtube_quota_warning"') && server.includes('!q.thresholdReached && !q.exhausted'));
 
