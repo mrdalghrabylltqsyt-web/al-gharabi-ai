@@ -69,6 +69,32 @@ const snapshot = (over: Partial<EngineerSnapshot> = {}): EngineerSnapshot => ({
   check('★ منصة لم تُربط يوماً ليست عطلاً (لا إنذار كاذب)', neverLinked.length === 0, JSON.stringify(neverLinked));
 }
 
+// 2ب) فترة سماح 30 دقيقة: ربط جديد بلا providerVerified لا يُنذر فوراً
+{
+  const fresh = snapshot({ platforms: [{ id: 'facebook', label: 'فيسبوك', status: 'connected', connected: false, providerVerified: false, tokenRefreshable: true, wasLinked: true, connectedAt: iso(NOW - 5 * 60000) }] });
+  const freshInc = detectIncidents(fresh, {});
+  check('★ ربط جديد (5 د) بلا إثبات = لا عطل بعد', freshInc.filter((i) => i.key === 'platform_reauth:facebook').length === 0, JSON.stringify(freshInc.map((i) => i.key)));
+  const old = snapshot({ platforms: [{ id: 'facebook', label: 'فيسبوك', status: 'connected', connected: false, providerVerified: false, tokenRefreshable: true, wasLinked: true, connectedAt: iso(NOW - 31 * 60000) }] });
+  const oldInc = detectIncidents(old, {});
+  check('★ بعد 31 دقيقة بلا إثبات = عطل حرج', oldInc.filter((i) => i.key === 'platform_reauth:facebook').length === 1, JSON.stringify(oldInc.map((i) => i.key)));
+  const fFresh = buildForecasts({
+    nowMs: NOW, platforms: [{ id: 'facebook', label: 'فيسبوك', connected: false, expiresAt: null, refreshable: true, reauthNeeded: true, unverifiedConnected: true, wasLinked: true, connectedAt: iso(NOW - 5 * 60000) }],
+    collections: [], memory: { mb: 200, limitMb: 512, slopeMbPerHour: 0 }, youtubeQuota: null, gemini: null, slow: [], spiking: [], backup: null,
+  });
+  const fOld = buildForecasts({
+    nowMs: NOW, platforms: [{ id: 'facebook', label: 'فيسبوك', connected: false, expiresAt: null, refreshable: true, reauthNeeded: true, unverifiedConnected: true, wasLinked: true, connectedAt: iso(NOW - 31 * 60000) }],
+    collections: [], memory: { mb: 200, limitMb: 512, slopeMbPerHour: 0 }, youtubeQuota: null, gemini: null, slow: [], spiking: [], backup: null,
+  });
+  check('★ التوقع يحترم فترة السماح ثم يعلنها بعدها', fFresh.length === 0 && fOld.length === 1, JSON.stringify({ fFresh, fOld }));
+  const alertFresh = syncReauthAlerts(defaultOwnerAlertState(), [{ platform: 'facebook', status: 'connected', providerVerified: false, connectedAt: iso(NOW - 5 * 60000) }], iso(NOW));
+  const alertOld = syncReauthAlerts(defaultOwnerAlertState(), [{ platform: 'facebook', status: 'connected', providerVerified: false, connectedAt: iso(NOW - 31 * 60000) }], iso(NOW));
+  check('★ تنبيه المالك يحترم فترة السماح ثم ينبّه بعدها', alertFresh.pending.length === 0 && alertOld.pending.length === 1, JSON.stringify({ fresh: alertFresh.pending, old: alertOld.pending }));
+  const alerted = syncReauthAlerts(defaultOwnerAlertState(), [{ platform: 'facebook', status: 'reauth_needed' }], iso(NOW));
+  const reconnected = syncReauthAlerts(alerted, [{ platform: 'facebook', status: 'connected', providerVerified: false, connectedAt: iso(NOW + 5 * 60000) }], iso(NOW + 5 * 60000));
+  const afterGrace = syncReauthAlerts(reconnected, [{ platform: 'facebook', status: 'connected', providerVerified: false, connectedAt: iso(NOW + 5 * 60000) }], iso(NOW + 36 * 60000));
+  check('★ إعادة الربط الحديثة تُغلق التنبيه القديم، ثم يعود بعد 30 دقيقة بلا إثبات', reconnected.pending.length === 0 && afterGrace.pending.length === 1, JSON.stringify({ reconnected: reconnected.pending, afterGrace: afterGrace.pending }));
+}
+
 // 3) تنبيه المالك: واحد الآن، ثم تذكير 3 أيام ×5، ثم أسبوعي — لا إغراق
 {
   const conn = { platform: 'youtube', status: 'reauth_needed', reason: 'رفضت Google تجديد الرمز (invalid_grant).', disconnectedSince: SINCE };

@@ -16,6 +16,8 @@
  * منطق صافٍ مختبر؛ لا شبكة ولا أسرار هنا.
  */
 
+import { withinPlatformVerificationGrace } from './platformVerification';
+
 export interface ProbeRoute {
   path: string;
   label: string;
@@ -154,7 +156,7 @@ export interface Forecast {
 
 export interface ForecastInput {
   nowMs: number;
-  platforms: Array<{ id: string; label: string; connected: boolean; expiresAt: string | null; refreshable: boolean; reauthNeeded?: boolean; disconnectedSince?: string | null; wasLinked?: boolean }>;
+  platforms: Array<{ id: string; label: string; connected: boolean; expiresAt: string | null; refreshable: boolean; reauthNeeded?: boolean; disconnectedSince?: string | null; wasLinked?: boolean; unverifiedConnected?: boolean; connectedAt?: string | null }>;
   collections: Array<{ key: string; label: string; size: number; cap: number; growthPerDay: number | null }>;
   memory: { mb: number; limitMb: number; slopeMbPerHour: number | null };
   youtubeQuota: { usedPercent: number | null; resetInHours: number | null } | null;
@@ -178,6 +180,8 @@ export function buildForecasts(f: ForecastInput): Forecast[] {
   const out: Forecast[] = [];
   for (const p of f.platforms) {
     if (!p.connected) {
+      // ربط جديد لم يكتمل إثباته بعد: لا توقع عطلاً في أول 30 دقيقة.
+      if (p.unverifiedConnected && withinPlatformVerificationGrace(p.connectedAt, f.nowMs)) continue;
       // لا تتخطَّ المنصة المنقطعة: reauth_needed، أو منصة سبق ربطها وانقطعت بلا تجديد آلي.
       if (!(p.reauthNeeded === true || (p.wasLinked === true && p.refreshable === false))) continue;
       const sinceMs = p.disconnectedSince ? Date.parse(p.disconnectedSince) : NaN;

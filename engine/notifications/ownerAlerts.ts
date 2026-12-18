@@ -17,6 +17,8 @@
  * في الخادم (Resend القائم). إعادة استخدام كامل بلا نظام تنبيه ثانٍ.
  */
 
+import { withinPlatformVerificationGrace } from '../ops/platformVerification';
+
 export type OwnerAlertKind = 'commercial_draft' | 'social_escalation' | 'platform_reauth' | 'backup_stale' | 'ingest_failing' | 'storage_failing' | 'memory_pressure';
 
 export const OWNER_ALERT_KIND_LABELS_AR: Readonly<Record<OwnerAlertKind, string>> = Object.freeze({
@@ -327,7 +329,7 @@ export function setOwnerAlertEnabled(state: OwnerAlertState, enabled: boolean): 
  */
 export function syncReauthAlerts(
   state: OwnerAlertState,
-  connections: Array<{ platform: string; status?: string; reason?: string | null; reauthRequired?: boolean; disconnectedSince?: string | null; providerVerified?: boolean }>,
+  connections: Array<{ platform: string; status?: string; reason?: string | null; reauthRequired?: boolean; disconnectedSince?: string | null; providerVerified?: boolean; connectedAt?: string | null }>,
   nowIso: string,
 ): OwnerAlertState {
   if (!state.enabled) return state;
@@ -335,7 +337,12 @@ export function syncReauthAlerts(
   const nowMs = Date.parse(nowIso);
   const now = Number.isFinite(nowMs) ? nowMs : Date.now();
   // لا إغلاق بمجرد كلمة connected: يلزم إثبات المزوّد (providerVerified) وإلا بقي التنبيه.
-  const connected = new Set(connections.filter((c) => c.status === 'connected' && c.providerVerified !== false).map((c) => c.platform));
+  // استثناء: ربط جديد داخل فترة السماح يُغلق التنبيه القديم، ثم يعود بعد 30 دقيقة إن لم يُثبت.
+  const verified = new Set(connections.filter((c) => c.status === 'connected' && c.providerVerified !== false).map((c) => c.platform));
+  const freshUnverified = new Set(connections
+    .filter((c) => c.status === 'connected' && c.providerVerified === false && withinPlatformVerificationGrace(c.connectedAt, now))
+    .map((c) => c.platform));
+  const connected = new Set([...verified, ...freshUnverified]);
   // استعادة الاتصال ⇒ إزالة مفتاح التنبيه وحالة التذكير لهذه المنصة، وأي تذكير معلّق لم يُرسل.
   const staleKeys = next.sentKeys.filter((k) => {
     if (!k.startsWith('platform_reauth:')) return false;
@@ -355,7 +362,10 @@ export function syncReauthAlerts(
   for (const c of connections) {
     const platform = String(c.platform || '');
     if (!platform || connected.has(platform)) continue;
-    const reauth = c.status === 'reauth_needed' || c.reauthRequired === true;
+    const unverified = c.status === 'connected' && c.providerVerified === false;
+    // ربط جديد لم يكتمل إثباته بعد: لا تنبيه في أول 30 دقيقة.
+    if (unverified && withinPlatformVerificationGrace(c.connectedAt, now)) continue;
+    const reauth = c.status === 'reauth_needed' || c.reauthRequired === true || unverified;
     if (!reauth) continue;
     const label = platformLabelAr(platform);
     const sinceDays = c.disconnectedSince ? Math.floor((now - Date.parse(c.disconnectedSince)) / 86400000) : NaN;

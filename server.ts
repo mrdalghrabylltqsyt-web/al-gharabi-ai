@@ -730,6 +730,7 @@ import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
 import { detectIncidents, decideNext, trackIncidents, closeRecovered, closureReportAr, addReport, withTimeout, emptyEngineerState, normalizeEngineerState, incidentsFromPatrol, incidentsFromDefects, ENGINEER_POLICY, type EngineerState, type EngineerSnapshot, type Incident, type ReportStep, type EngineerReport } from "./engine/ops/siteEngineer";
 import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, slopePerHour, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
+import { withinPlatformVerificationGrace } from "./engine/ops/platformVerification";
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
 import { edgeTargets, judgeEdge, edgeRound, edgeFailureLine, edgeRemedy, EDGE_POLICY, hostOf, type EdgeRound, type EdgeHttpResult, type EdgeTlsResult } from "./engine/ops/edgeProbe";
@@ -4819,7 +4820,13 @@ function youtubeHealthState() {
  */
 function platformDisconnectedSince(platform: string): string | null {
   const c: any = platformConnections.get(platform);
-  if (!c || c.status === "connected") return null;
+  if (!c) return null;
+  if (c.status === "connected" && c.providerVerified !== true) {
+    const at = c.connectedAt || c.lastSyncAt;
+    const t = at ? Date.parse(String(at)) : NaN;
+    return Number.isFinite(t) ? new Date(t).toISOString() : null;
+  }
+  if (c.status === "connected") return null;
   if (platform === "youtube") {
     const stored: any = youtubeStoredCredentials();
     const exp = tokenExpiryMs(stored?.expiresAt);
@@ -15660,6 +15667,7 @@ function engineerSnapshot(): EngineerSnapshot {
         tokenRefreshable: platformTokenRefreshable(p.id, nowMs, tStates),
         disconnectedSince: platformDisconnectedSince(p.id),
         wasLinked: Boolean(c?.connectedAt || c?.accountId || c?.status === "reauth_needed"),
+        connectedAt: c?.connectedAt || null,
       };
     }),
     memoryMb: Math.round(process.memoryUsage().rss / 1048576),
@@ -16318,7 +16326,9 @@ function patrolFacts(module: string | null = null): PatrolFacts {
         const c: any = platformConnections.get(p.id); const t = ts.get(p.id);
         // رمز صفحة Facebook/Instagram دائم: انتهاء رمز المستخدم ليس انتهاء المنصة.
         const exp = t && (t.renewal === "permanent_page_token" || t.renewal === "static") ? null : tokenExpiry(p.id);
-        return { id: p.id, connected: c?.status === "connected", providerVerified: c?.providerVerified === true, expiresAt: exp, tokenReadable: tokenReadable(p.id), autoRenew: t ? autoRenewable(t, nowMs) : false, reauthNeeded: c?.status === "reauth_needed" || (c?.status === "connected" && c?.providerVerified !== true), disconnectedSince: platformDisconnectedSince(p.id), wasLinked: Boolean(c?.connectedAt || c?.accountId || c?.status === "reauth_needed") };
+        const unverified = c?.status === "connected" && c?.providerVerified !== true;
+        const verificationGrace = unverified && withinPlatformVerificationGrace(c?.connectedAt, nowMs);
+        return { id: p.id, status: String(c?.status || "disconnected"), connected: c?.status === "connected" && c?.providerVerified === true, providerVerified: c?.providerVerified === true, expiresAt: exp, tokenReadable: tokenReadable(p.id), autoRenew: t ? autoRenewable(t, nowMs) : false, reauthNeeded: c?.status === "reauth_needed" || (unverified && !verificationGrace), disconnectedSince: platformDisconnectedSince(p.id), wasLinked: Boolean(c?.connectedAt || c?.accountId || c?.status === "reauth_needed"), connectedAt: c?.connectedAt || null };
       });
     })(),
     reauthUnread: owner.filter((n) => !n.read && /reauth/.test(String(n.type || ""))).length,
@@ -16984,7 +16994,7 @@ function refreshForecasts(): void {
     const needs: Forecast[] = ownerTokenNeeds(tStates, nowMs).map((n) => ({ ...n, owner: "owner" as const }));
     const built = buildForecasts({
       nowMs,
-      platforms: f.platforms.map((p) => { const t = tById.get(p.id); return { id: p.id, label: platformAr(p.id), connected: p.connected, expiresAt: t ? (t.accessExpiresAt ? new Date(t.accessExpiresAt).toISOString() : null) : p.expiresAt, refreshable: t ? autoRenewable(t, nowMs) : false, reauthNeeded: p.reauthNeeded === true, disconnectedSince: p.disconnectedSince || null, wasLinked: p.wasLinked === true }; }),
+      platforms: f.platforms.map((p) => { const t = tById.get(p.id); return { id: p.id, label: platformAr(p.id), connected: p.connected, expiresAt: t ? (t.accessExpiresAt ? new Date(t.accessExpiresAt).toISOString() : null) : p.expiresAt, refreshable: t ? autoRenewable(t, nowMs) : false, reauthNeeded: p.reauthNeeded === true, disconnectedSince: p.disconnectedSince || null, wasLinked: p.wasLinked === true, unverifiedConnected: p.status === "connected" && p.providerVerified !== true, connectedAt: p.connectedAt || null }; }),
       collections: f.collections.map((c) => ({ key: c.key, label: COLLECTION_AR[c.key] || c.key, size: c.size, cap: COLLECTION_CAPS[c.key], growthPerDay: c.growthPerDay })),
       memory: { mb: f.memoryMb, limitMb: f.limitMb, slopeMbPerHour: f.memorySlopeMbPerHour },
       youtubeQuota: yq && typeof yq.usedPercent === "number" ? { usedPercent: yq.usedPercent, resetInHours: hoursUntilPacificMidnight(nowMs) } : null,
@@ -20723,10 +20733,13 @@ function syncOwnerReauthAlerts(): void {
   const connections = Array.from(platformConnections.values()).map((c: any) => {
     const wasLinked = Boolean(c.connectedAt || c.accountId);
     const refreshable = platformTokenRefreshable(String(c.platform), nowMs, tStates);
+    const unverified = c.status === "connected" && c.providerVerified !== true;
+    const verificationGrace = unverified && withinPlatformVerificationGrace(c.connectedAt, nowMs);
     return {
       platform: String(c.platform), status: c.status, providerVerified: c.providerVerified === true, reason: c.platform === "youtube" ? youtubeReauthReason() : null,
-      reauthRequired: c.status === "reauth_needed" || (c.status === "connected" && c.providerVerified !== true) || (wasLinked && c.status !== "connected" && !refreshable),
+      reauthRequired: c.status === "reauth_needed" || (unverified && !verificationGrace) || (wasLinked && c.status !== "connected" && !refreshable),
       disconnectedSince: platformDisconnectedSince(String(c.platform)),
+      connectedAt: c.connectedAt || null,
     };
   });
   const before = ownerAlertState.pending;

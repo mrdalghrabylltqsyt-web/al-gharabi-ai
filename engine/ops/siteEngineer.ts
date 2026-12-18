@@ -16,6 +16,7 @@
  */
 
 import { REPAIR_CYCLE_POLICY, pruneRepairState, type OwnerEscalation, type RepairCycle } from './repairCycle';
+import { withinPlatformVerificationGrace } from './platformVerification';
 
 export type EngineerModule =
   | 'core' | 'owner' | 'auth' | 'agents' | 'platforms' | 'external' | 'gate' | 'automation'
@@ -59,6 +60,8 @@ export interface PlatformReachState {
   disconnectedSince?: string | null;
   /** هل سبق ربط المنصة فعلاً؟ يمنع اعتبار المنصات غير المربوطة يوماً عطلاً. */
   wasLinked?: boolean;
+  /** وقت الربط الأخير — أساس فترة السماح قبل اعتبار «connected بلا إثبات» عطلاً. */
+  connectedAt?: string | null;
 }
 
 export interface EngineerSnapshot {
@@ -69,7 +72,7 @@ export interface EngineerSnapshot {
   cycles: Array<{ key: string; label: string; cadenceMs: number | null; lastRunAt: string | null; active: boolean; deferred: boolean }>;
   backup: { configured: boolean; level: 'ok' | 'warning' | 'critical' | null; running: boolean; lastSuccessAt: string | null; consecutiveFailures: number };
   metaFailing: Array<{ platform: string; code: string | null; streak: number }>;
-  youtube: { connected: boolean; consecutiveErrors: number; lastError: string | null; status?: string; providerVerified?: boolean; tokenRefreshable?: boolean; disconnectedSince?: string | null };
+  youtube: { connected: boolean; consecutiveErrors: number; lastError: string | null; status?: string; providerVerified?: boolean; tokenRefreshable?: boolean; disconnectedSince?: string | null; connectedAt?: string | null };
   /** حالة كل المنصات (اختياري للتوافق مع اللقطات القديمة). */
   platforms?: PlatformReachState[];
   memoryMb: number;
@@ -155,11 +158,14 @@ export function detectIncidents(s: EngineerSnapshot, streaks: Record<string, num
     tokenRefreshable: s.youtube.tokenRefreshable ?? true,
     disconnectedSince: s.youtube.disconnectedSince ?? null,
     wasLinked: true,
+    connectedAt: s.youtube.connectedAt ?? null,
   }];
   for (const p of platformStates) {
     if (p.connected || p.wasLinked === false) continue;
     const reauth = p.status === 'reauth_needed';
     const unverified = p.status === 'connected' && !p.connected;
+    // ربط جديد لم يكتمل إثباته بعد: لا نُنذر في أول 30 دقيقة.
+    if (unverified && withinPlatformVerificationGrace(p.connectedAt, s.nowMs)) continue;
     const noAutoRenewal = p.tokenRefreshable === false;
     if (!reauth && !unverified && !noAutoRenewal) continue;
     const label = p.label || platformLabel(p.id);
