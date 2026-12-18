@@ -94,6 +94,14 @@ export interface DefectRepair {
   attempts: number;
   /** كيف أُغلق: إصلاح المهندس، أو تحقّق المهندس من زواله (بعد المالك/نسخة جديدة/دون تدخّل). */
   closure?: 'repair' | 'verified_gone';
+  /** دورة الإصلاح: السبب الجذري المحدد (لا وصف عام). */
+  rootCause?: string;
+  /** الإجراء الفعلي الذي نُفِّذ (أو الإجراء المطلوب من المالك). */
+  action?: string;
+  /** نتيجة التحقق الحقيقي بعد الإجراء. */
+  verification?: string;
+  /** متى جرى التحقق. */
+  verifiedAt?: string;
 }
 
 export interface DefectLedger {
@@ -385,10 +393,20 @@ export function classifyFailure(ev: FailureEvent): Diagnosis | null {
   m = /\[dr-backup\]\s+outcome=(\w+).*?\bms=(\d+)/i.exec(text) || /\[dr-backup\]\s+outcome=(\w+)/i.exec(text);
   if (m) {
     const outcome = m[1]; const ms = Number(m[2] || 0);
-    if (outcome === 'failed') return {
-      kind: 'provider', severity: 'critical', owner: 'engineer', key: 'backup-failed',
-      title: 'النسخ الاحتياطي فشل', diagnosis: `نتيجة الدورة: ${outcome}.`, fix: 'المهندس يعيد الدورة؛ إن تكرر فراجع تفويض Drive ومساحته.',
-    };
+    if (outcome === 'failed') {
+      // رفض Google لرمز تفويض Drive: ليس عطلاً يعالجه تكرار النسخ — إصلاحه إعادة ربط بيد المالك.
+      // يُصنَّف إعداداً (لا مزوّداً) فلا يعيد المهندس المحاولة بلا نهاية، ويُصعَّد مرة واحدة برابط جاهز.
+      if (/drive_reauth_required|REAUTHORIZATION_NEEDED|invalid_grant|no_refresh_token|refresh_token_undecryptable/i.test(text)) return {
+        kind: 'config', severity: 'critical', owner: 'owner', key: 'backup-reauth',
+        title: 'النسخة الاحتياطية متوقفة: يلزم إعادة تفويض Google Drive',
+        diagnosis: 'رفض Google رمز تجديد Drive المخزّن (invalid_grant/أُلغي التفويض) — كل دورة نسخ تفشل بالسبب نفسه ولا يصلحها التكرار.',
+        fix: 'افتح «النسخ السحابي» واضغط «إعادة الربط بنقرة واحدة» ووافق بحساب Google نفسه. لا تُعد المحاولة تلقائياً قبل ذلك.',
+      };
+      return {
+        kind: 'provider', severity: 'critical', owner: 'engineer', key: 'backup-failed',
+        title: 'النسخ الاحتياطي فشل', diagnosis: `نتيجة الدورة: ${outcome}.`, fix: 'المهندس يعيد الدورة؛ إن تكرر فراجع تفويض Drive ومساحته.',
+      };
+    }
     if (ms >= LEDGER_POLICY.slowBackupMs) return {
       kind: 'performance', severity: 'warning', owner: 'developer', key: 'backup-slow',
       title: 'النسخ الاحتياطي بطيء جداً',
@@ -547,6 +565,10 @@ export function sweepLedger(ledger: DefectLedger, opts: { nowMs: number; version
         at: atIso, outcome: 'fixed', closure: 'verified_gone', attempts: g.repair?.attempts || 0,
         summary: `تحققتُ من زواله ${who}: لم يتكرر منذ ${hours} ساعة${isCode ? ` على النسخة ${opts.version}` : ''}.`.slice(0, 300),
         steps: [`✓ آخر ظهور: ${g.lastAt}`, `✓ لا ظهور جديد منذ ${hours} ساعة${isCode ? ` على النسخة الجديدة ${opts.version}` : ''}`],
+        rootCause: g.repair?.rootCause || g.diagnosis || g.title,
+        action: g.repair?.action || 'إعادة فحص حية بعد الإجراء/النشر',
+        verification: `لا ظهور جديد منذ ${hours} ساعة${isCode ? ` على النسخة ${opts.version}` : ''} (آخر ظهور ${g.lastAt})`,
+        verifiedAt: atIso,
       };
       g.status = 'resolved'; g.resolvedAt = atIso; g.resolvedBy = 'auto';
       resolved.push(g.fp);
@@ -605,7 +627,7 @@ export function normalizeLedger(raw: any): DefectLedger {
       regressions: g.kind === 'config' && g.owner === 'owner' && g.resolvedBy !== 'owner' ? 0 : Number(g.regressions) || 0, firstVersion: g.firstVersion || null, lastVersion: g.lastVersion || null,
       rule: typeof g.rule === 'string' ? g.rule : '', lastMethod: g.lastMethod ? String(g.lastMethod) : null, lastPath: g.lastPath ? String(g.lastPath) : null,
       repair: g.repair && typeof g.repair === 'object' && typeof g.repair.summary === 'string'
-        ? { at: String(g.repair.at || ''), outcome: ['fixed', 'failed', 'owner', 'developer'].includes(g.repair.outcome) ? g.repair.outcome : 'failed', summary: g.repair.summary, steps: Array.isArray(g.repair.steps) ? g.repair.steps.slice(0, 8).map(String) : [], attempts: Number(g.repair.attempts) || 0, ...(g.repair.closure === 'repair' || g.repair.closure === 'verified_gone' ? { closure: g.repair.closure } : {}) }
+        ? { at: String(g.repair.at || ''), outcome: ['fixed', 'failed', 'owner', 'developer'].includes(g.repair.outcome) ? g.repair.outcome : 'failed', summary: g.repair.summary, steps: Array.isArray(g.repair.steps) ? g.repair.steps.slice(0, 8).map(String) : [], attempts: Number(g.repair.attempts) || 0, ...(g.repair.closure === 'repair' || g.repair.closure === 'verified_gone' ? { closure: g.repair.closure } : {}), ...(typeof g.repair.rootCause === 'string' ? { rootCause: g.repair.rootCause.slice(0, 300) } : {}), ...(typeof g.repair.action === 'string' ? { action: g.repair.action.slice(0, 300) } : {}), ...(typeof g.repair.verification === 'string' ? { verification: g.repair.verification.slice(0, 300) } : {}), ...(typeof g.repair.verifiedAt === 'string' ? { verifiedAt: g.repair.verifiedAt } : {}) }
         : null,
     };
   }
@@ -724,11 +746,19 @@ export function backupSpeedVerdict(input: {
 }
 
 /** يسجّل نتيجة محاولة إصلاح على العطل نفسه؛ النجاح المتحقَّق يغلقه «أصلحه المهندس». */
-export function recordRepair(ledger: DefectLedger, fp: string, r: { outcome: DefectRepair['outcome']; summary: string; steps: string[]; nowMs: number }): DefectGroup | null {
+export function recordRepair(ledger: DefectLedger, fp: string, r: { outcome: DefectRepair['outcome']; summary: string; steps: string[]; nowMs: number; rootCause?: string; action?: string; verification?: string; verifiedAt?: string }): DefectGroup | null {
   const g = ledger.groups[fp];
   if (!g) return null;
   const attempts = (g.repair?.attempts || 0) + 1;
-  g.repair = { at: new Date(r.nowMs).toISOString(), outcome: r.outcome, summary: r.summary.slice(0, 300), steps: r.steps.slice(0, 8).map((x) => String(x).slice(0, 200)), attempts, ...(r.outcome === 'fixed' ? { closure: 'repair' as const } : {}) };
+  const at = new Date(r.nowMs).toISOString();
+  g.repair = {
+    at, outcome: r.outcome, summary: r.summary.slice(0, 300), steps: r.steps.slice(0, 8).map((x) => String(x).slice(0, 200)), attempts,
+    ...(r.outcome === 'fixed' ? { closure: 'repair' as const } : {}),
+    ...(r.rootCause ? { rootCause: String(r.rootCause).slice(0, 300) } : {}),
+    ...(r.action ? { action: String(r.action).slice(0, 300) } : {}),
+    ...(r.verification ? { verification: String(r.verification).slice(0, 300) } : {}),
+    verifiedAt: r.verifiedAt || at,
+  };
   if (r.outcome === 'fixed') { g.status = 'resolved'; g.resolvedAt = g.repair.at; g.resolvedBy = 'engineer'; }
   return g;
 }

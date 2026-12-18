@@ -737,6 +737,11 @@ import { judgePlans, judgeStorage, bytesGrowthPerDay, PLAN_LABELS, type PlanQuot
 import { judgePace, pacedAllows, paceAllowedPercent, catchUpInMs, type PacePeriod } from "./engine/ops/quotaPacing";
 import tls from "tls";
 import { recordFailure, sweepLedger, markDefect, openDefects, ledgerSummary, normalizeLedger, emptyLedger, defectLogLine, repairPlanFor, backupSpeedVerdict, recordRepair, recentlyRepaired, countsAsRegression, isDeployOverlapCrash, normalizeRoute, LEDGER_POLICY, type DefectLedger, type FailureEvent, type RepairPlan } from "./engine/ops/defectLedger";
+import {
+  REPAIR_CYCLE_POLICY, buildRepairCycle, canAttempt, recordAttempt, recordVerification, closeVerifiedGone,
+  markOwner, markDeveloper, ownerNeedFor, escalateOwnerOnce, clearOwnerEscalation, pruneRepairState,
+  triageEscalations, triageNotifications, summarizeRepairCycles, type RepairCycle, type OwnerNeed,
+} from "./engine/ops/repairCycle";
 import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal, ownerTokenNeeds, autoRenewable, shouldMarkReauth, keeperSummary, leadFor, fmtDur, type TokenState, type RenewalKind, type KeeperRun } from "./engine/ops/tokenKeeper";
 import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
 import { buildOwnIdentity, customerVoices, type OwnIdentity } from "./engine/social/ownVoice";
@@ -11461,6 +11466,60 @@ function fivePlatformReadinessReport() {
   return buildFivePlatformReadiness(inputs, { sendMode: commercialSendMode, nowMs });
 }
 
+/**
+ * حالة كل منصة **بدليل** (بلا ادّعاء اتصال): `connected` لا تكون true إلا إذا كانت
+ * الحالة المحفوظة `connected` و`providerVerified === true` من المزوّد. لكل منصة غير
+ * متصلة/غير تشغيلية يُذكر السبب الحقيقي (لا اتصال، رفض مزوّد، رمز منتهٍ، آخر قراءة/نشر فشل).
+ */
+function platformEvidenceReport() {
+  const nowMs = Date.now();
+  const five: any = (() => { try { return fivePlatformReadinessReport(); } catch { return { platforms: [] }; } })();
+  const fiveBy = new Map<string, any>(((five?.rows || []) as any[]).map((p: any) => [String(p.platform), p]));
+  const tokens = (() => { try { return tokenStates(); } catch { return [] as TokenState[]; } })();
+  const records: any[] = ((workspace as any).publishRecords || []) as any[];
+  const rows = SUPPORTED_PLATFORMS.map((p: any) => {
+    const id = String(p.id);
+    const conn: any = platformConnections.get(id);
+    const tok: any = tokens.find((t) => t.id === id);
+    const fr: any = fiveBy.get(id);
+    const readLine = (fr?.lines || []).find((l: any) => l.key === 'read') || null;
+    const lastPublish = records.find((r) => r?.platform === id) || null;
+    const reasons: string[] = [];
+    if (!conn) reasons.push('لا اتصال مسجّل: لم يكتمل OAuth لهذه المنصة.');
+    else if (conn.status !== 'connected') reasons.push(`حالة الاتصال «${conn.status}»${conn.lastError ? `: ${conn.lastError}` : ''}.`);
+    else if (conn.providerVerified !== true) reasons.push('الاتصال غير موثّق من المزوّد (providerVerified=false) — لا يُعدّ اتصالاً.');
+    if (tok?.accessExpiresAt && tok.accessExpiresAt < nowMs) reasons.push(`رمز الوصول انتهى في ${new Date(tok.accessExpiresAt).toISOString()}.`);
+    if (readLine && readLine.state === 'blocked') reasons.push(`آخر قراءة فشلت: ${String(readLine.detail || '').slice(0, 140)}.`);
+    if (fr?.state === 'blocked' && !reasons.length) reasons.push('جاهزية المنصة محجوبة — راجع مركز ربط المنصات.');
+    if (lastPublish && lastPublish.state === 'failed') reasons.push(`آخر نشر فشل (${lastPublish.code || 'خطأ'}).`);
+    if (id === 'tiktok') reasons.push('TikTok: الاتصال قد يكون قائماً لكن النشر العام مقيّد بمراجعة التطبيق (public/terms/privacy/OAuth مجمّدة).');
+    const verified = Boolean(conn && conn.status === 'connected' && conn.providerVerified === true);
+    return {
+      platform: id, name: p.name || id,
+      connected: verified,
+      providerVerified: Boolean(conn?.providerVerified),
+      operational: verified && reasons.length === 0,
+      reasons,
+      evidence: {
+        status: conn?.status || null, accountId: conn?.accountId || null, accountName: conn?.accountName || null,
+        connectedAt: conn?.connectedAt || null, lastSyncAt: conn?.lastSyncAt || null, provider: conn?.provider || null,
+        tokenExpiresAt: tok?.accessExpiresAt ? new Date(tok.accessExpiresAt).toISOString() : null,
+        renewal: tok?.renewal || null, hasRefreshToken: Boolean(tok?.hasRefreshToken), appConfigured: tok?.appConfigured !== false,
+        lastRead: fr?.read || null,
+        lastPublish: lastPublish ? { at: lastPublish.executedAt || null, state: lastPublish.state || null, code: lastPublish.code || null } : null,
+      },
+    };
+  });
+  return {
+    generatedAt: new Date().toISOString(),
+    connected: rows.filter((r) => r.connected).length,
+    operational: rows.filter((r) => r.operational).length,
+    total: rows.length,
+    rows,
+    note: 'connected=true فقط عند status=connected وproviderVerified=true من المزوّد. لا يُدّعى اتصال بلا إثبات.',
+  };
+}
+
 app.get("/api/platforms/five-readiness", requireOwner, (_req, res) => {
   res.json({ success: true, ...fivePlatformReadinessReport(), sendMode: commercialSendMode, generatedAt: new Date().toISOString(), usesGemini: false });
 });
@@ -15565,9 +15624,18 @@ const engAfter = (iso: string | null | undefined, ms: number) => { const t = iso
 const engResText = (r: any) => (r?.ok ? "نجحت" : `لم تنجح: ${String(r?.error || r?.result?.skipped || r?.reason || "سبب غير معروف").slice(0, 100)}`);
 
 /** نتيجة محاولة الإصلاح تُكتب على بطاقة العطل نفسه (وتُغلقه عند النجاح المتحقَّق). */
-function defectRepairOutcome(fp: string, outcome: "fixed" | "failed" | "owner" | "developer", summary: string, steps: ReportStep[]): void {
+function defectRepairOutcome(
+  fp: string,
+  outcome: "fixed" | "failed" | "owner" | "developer",
+  summary: string,
+  steps: ReportStep[],
+  detail: { rootCause?: string; action?: string; verification?: string } = {},
+): void {
   try {
-    const g = recordRepair(defectLedger, fp, { outcome, summary, steps: steps.map((x) => `${x.ok ? "✓" : "✗"} ${x.label}: ${x.detail}`), nowMs: Date.now() });
+    const g = recordRepair(defectLedger, fp, {
+      outcome, summary, steps: steps.map((x) => `${x.ok ? "✓" : "✗"} ${x.label}: ${x.detail}`), nowMs: Date.now(),
+      rootCause: detail.rootCause, action: detail.action, verification: detail.verification,
+    });
     if (g && outcome === "fixed") console.log(`[defect] fixed fp=${g.fp} by=engineer title=${JSON.stringify(g.title)}`);
     scheduleDefectPersist();
   } catch { /* السجل لا يُسقط المهندس */ }
@@ -15813,24 +15881,76 @@ function engineerReport(inc: Incident, partial: Partial<EngineerReport> & { stat
     id: workspaceId("eng"), incidentKey: inc.key, kind: inc.kind, module: inc.module, severity: inc.severity, title: inc.title, evidence: inc.evidence,
     attempt: engineerMem(inc.key).attempts, startedAt: new Date(partial.startedMs).toISOString(), endedAt: new Date(end).toISOString(), durationMs: end - partial.startedMs,
     status: partial.status, steps: partial.steps, verification: partial.verification, summary: partial.summary, nextAction: partial.nextAction ?? null,
+    rootCause: partial.rootCause, action: partial.action, verificationResult: partial.verificationResult,
   };
+}
+
+/** وصف خطة الإصلاح (لا الخطة القابلة للتنفيذ) لحادثة: من سجل الأعطال أو من نوعها. */
+function repairDescriptorFor(inc: Incident): RepairPlan {
+  if (inc.kind === "defect_fix") {
+    const g = defectLedger.groups[String(inc.target)];
+    return g ? effectiveRepairPlan(g) : { action: "developer" };
+  }
+  if (inc.kind === "storage_down" || inc.kind === "meta_read_failing" || inc.kind === "youtube_errors") {
+    return { action: "owner", instructions: inc.needsOwner || "أعد ربط المنصة/راجع إعدادها من مركز ربط المنصات." };
+  }
+  if (inc.kind === "cycle_stale") return { action: "verify_server", path: "/api/health" };
+  return { action: "verify_server", path: "/api/health" };
+}
+
+/** دورة الإصلاح لحادثة: تُنشأ مرة واحدة وتُحدَّث بالسبب الجذري والإجراء والتحقق. */
+function engineerCycleFor(inc: Incident, plan: RepairPlan | null): RepairCycle {
+  const existing = engineerState.repairCycles[inc.key];
+  if (existing) return existing;
+  const g = inc.kind === "defect_fix" ? defectLedger.groups[String(inc.target)] : null;
+  const effectivePlan = plan || repairDescriptorFor(inc);
+  const cycle = buildRepairCycle({
+    key: inc.key, fp: g?.fp ?? (inc.kind === "defect_fix" ? String(inc.target) : null),
+    title: inc.title, rule: g?.rule || String(inc.kind), diagnosis: g?.diagnosis || inc.evidence.join(" · "),
+    evidence: (g?.samples?.length ? g.samples : inc.evidence).slice(0, 3), plan: effectivePlan, incidentKind: String(inc.kind),
+  }, Date.now());
+  engineerState.repairCycles[inc.key] = cycle;
+  return cycle;
 }
 
 /** تنفيذ مهمة إصلاح واحدة: يتحرك ← يعمل خطوة بخطوة ← يتحقق ← يقرّر ← يكتب التقرير. */
 async function engineerRepair(inc: Incident): Promise<void> {
   const plan = engineerPlaybook(inc);
   const t0 = Date.now();
+  const cycle = engineerCycleFor(inc, repairDescriptorFor(inc));
   const mem = engineerMem(inc.key);
-  mem.attempts += 1; mem.lastAttemptAt = t0;
+  const gate = canAttempt(cycle, t0);
+  if (!gate.ok) {
+    // لا محاولة جديدة: بيد المالك/الكود أو انتهى السقف/التباعد. يُصعَّد أو يُنتظر بصراحة.
+    const steps: ReportStep[] = [{ at: new Date().toISOString(), label: "بوابة المحاولة", ok: false, detail: gate.reason }];
+    if (cycle.outcome === "owner" || cycle.outcome === "developer" || cycle.outcome === "failed") engineerEscalate(inc, steps, gate.reason, t0, cycle);
+    else {
+      const waitMin = Math.max(1, Math.round(gate.waitMs / 60000));
+      addReport(engineerState, engineerReport(inc, {
+        status: "retrying", steps, verification: gate.reason, summary: `لن أعيد محاولة «${inc.title}» الآن: ${gate.reason}${gate.waitMs ? ` (بعد ${waitMin} د)` : ""}.`,
+        startedMs: t0, nextAction: gate.waitMs ? `بعد ${waitMin} د` : gate.reason,
+        rootCause: cycle.rootCause.summary, action: cycle.actionDetail, verificationResult: gate.reason,
+      }));
+    }
+    return;
+  }
+  recordAttempt(cycle, t0);
+  mem.attempts = cycle.attempts; mem.lastAttemptAt = t0;
   engineerState.actions.push(t0);
   const steps: ReportStep[] = [];
   engineerJob = { id: workspaceId("job"), incidentKey: inc.key, module: inc.module, title: inc.title, kind: inc.kind, startedAt: new Date(t0).toISOString(), phase: "working", step: "التشخيص", steps };
   liveEvent({ module: inc.module as any, level: "warn", title: `🕷 المهندس يتجه إلى: ${inc.title}`, text: inc.evidence.join(" · ").slice(0, 150) });
   audit("site-engineer", "engineer_dispatched", `${inc.key} attempt=${mem.attempts}`);
-  steps.push({ at: new Date().toISOString(), label: "التشخيص", ok: true, detail: inc.evidence.join(" · ") });
+  steps.push({ at: new Date().toISOString(), label: "التشخيص", ok: true, detail: `السبب الجذري: ${cycle.rootCause.summary}`.slice(0, 300) });
   if (!plan) {
     steps.push({ at: new Date().toISOString(), label: "البحث عن إصلاح آمن", ok: false, detail: "لا يوجد إصلاح آمن معروف لهذا العطل" });
-    engineerEscalate(inc, steps, "لا يوجد إصلاح آلي آمن لهذا العطل", t0);
+    engineerEscalate(inc, steps, "لا يوجد إصلاح آلي آمن لهذا العطل", t0, cycle);
+    return;
+  }
+  if (cycle.outcome === "owner") {
+    // خطة الإصلاح نفسها بيد المالك (ربط/إذن/مخطط/إعداد): لا ننفّذ خطوات لا تملكها.
+    steps.push({ at: new Date().toISOString(), label: "الإجراء المطلوب", ok: false, detail: cycle.actionDetail });
+    engineerEscalate(inc, steps, cycle.actionDetail, t0, cycle);
     return;
   }
   for (const st of plan.steps) {
@@ -15844,32 +15964,116 @@ async function engineerRepair(inc: Incident): Promise<void> {
   engineerJob.phase = "verifying"; engineerJob.step = "التحقق";
   const v = (() => { try { return plan.verify(t0); } catch (e: any) { return { ok: false, detail: String(e?.message || "تعذّر التحقق").slice(0, 120) }; } })();
   steps.push({ at: new Date().toISOString(), label: "التحقق من زوال العطل", ok: v.ok, detail: v.detail });
+  recordVerification(cycle, { ok: v.ok, method: "live_check", detail: v.detail }, Date.now());
+  const detail = { rootCause: cycle.rootCause.summary, action: cycle.actionDetail, verification: v.ok ? v.detail : `لم يتحقق: ${v.detail}` };
   if (v.ok) {
-    addReport(engineerState, engineerReport(inc, { status: "resolved", steps, verification: v.detail, summary: `أُصلح «${inc.title}» في المحاولة ${mem.attempts} وتحقّقتُ من زوال العطل.`, startedMs: t0 }));
-    if (inc.kind === "defect_fix") defectRepairOutcome(String(inc.target), "fixed", `أُصلح وتحقّقتُ: ${v.detail}`, steps);
+    clearOwnerEscalation(engineerState.ownerEscalations, inc.key);
+    addReport(engineerState, engineerReport(inc, {
+      status: "resolved", steps, verification: v.detail, summary: `أُصلح «${inc.title}» في المحاولة ${mem.attempts} وتحقّقتُ من زوال العطل.`,
+      startedMs: t0, rootCause: detail.rootCause, action: detail.action, verificationResult: v.detail,
+    }));
+    if (inc.kind === "defect_fix") defectRepairOutcome(String(inc.target), "fixed", `أُصلح وتحقّقتُ: ${v.detail}`, steps, detail);
     delete engineerState.incidents[inc.key];
     liveEvent({ module: inc.module as any, level: "ok", title: `✅ المهندس أصلح: ${inc.title}`, text: v.detail.slice(0, 150) });
     audit("site-engineer", "engineer_resolved", inc.key);
     if (inc.severity === "critical") pushNotification("owner", "engineer_report", `المهندس المشرف أصلح: ${inc.title}`, `${v.detail}. التقرير الكامل في غرفة العقل الحية.`, "info", "live_room");
-  } else if (mem.attempts >= ENGINEER_POLICY.maxAttempts) {
-    engineerEscalate(inc, steps, `بقي العطل بعد ${mem.attempts} محاولات (${v.detail})`, t0);
+  } else if (cycle.outcome === "failed" || mem.attempts >= ENGINEER_POLICY.maxAttempts) {
+    engineerEscalate(inc, steps, `بقي العطل بعد ${mem.attempts} محاولات (${v.detail})`, t0, cycle);
   } else {
-    const waitMin = Math.round(ENGINEER_POLICY.backoffMs[Math.min(mem.attempts, ENGINEER_POLICY.backoffMs.length - 1)] / 60000);
-    if (inc.kind === "defect_fix") defectRepairOutcome(String(inc.target), "failed", `المحاولة ${mem.attempts} لم تُزل العطل (${v.detail}) — سأعيد`, steps);
-    addReport(engineerState, engineerReport(inc, { status: "retrying", steps, verification: v.detail, summary: `لم يزُل العطل بعد المحاولة ${mem.attempts} — سأعيد المحاولة بعد ${waitMin} دقيقة.`, startedMs: t0, nextAction: `محاولة ${mem.attempts + 1} بعد ${waitMin} د` }));
+    const nextMs = cycle.nextAttemptAt ? Date.parse(cycle.nextAttemptAt) : NaN;
+    const waitMin = Number.isFinite(nextMs) ? Math.max(1, Math.round((nextMs - Date.now()) / 60000)) : Math.round(ENGINEER_POLICY.backoffMs[Math.min(mem.attempts, ENGINEER_POLICY.backoffMs.length - 1)] / 60000);
+    if (inc.kind === "defect_fix") defectRepairOutcome(String(inc.target), "failed", `المحاولة ${mem.attempts} لم تُزل العطل (${v.detail}) — سأعيد`, steps, detail);
+    addReport(engineerState, engineerReport(inc, {
+      status: "retrying", steps, verification: v.detail, summary: `لم يزُل العطل بعد المحاولة ${mem.attempts} — سأعيد المحاولة بعد ${waitMin} دقيقة.`,
+      startedMs: t0, nextAction: `محاولة ${mem.attempts + 1} بعد ${waitMin} د`, rootCause: detail.rootCause, action: detail.action, verificationResult: detail.verification,
+    }));
     liveEvent({ module: inc.module as any, level: "warn", title: `⏳ المهندس سيعيد المحاولة: ${inc.title}`, text: `بعد ${waitMin} د — ${v.detail}`.slice(0, 150) });
   }
 }
 
-function engineerEscalate(inc: Incident, steps: ReportStep[], reason: string, t0: number): void {
+/** ما يحتاج المالك لحادثة ليست من سجل الأعطال (نسخة/تخزين/منصة). */
+function ownerNeedForIncident(inc: Incident): OwnerNeed {
+  const text = `${inc.title} ${inc.evidence.join(" ")}`;
+  if (/storage_down|DATABASE_URL|قاعدة البيانات غير/i.test(text)) return {
+    code: "platform_settings", reason: "قاعدة البيانات غير متاحة أو إعدادها ناقص.",
+    link: "live_room", linkLabel: "افتح غرفة المهندس", instructions: "راجع DATABASE_URL/حالة قاعدة البيانات في Render؛ لا يعدّل المهندس إعدادات المنصة.",
+  };
+  if (/190|token|رمز|invalid_grant|reauth|refresh/i.test(text)) return {
+    code: "platform_token_expired", reason: "رمز منصة منتهٍ أو ملغى لدى المزوّد.",
+    link: "platform_connections", linkLabel: "افتح «مركز ربط المنصات» وأعد الربط", instructions: "أعد ربط المنصة المتأثرة من مركز ربط المنصات. لا يُصلح انتهاء التفويض بإعادة المحاولة.",
+  };
+  return { code: "owner_decision", reason: inc.needsOwner || "قرار بيد المالك.", link: "live_room", linkLabel: "افتح غرفة المهندس", instructions: inc.needsOwner || "راجع التقرير واتخذ القرار." };
+}
+
+function engineerEscalate(inc: Incident, steps: ReportStep[], reason: string, t0: number, cycle?: RepairCycle): void {
   const mem = engineerMem(inc.key);
   mem.escalatedAt = Date.now();
-  if (inc.kind === "defect_fix") defectRepairOutcome(String(inc.target), inc.needsOwner ? "owner" : "failed", inc.needsOwner ? `يحتاج إجراءك: ${inc.needsOwner}` : `لم ينجح الإصلاح الآلي: ${reason}`, steps);
-  addReport(engineerState, engineerReport(inc, { status: "escalated", steps, verification: reason, summary: `صعّدتُ «${inc.title}» إليك: ${reason}.`, startedMs: t0, nextAction: inc.needsOwner || "يحتاج تدخّلك — لن أعيد المحاولة 6 ساعات" }));
-  liveEvent({ module: inc.module as any, level: "error", title: `🚨 المهندس يصعّد إليك: ${inc.title}`, text: (inc.needsOwner || reason).slice(0, 150) });
+  const c = cycle || engineerCycleFor(inc, repairDescriptorFor(inc));
+  const g = inc.kind === "defect_fix" ? defectLedger.groups[String(inc.target)] : null;
+  const need = ownerNeedFor({ rule: g?.rule || String(inc.kind), title: inc.title, diagnosis: g?.diagnosis || reason, evidence: g?.samples?.length ? g.samples : inc.evidence, plan: repairDescriptorFor(inc) })
+    || ownerNeedForIncident(inc);
+  // ما يحتاج المالك: يُرسل مرة واحدة برابط جاهز. لا نكرر تنبيهات التصعيد كل دورة.
+  const decision = escalateOwnerOnce(engineerState.ownerEscalations, { key: inc.key, title: inc.title, need }, Date.now(), {
+    hasUnread: () => {
+      try {
+        return workspaceNotifications().some((n: any) => !n.read && n.dedupeKey === `owner_escalation:${need.code}:${inc.key}`);
+      } catch { return false; }
+    },
+  });
+  if (c.outcome !== "developer") markOwner(c, decision.escalation, Date.now());
+  const actionText = need.instructions;
+  if (inc.kind === "defect_fix") defectRepairOutcome(String(inc.target), "owner", `يحتاج إجراءك: ${need.reason}`, steps, {
+    rootCause: c.rootCause.summary, action: actionText, verification: `لم يتحقق الإصلاح الآلي: ${reason}`,
+  });
+  addReport(engineerState, engineerReport(inc, {
+    status: "escalated", steps, verification: reason, summary: `صعّدتُ «${inc.title}» إليك: ${need.reason}.`,
+    startedMs: t0, nextAction: `${need.linkLabel}${decision.send ? "" : " (أُرسل سابقاً — لا تكرار)"}`,
+    rootCause: c.rootCause.summary, action: actionText, verificationResult: reason,
+  }));
+  liveEvent({ module: inc.module as any, level: "error", title: `🚨 المهندس يصعّد إليك: ${inc.title}`, text: `${need.reason} — ${need.linkLabel}`.slice(0, 150) });
   audit("site-engineer", "engineer_escalated", `${inc.key}: ${reason}`.slice(0, 200));
-  pushNotification("owner", "engineer_escalation", `المهندس المشرف يحتاجك: ${inc.title}`, `${inc.evidence.join(" · ")}. ${inc.needsOwner || reason}`.slice(0, 400), inc.severity === "critical" ? "critical" : "warning", "live_room");
+  if (decision.send) {
+    pushNotification("owner", "engineer_escalation", `المهندس المشرف يحتاجك: ${inc.title}`,
+      `${need.reason} ${need.instructions}`.slice(0, 400),
+      inc.severity === "critical" ? "critical" : "warning",
+      need.link,
+      `owner_escalation:${need.code}:${inc.key}`);
+  }
 }
+
+/**
+ * تصحيح التصعيدات المتراكمة: يُغلق **فقط** النسخ المكررة لنفس الحالة الخارجية (الأصل يبقى)،
+ * ويُعيد تصنيف الباقي بيد المالك. لا يُغلق تصعيد زبون حقيقي بلا دليل — ولا يُحذف شيء.
+ */
+function reconcileEscalations(nowMs: number): { open: number; closedDuplicates: number; triage: ReturnType<typeof triageEscalations> } {
+  const list = socialEscalationsList();
+  const triage = triageEscalations(list as any, nowMs);
+  if (!triage.duplicateIds.length) return { open: triage.open, closedDuplicates: 0, triage };
+  const ids = new Set(triage.duplicateIds);
+  const at = new Date(nowMs).toISOString();
+  for (const r of list) {
+    if (!ids.has(r.id)) continue;
+    r.state = "RESOLVED";
+    r.resolvedBy = "site-engineer";
+    r.resolvedAt = at;
+    r.updatedAt = at;
+  }
+  persistState();
+  const t = Date.now();
+  addReport(engineerState, {
+    id: workspaceId("eng"), incidentKey: "reconcile:escalations", kind: "patrol_fix" as any, module: "gate", severity: "warning",
+    title: `أغلقتُ ${ids.size} تصعيداً مكرراً بعد تحقق`, evidence: triage.rows.filter((r) => r.duplicateOf).slice(0, 8).map((r) => `${r.id} ← ${r.duplicateOf}`),
+    attempt: 1, startedAt: at, endedAt: at, durationMs: 0, status: "resolved",
+    steps: triage.rows.filter((r) => r.duplicateOf).slice(0, 12).map((r) => ({ at, label: `تصعيد ${r.id}`, ok: true, detail: `نسخة مكررة من ${r.duplicateOf} — الأصل ما زال مفتوحاً` })),
+    verification: "تطابق externalId مع تصعيد مفتوح أقدم؛ الأصل بقي مفتوحاً ولم يُغلق أي تصعيد فريد",
+    summary: `صحّحتُ ${ids.size} تصعيداً مكرراً؛ ${triage.open - ids.size} تصعيداً حقيقياً بقي بيد المالك.`,
+    nextAction: "التصعيدات الحقيقية تحتاج ردّك/قرارك", rootCause: "تصعيدات مكررة لنفس الحالة الخارجية (externalId واحد)",
+    action: "إغلاق النسخ المكررة فقط بعد التحقق من وجود الأصل", verificationResult: "الأصل مفتوح · المكرر مغلق",
+  });
+  audit("site-engineer", "escalations_deduped", `closed=${ids.size} open=${triage.open - ids.size}`);
+  return { open: triage.open - ids.size, closedDuplicates: ids.size, triage };
+}
+
 
 /** فحص واحد: رصد ← قرار ← (مهمة واحدة على الأكثر). لا يتداخل فحصان. */
 async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promise<void> {
@@ -15880,7 +16084,21 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
     engineerState.checks += 1;
     engineerState.lastCheckAt = new Date(nowMs).toISOString();
     // صيانة سجل الأعطال: ما غاب طويلاً (أو أُصلح بنسخة جديدة) يُعلَّم محلولاً.
-    try { if (sweepLedger(defectLedger, { nowMs, version: DEFECT_VERSION, versionSinceMs: DEFECT_BOOT_MS }).length) scheduleDefectPersist(); } catch { /* تجاهل */ }
+    try {
+      const swept = sweepLedger(defectLedger, { nowMs, version: DEFECT_VERSION, versionSinceMs: DEFECT_BOOT_MS });
+      if (swept.length) {
+        for (const fp of swept) {
+          const key = `defect:${fp}`;
+          const cyc = engineerState.repairCycles[key];
+          if (cyc && cyc.outcome !== "fixed") closeVerifiedGone(cyc, `أُغلق العطل في السجل بعد تحقق (لا ظهور جديد/نسخة جديدة)`, nowMs);
+          clearOwnerEscalation(engineerState.ownerEscalations, key);
+        }
+        scheduleDefectPersist();
+      }
+    } catch { /* تجاهل */ }
+    // تصحيح التصعيدات المتراكمة: المكرر فقط يُغلق بعد التحقق من وجود الأصل.
+    try { reconcileEscalations(nowMs); } catch { /* لا يُسقط الفحص */ }
+    try { pruneRepairState(engineerState, nowMs); } catch { /* التقليم لا يُسقط الفحص */ }
     // الأعطال الحقيقية المرصودة تدخل قائمة مهام المهندس: يُصلح ما له إصلاح، ويُحيل الباقي لمالكه.
     const defectIncidents = (() => { try { return incidentsFromDefects(openDefects(defectLedger).map((g) => ({ fp: g.fp, kind: g.kind, severity: g.severity, title: g.title, samples: g.samples, plan: effectiveRepairPlan(g) as any }))); } catch { return []; } })();
     const incidents = [...detectIncidents(engineerSnapshot(), engineerStreaks), ...incidentsFromPatrol(Object.values(patrolInspections).flatMap((m) => m.checks)), ...defectIncidents];
@@ -15889,7 +16107,13 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
     // المالك / تعافى) — لا اختفاء صامت. أعطال السجل تُوثَّق في السجل نفسه (repair.closure) فلا تكرار هنا.
     trackIncidents(engineerState, incidents, nowMs);
     const recovered = closeRecovered(engineerState, new Set(incidents.map((i) => i.key)), nowMs);
+    // دورة الإصلاح: حادثة لم تعد تظهر في الفحص الحي = تحقق فعلي بالزوال. يُغلق التصعيد ويُوثَّق.
     for (const c of recovered) {
+      const cyc = engineerState.repairCycles[c.key];
+      if (cyc && cyc.outcome !== "fixed") {
+        closeVerifiedGone(cyc, `لم تعد الحادثة تظهر في الفحص الحي (${c.how === "self" ? "تعافٍ ذاتي" : c.how === "after_owner" ? "بعد إجراء المالك" : "بعد الإصلاح"})`, nowMs);
+        clearOwnerEscalation(engineerState.ownerEscalations, c.key);
+      }
       if (c.key.startsWith("defect:")) continue;
       const t = Date.now();
       if (engineerState.reports.some((r) => r.incidentKey === c.key && (r.status === "resolved" || r.status === "self_recovered") && t - Date.parse(r.endedAt) < 10 * 60000)) continue;
@@ -15914,8 +16138,10 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
       } else if (d.incident.kind === "defect_fix") {
         // عيب في الكود نفسه: لا يُصلح بإعادة تشغيل شيء — يُحال لمهندس الكود (تعديل + اختبار + طلب دمج).
         const steps = [{ at: new Date().toISOString(), label: "التشخيص", ok: true, detail: d.incident.evidence.join(" · ").slice(0, 200) }, { at: new Date().toISOString(), label: "الإحالة لمهندس الكود", ok: true, detail: "يقرأ سطر [defect] من السجل ويفتح إصلاحاً في الكود مع اختبار" }];
-        addReport(engineerState, engineerReport(d.incident, { status: "monitoring", steps, verification: "عيب برمجي — الإصلاح يكون في الكود لا بإعادة تشغيل", summary: `«${d.incident.title}» عيب في الكود: أحلتُه لمهندس الكود ليصلحه بتعديل واختبار ويرسل لك طلب الدمج.`, startedMs: nowMs, nextAction: "مهندس الكود في دورته القادمة" }));
-        defectRepairOutcome(String(d.incident.target), "developer", "عيب في الكود — أُحيل لمهندس الكود (تعديل + اختبار + طلب دمج)", steps);
+        const cyc = engineerCycleFor(d.incident, repairDescriptorFor(d.incident));
+        markDeveloper(cyc, nowMs);
+        addReport(engineerState, engineerReport(d.incident, { status: "monitoring", steps, verification: "عيب برمجي — الإصلاح يكون في الكود لا بإعادة تشغيل", summary: `«${d.incident.title}» عيب في الكود: أحلتُه لمهندس الكود ليصلحه بتعديل واختبار ويرسل لك طلب الدمج.`, startedMs: nowMs, nextAction: "مهندس الكود في دورته القادمة", rootCause: cyc.rootCause.summary, action: cyc.actionDetail, verificationResult: "بانتظار تعديل الكود واختباره" }));
+        defectRepairOutcome(String(d.incident.target), "developer", "عيب في الكود — أُحيل لمهندس الكود (تعديل + اختبار + طلب دمج)", steps, { rootCause: cyc.rootCause.summary, action: cyc.actionDetail, verification: "لم يتحقق بعد — بيد مهندس الكود" });
       } else {
       addReport(engineerState, engineerReport(d.incident, { status: "monitoring", steps: [{ at: new Date().toISOString(), label: "المراقبة", ok: true, detail: d.incident.evidence.join(" · ") }], verification: "لا إجراء آمن تلقائياً — أراقب وأبلغك", summary: `أراقب «${d.incident.title}». لا إصلاح آلي آمن له (لا أعيد تشغيل الخادم بنفسي).`, startedMs: nowMs, nextAction: "إن استمر: راجع الاستهلاك أو خطة الاستضافة" }));
       pushNotification("owner", "engineer_monitoring", `المهندس المشرف يراقب: ${d.incident.title}`, d.incident.evidence.join(" · "), "warning", "live_room");
@@ -16490,6 +16716,8 @@ function engineerView(full = true) {
     // الأعطال الحقيقية المرصودة (500/استثناء/انهيار شاشة/رفض مزوّد/بطء) — هي ما يهم فعلاً.
     defects: (() => { try { return { summary: ledgerSummary(defectLedger), open: openDefects(defectLedger).slice(0, full ? 40 : 12), repaired: recentlyRepaired(defectLedger, Date.now()).slice(0, 10), closed: engineerClosures(Date.now()).slice(0, 25), version: DEFECT_VERSION }; } catch { return null; } })(),
     proactive: (() => { try { return proactiveView(full); } catch { return null; } })(),
+    // دورة الإصلاح: الجذر ← الإجراء ← التحقق، وما بقي بيد المالك (مرة واحدة برابط جاهز).
+    repair: (() => { try { const s = summarizeRepairCycles(engineerState.repairCycles, nowMs); return full ? s : { ...s, records: s.records.slice(0, 6) }; } catch { return null; } })(),
     // الحارس: الأمن + الحرّاس + الحافة + الخطط المجانية + الخزن.
     guardian: (() => { try { return guardianView(full); } catch { return null; } })(),
   };
@@ -16977,6 +17205,46 @@ function proactiveView(full = true) {
 
 app.get("/api/engineer", requireOwner, (_req, res) => {
   res.json({ success: true, engineer: { ...engineerView(), reports: engineerState.reports } });
+});
+// دورة الإصلاح: كل عطل بسبب جذري/إجراء/تحقق، وما يحتاج المالك مرة واحدة برابط جاهز.
+app.get("/api/engineer/repair-cycles", requireOwner, (_req, res) => {
+  const nowMs = Date.now();
+  const esc = (() => { try { return triageEscalations(socialEscalationsList() as any, nowMs); } catch { return null; } })();
+  const notif = (() => { try { return triageNotifications(workspaceNotifications(), notificationCauseCleared, nowMs); } catch { return null; } })();
+  res.json({
+    success: true,
+    generatedAt: new Date().toISOString(),
+    summary: summarizeRepairCycles(engineerState.repairCycles, nowMs),
+    ownerEscalations: Object.values(engineerState.ownerEscalations || {}),
+    escalations: esc,
+    notifications: notif,
+    policy: {
+      safeActions: ["retry_operation", "restart_internal", "clean_stuck", "verify", "reconcile"],
+      ownerOnly: ["drive_reauth_required", "platform_token_expired", "db_schema_change", "platform_settings", "owner_decision"],
+      maxAttempts: REPAIR_CYCLE_POLICY.maxAttempts,
+      backoffMinutes: REPAIR_CYCLE_POLICY.backoffMs.map((x) => Math.round(x / 60000)),
+      ownerEscalationTtlDays: Math.round(REPAIR_CYCLE_POLICY.ownerEscalationTtlMs / 86400000),
+    },
+  });
+});
+// حالة كل منصة بدليل — لا ادّعاء اتصال بلا providerVerified.
+app.get("/api/engineer/platform-status", requireOwner, (_req, res) => {
+  try { res.json({ success: true, ...platformEvidenceReport() }); }
+  catch (e: any) { res.status(500).json({ success: false, error: String(e?.message || "تعذّر بناء تقرير المنصات").slice(0, 120) }); }
+});
+// تصحيح فوري للتصعيدات/الإشعارات المتراكمة بعد تحقق حي (نفس ما يفعله الفحص الدوري).
+app.post("/api/engineer/reconcile", requireOwner, (req, res) => {
+  const nowMs = Date.now();
+  const esc = (() => { try { return reconcileEscalations(nowMs); } catch { return { open: 0, closedDuplicates: 0, triage: null }; } })();
+  try { runNotificationHygiene(); } catch { /* */ }
+  try { pruneRepairState(engineerState, nowMs); } catch { /* */ }
+  audit(((req as any).user as ServerUser)?.id || "owner", "engineer_reconcile", `duplicates=${esc.closedDuplicates}`);
+  persistEngineerState();
+  res.json({
+    success: true, at: new Date(nowMs).toISOString(),
+    escalations: { open: esc.open, closedDuplicates: esc.closedDuplicates, triage: esc.triage },
+    hygiene: lastHygiene,
+  });
 });
 app.post("/api/engineer/check", requireOwner, async (req, res) => {
   if (engineerBusy) return res.status(409).json({ success: false, error: "المهندس يعمل على مهمة الآن." });
@@ -21909,8 +22177,9 @@ app.get('/api/control/daily-brief', authenticateToken, (req,res)=>{
 
 // v10 finalization layer: notifications, audit query, provider adapter contract, webhook intake, exports, and final readiness.
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
-function pushNotification(userId:string|null, type:string, title:string, body:string, severity:"info"|"warning"|"critical"="info", link?:string){
-  const item={id:workspaceId("notif"),userId,title,body,type,severity,read:false,link:link||null,createdAt:new Date().toISOString()};
+function workspaceNotifications(): any[] { return (workspace as any).notifications || []; }
+function pushNotification(userId:string|null, type:string, title:string, body:string, severity:"info"|"warning"|"critical"="info", link?:string, dedupeKey?:string){
+  const item={id:workspaceId("notif"),userId,title,body,type,severity,read:false,link:link||null,dedupeKey:dedupeKey||null,createdAt:new Date().toISOString()};
   (workspace as any).notifications.unshift(item); (workspace as any).notifications=(workspace as any).notifications.slice(0,10000);
   // كل تنبيه يظهر لحظياً في غرفة العقل الحية (نبضة على قسمه) — لا تنبيه يمرّ بصمت.
   try {

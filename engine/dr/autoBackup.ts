@@ -133,7 +133,45 @@ export function parseLastSuccessAtMs(state: any): number | null {
   return Number.isFinite(t) ? t : null;
 }
 
-export type AutoBackupDecisionReason = 'not_due' | 'pressure_defer' | 'due' | 'retry_after_failure' | 'forced_stale';
+export type AutoBackupDecisionReason = 'not_due' | 'pressure_defer' | 'due' | 'retry_after_failure' | 'forced_stale' | 'owner_reauth_required';
+
+/**
+ * أعطال النسخ التي لا يملك المهندس إصلاحها: رمز تجديد Drive رفضه Google أو أُلغي.
+ * إعادة المحاولة عليها لا تُصلح شيئاً وتستهلك حصة Drive؛ تُصعَّد للمالك مرة واحدة برابط
+ * جاهز، وتُستأنف الجدولة فقط بعد تغيّر الرمز (إعادة ربط فعلية).
+ */
+export const OWNER_ACTIONABLE_BACKUP_CODES = Object.freeze([
+  'drive_reauth_required',
+  'REAUTHORIZATION_NEEDED',
+  'invalid_grant',
+  'unauthorized',
+  'no_refresh_token',
+  'refresh_token_undecryptable',
+]);
+
+export function isOwnerActionableBackupFailure(reason: unknown): boolean {
+  return OWNER_ACTIONABLE_BACKUP_CODES.includes(String(reason ?? ''));
+}
+
+/** الإجراء الجاهز للمالك عند فشل تفويض Drive (بلا أي سرّ). */
+export function backupOwnerAction(reason: unknown): {
+  code: 'drive_reauth_required';
+  nextAction: 'reauthorize_drive';
+  link: string;
+  linkLabel: string;
+  title: string;
+  message: string;
+} | null {
+  if (!isOwnerActionableBackupFailure(reason)) return null;
+  return {
+    code: 'drive_reauth_required',
+    nextAction: 'reauthorize_drive',
+    link: 'cloud_backup',
+    linkLabel: 'افتح النسخ السحابي ثم «إعادة الربط بنقرة واحدة»',
+    title: 'النسخة الاحتياطية متوقفة: يلزم إعادة تفويض Google Drive',
+    message: 'رفض Google رمز تفويض Drive المخزّن. لا تتكرر المحاولة تلقائياً حتى تعيد الربط من «النسخ السحابي»؛ البيانات الحالية محفوظة وآخر نقطة استعادة سليمة.',
+  };
+}
 
 /**
  * قرار التشغيل الموحّد: الاستحقاق (6 ساعات، أو 30 دقيقة بعد فشل) ثم الضغط (يُؤجّل
@@ -142,6 +180,8 @@ export type AutoBackupDecisionReason = 'not_due' | 'pressure_defer' | 'due' | 'r
 export function decideAutoBackupRun(input: {
   state: any; nowMs: number; intervalMs: number; trigger: string; pressureDefer: boolean;
   retryMs?: number; maxDeferMs?: number;
+  /** بصمة الرمز الحالي (بلا قيمة سرّية): تُقارن ببصمة آخر فشل تفويض. */
+  tokenFingerprint?: string | null;
 }): { run: boolean; reason: AutoBackupDecisionReason } {
   const retryMs = input.retryMs ?? AUTO_BACKUP_FAILURE_RETRY_MS;
   const maxDeferMs = input.maxDeferMs ?? AUTO_BACKUP_MAX_DEFER_MS;
@@ -150,6 +190,12 @@ export function decideAutoBackupRun(input: {
   const regularDue = isAutoBackupDue(lastRun, input.nowMs, input.intervalMs);
   const retryDue = lastFailed && lastRun != null && input.nowMs - lastRun >= retryMs;
   if (!regularDue && !retryDue) return { run: false, reason: 'not_due' };
+  // فشل تفويض Drive ليس عطلاً يعالجه التكرار: ننتظر إعادة ربط فعلية (تغيّر بصمة الرمز).
+  // المحاولة اليدوية/الإقلاع لا تُحجب، فيُسجَّل الفشل مرة واحدة وتُثبَّت بصمة الرمز.
+  if (lastFailed && isOwnerActionableBackupFailure(input.state?.lastError) && input.trigger === 'scheduled'
+    && (input.state?.lastFailureTokenFingerprint ?? null) === (input.tokenFingerprint ?? null)) {
+    return { run: false, reason: 'owner_reauth_required' };
+  }
   if (input.trigger === 'scheduled' && input.pressureDefer) {
     const lastSuccess = parseLastSuccessAtMs(input.state);
     const age = lastSuccess == null ? Number.POSITIVE_INFINITY : input.nowMs - lastSuccess;
