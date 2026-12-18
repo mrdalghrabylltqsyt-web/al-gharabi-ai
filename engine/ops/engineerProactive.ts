@@ -16,6 +16,8 @@
  * منطق صافٍ مختبر؛ لا شبكة ولا أسرار هنا.
  */
 
+import { withinPlatformVerificationGrace } from './platformVerification';
+
 export interface ProbeRoute {
   path: string;
   label: string;
@@ -154,7 +156,7 @@ export interface Forecast {
 
 export interface ForecastInput {
   nowMs: number;
-  platforms: Array<{ id: string; label: string; connected: boolean; expiresAt: string | null; refreshable: boolean }>;
+  platforms: Array<{ id: string; label: string; connected: boolean; expiresAt: string | null; refreshable: boolean; reauthNeeded?: boolean; disconnectedSince?: string | null; wasLinked?: boolean; unverifiedConnected?: boolean; connectedAt?: string | null }>;
   collections: Array<{ key: string; label: string; size: number; cap: number; growthPerDay: number | null }>;
   memory: { mb: number; limitMb: number; slopeMbPerHour: number | null };
   youtubeQuota: { usedPercent: number | null; resetInHours: number | null } | null;
@@ -166,11 +168,33 @@ export interface ForecastInput {
 
 const H = 3600000;
 const fmtH = (h: number) => (h < 1 ? `${Math.max(1, Math.round(h * 60))} دقيقة` : h < 48 ? `${Math.round(h)} ساعة` : `${Math.round(h / 24)} يوم`);
+const fmtSince = (ms: number) => {
+  const days = Math.floor(ms / 86400000);
+  if (days >= 2) return `${days} يوماً`;
+  const hours = Math.floor(ms / H);
+  if (hours >= 2) return `${hours} ساعة`;
+  return 'أقل من ساعة';
+};
 
 export function buildForecasts(f: ForecastInput): Forecast[] {
   const out: Forecast[] = [];
   for (const p of f.platforms) {
-    if (!p.connected || !p.expiresAt) continue;
+    if (!p.connected) {
+      // ربط جديد لم يكتمل إثباته بعد: لا توقع عطلاً في أول 30 دقيقة.
+      if (p.unverifiedConnected && withinPlatformVerificationGrace(p.connectedAt, f.nowMs)) continue;
+      // لا تتخطَّ المنصة المنقطعة: reauth_needed، أو منصة سبق ربطها وانقطعت بلا تجديد آلي.
+      if (!(p.reauthNeeded === true || (p.wasLinked === true && p.refreshable === false))) continue;
+      const sinceMs = p.disconnectedSince ? Date.parse(p.disconnectedSince) : NaN;
+      const since = Number.isFinite(sinceMs) && sinceMs <= f.nowMs ? ` منذ ${fmtSince(f.nowMs - sinceMs)}` : '';
+      out.push({
+        id: `disconnected:${p.id}`, severity: 'critical', etaHours: null, owner: 'owner',
+        title: `${p.label} منقطعة${since}`,
+        detail: 'لا قراءة ولا نشر ولا رد على هذه المنصة حتى إعادة الربط؛ التجديد الآلي لا يملك تفويضاً صالحاً.',
+        action: `أعد ربط ${p.label} من «مركز ربط المنصات» (دقيقة واحدة).`,
+      });
+      continue;
+    }
+    if (!p.expiresAt) continue;
     const hours = (Date.parse(p.expiresAt) - f.nowMs) / H;
     if (!Number.isFinite(hours) || hours > 10 * 24) continue;
     // يُجدَّد آلياً (حارس الرموز): ليس شأن المالك. إن انتهى رغم ذلك فهو عمل المهندس لا المالك.
