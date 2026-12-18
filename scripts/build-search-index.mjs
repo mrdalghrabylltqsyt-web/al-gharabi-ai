@@ -26,7 +26,7 @@ const compFile = {};
 for (const m of app.matchAll(/import\s*\{\s*([\w\s,]+)\}\s*from\s*'(\.\/components\/[^']+)'/g)) {
   for (const name of m[1].split(',').map((s) => s.trim()).filter(Boolean)) compFile[name] = m[2];
 }
-for (const m of app.matchAll(/const\s+(\w+)\s*=\s*lazy\(\(\)\s*=>\s*import\('(\.\/components\/[^']+)'\)/g)) compFile[m[1]] = m[2];
+for (const m of app.matchAll(/const\s+(\w+)\s*=\s*(?:lazy|lazyView)\(\(\)\s*=>\s*import\('(\.\/components\/[^']+)'\)/g)) compFile[m[1]] = m[2];
 
 // 2) التبويب ← المكوّن (من switch العرض).
 const tabs = [];

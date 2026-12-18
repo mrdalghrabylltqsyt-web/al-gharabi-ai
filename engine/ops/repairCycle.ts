@@ -21,8 +21,13 @@ import { type RepairPlan } from './defectLedger';
 export type PlanLike = RepairPlan | { action: string; [k: string]: any };
 
 export const REPAIR_CYCLE_POLICY = Object.freeze({
-  /** ثلاث محاولات كحد أقصى ثم تصعيد (نفس سياسة المهندس). */
+  /** سقف مطلق احتياطي (3)؛ التكرار الفعلي يحكمه `maxIdenticalAttempts`. */
   maxAttempts: 3,
+  /**
+   * لا يُعاد الإجراء نفسه أكثر من مرتين: تكرار ثالث بنفس الخطة بلا أثر ليس إصلاحاً
+   * بل إغراق. بعد فشلين يُصعَّد السبب الجذري بدليل بدل تكرار المحاولة.
+   */
+  maxIdenticalAttempts: 2,
   /** تباعد متدرّج بين المحاولات: 2 د ← 10 د ← 30 د. */
   backoffMs: [2 * 60000, 10 * 60000, 30 * 60000] as readonly number[],
   /** التصعيد للمالك يُرسل مرة واحدة؛ لا يُعاد قبل هذه المدة ما لم يزل السبب ثم عاد. */
@@ -277,6 +282,7 @@ export function buildRepairCycle(subject: RepairSubject, nowMs: number): RepairC
 /** هل يجوز محاولة الآن؟ (سقف + تباعد + ليست بيد المالك/مهندس الكود). */
 export function canAttempt(cycle: RepairCycle, nowMs: number): { ok: boolean; reason: string; waitMs: number } {
   if (cycle.outcome === 'fixed') return { ok: false, reason: 'أُغلق بعد تحقق', waitMs: 0 };
+  if (cycle.outcome === 'failed') return { ok: false, reason: 'فشل الإجراء ولم يُزل العطل — يُصعَّد بسببه الجذري', waitMs: 0 };
   if (cycle.outcome === 'owner') return { ok: false, reason: 'بيد المالك — لا محاولة آلية', waitMs: 0 };
   if (cycle.outcome === 'developer') return { ok: false, reason: 'عيب كود — بيد مهندس الكود', waitMs: 0 };
   if (cycle.attempts >= cycle.maxAttempts) return { ok: false, reason: `بلغ السقف (${cycle.maxAttempts}) — يُصعَّد`, waitMs: 0 };
@@ -308,7 +314,9 @@ export function recordVerification(cycle: RepairCycle, v: { ok: boolean; method:
   if (v.ok) {
     cycle.outcome = 'fixed';
     cycle.nextAttemptAt = null;
-  } else if (cycle.attempts >= cycle.maxAttempts) {
+  } else if (cycle.attempts >= REPAIR_CYCLE_POLICY.maxIdenticalAttempts || cycle.attempts >= cycle.maxAttempts) {
+    // الإجراء نفسه لم يُزل العطل مرتين: لا محاولة ثالثة مطابقة. يبقى السبب الجذري
+    // والدليل على البطاقة، ويتحرك التصعيد بدل تكرار ما لا يعمل.
     cycle.outcome = 'failed';
     cycle.nextAttemptAt = null;
   }
@@ -350,9 +358,12 @@ export function escalateOwnerOnce(
 ): { send: boolean; duplicate: boolean; escalation: OwnerEscalation } {
   const ttl = opts.ttlMs ?? REPAIR_CYCLE_POLICY.ownerEscalationTtlMs;
   const prev = map[input.key];
-  if (prev && prev.code === input.need.code && nowMs - Date.parse(prev.at) < ttl) return { send: false, duplicate: true, escalation: prev };
-  if (prev && prev.code === input.need.code && nowMs - Date.parse(prev.at) >= ttl) {
-    // انقضت المدة والسبب قائم: يُعاد التذكير مرة واحدة (لا كل دورة).
+  if (prev && nowMs - Date.parse(prev.at) < ttl) {
+    // تصعيد واحد لكل حادثة داخل المدة، ولو تغيّر كود الحاجة بين دورتين (كان تغيّر
+    // الكود يفتح تصعيداً ثانياً للحادثة نفسها فيصل المالك تنبيهان لسبب واحد).
+    const escalation: OwnerEscalation = { ...prev, ...input.need, at: prev.at, key: input.key, title: input.title };
+    map[input.key] = escalation;
+    return { send: false, duplicate: true, escalation };
   }
   if (opts.hasUnread && opts.hasUnread(input.need)) {
     const escalation: OwnerEscalation = { ...input.need, at: iso(nowMs), key: input.key, title: input.title };
@@ -459,6 +470,7 @@ export interface NotificationLike {
   severity?: string | null;
   read?: boolean;
   createdAt?: string | null;
+  dedupeKey?: string | null;
 }
 
 export interface NotificationTriageRow {
@@ -480,6 +492,7 @@ export function triageNotifications(
   rows: NotificationLike[],
   isCauseCleared: (n: NotificationLike) => boolean,
   nowMs: number,
+  familyKey?: (n: NotificationLike) => string,
 ): { unread: number; byType: Record<string, number>; verifiedClearIds: string[]; duplicateIds: string[]; rows: NotificationTriageRow[] } {
   const unread = (rows || []).filter((n) => n && !n.read).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   const byType: Record<string, number> = {};
@@ -493,7 +506,7 @@ export function triageNotifications(
     byType[type] = (byType[type] || 0) + 1;
     let cleared = false;
     try { cleared = Boolean(isCauseCleared(n)); } catch { cleared = false; }
-    const key = `${type}|${title.trim()}`;
+    const key = familyKey ? familyKey(n) : `${type}|${title.trim()}`;
     const duplicate = !cleared && seen.has(key);
     if (cleared) verifiedClearIds.push(n.id);
     else if (duplicate) duplicateIds.push(n.id);

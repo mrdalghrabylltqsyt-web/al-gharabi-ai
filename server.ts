@@ -743,7 +743,7 @@ import {
   triageEscalations, triageNotifications, summarizeRepairCycles, type RepairCycle, type OwnerNeed,
 } from "./engine/ops/repairCycle";
 import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal, ownerTokenNeeds, autoRenewable, shouldMarkReauth, keeperSummary, leadFor, fmtDur, type TokenState, type RenewalKind, type KeeperRun } from "./engine/ops/tokenKeeper";
-import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
+import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, reauthPlatformOf, notificationFamilyKey, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
 import { buildOwnIdentity, customerVoices, type OwnIdentity } from "./engine/social/ownVoice";
 import { memoryPressureAlert, baselineSlopePerHour } from "./engine/ops/memoryWatch";
 import { LiveWaiters, LIVE_WAIT_MAX_MS } from "./engine/ops/liveWait";
@@ -3009,7 +3009,7 @@ function markProviderReauthNeeded(platform: string, reason: string): void {
   void persistStateDurable();
   audit('system', `${platform}_reauth_needed`, reason || 'oauth_exception');
   pushNotification('owner', `${platform}_reauth_needed`, `إعادة ربط ${platformLabelAr(platform)} مطلوبة`,
-    'سُحب التفويض أو انتهى الرمز؛ أُوقفت محاولات الرد والنشر حتى إعادة الربط.', 'critical', 'platform_connections');
+    'سُحب التفويض أو انتهى الرمز؛ أُوقفت محاولات الرد والنشر حتى إعادة الربط.', 'critical', 'platform_connections', `reauth:${platform}`);
 }
 
 /** هل يحمل فشل موصل رمز OAuthException (190)؟ يقرأ الكود الخام والتصنيف معاً. */
@@ -3027,7 +3027,7 @@ function reauthOnOAuthException(platform: string, result: { code?: string | null
 }
 
 /**
- * تجديد قسري واحد للرمز الطويل عبر `grant_type=th_exchange_token` (وثيقة Threads؛
+ * تجديد قسري واحد للرمز الطويل عبر `grant_type=th_refresh_token` (وثيقة Threads؛
  * بلا client_secret). يُعيد الرمز الجديد أو null عند الفشل (لا نجاح وهمي).
  */
 async function forceRefreshThreadsToken(): Promise<string | null> {
@@ -4640,7 +4640,7 @@ function maybeAlertYouTubeReauth(): void {
   try {
     const conn: any = platformConnections.get("youtube");
     const { title, body } = reauthAlertText({ accountName: conn?.accountName || null });
-    pushNotification("owner", "youtube_reauth_needed", title, body, "critical", "platform_connections");
+    pushNotification("owner", "youtube_reauth_needed", title, body, "critical", "platform_connections", "reauth:youtube");
     audit("system", "youtube_reauth_alert", "reauth_needed");
   } catch { /* لا يُسقط فشل التنبيه المسار */ }
   saveYouTubeQuota();
@@ -15978,7 +15978,7 @@ async function engineerRepair(inc: Incident): Promise<void> {
     audit("site-engineer", "engineer_resolved", inc.key);
     if (inc.severity === "critical") pushNotification("owner", "engineer_report", `المهندس المشرف أصلح: ${inc.title}`, `${v.detail}. التقرير الكامل في غرفة العقل الحية.`, "info", "live_room");
   } else if (cycle.outcome === "failed" || mem.attempts >= ENGINEER_POLICY.maxAttempts) {
-    engineerEscalate(inc, steps, `بقي العطل بعد ${mem.attempts} محاولات (${v.detail})`, t0, cycle);
+    engineerEscalate(inc, steps, `تكرر الإجراء «${cycle.actionDetail}» ${mem.attempts} مرات بلا أثر (${v.detail}). السبب الجذري: ${cycle.rootCause.summary}`, t0, cycle);
   } else {
     const nextMs = cycle.nextAttemptAt ? Date.parse(cycle.nextAttemptAt) : NaN;
     const waitMin = Number.isFinite(nextMs) ? Math.max(1, Math.round((nextMs - Date.now()) / 60000)) : Math.round(ENGINEER_POLICY.backoffMs[Math.min(mem.attempts, ENGINEER_POLICY.backoffMs.length - 1)] / 60000);
@@ -16012,11 +16012,15 @@ function engineerEscalate(inc: Incident, steps: ReportStep[], reason: string, t0
   const g = inc.kind === "defect_fix" ? defectLedger.groups[String(inc.target)] : null;
   const need = ownerNeedFor({ rule: g?.rule || String(inc.kind), title: inc.title, diagnosis: g?.diagnosis || reason, evidence: g?.samples?.length ? g.samples : inc.evidence, plan: repairDescriptorFor(inc) })
     || ownerNeedForIncident(inc);
+  // تصعيد عام (قرار/سبب غير مصنّف): يبقى نص السبب الذي أرسله التشخيص (يتضمن السبب
+  // الجذري والدليل) بدل «قرار بيد المالك» المبهم.
+  if (need.code === "owner_decision" && reason) need.reason = reason;
   // ما يحتاج المالك: يُرسل مرة واحدة برابط جاهز. لا نكرر تنبيهات التصعيد كل دورة.
   const decision = escalateOwnerOnce(engineerState.ownerEscalations, { key: inc.key, title: inc.title, need }, Date.now(), {
     hasUnread: () => {
       try {
-        return workspaceNotifications().some((n: any) => !n.read && n.dedupeKey === `owner_escalation:${need.code}:${inc.key}`);
+        const suffix = `:${inc.key}`;
+        return workspaceNotifications().some((n: any) => !n.read && String(n.dedupeKey || '').startsWith('owner_escalation:') && String(n.dedupeKey || '').endsWith(suffix));
       } catch { return false; }
     },
   });
@@ -16798,10 +16802,23 @@ function notificationCauseCleared(n: any): boolean {
   const created = Date.parse(String(n?.createdAt || ""));
   if (!Number.isFinite(created)) return false;
   const title = String(n?.title || "");
-  switch (n?.type) {
-    case "youtube_reauth_needed": {
-      const c: any = platformConnections.get("youtube");
-      return c?.status === "connected" && c?.providerVerified === true;
+  const type = String(n?.type || "");
+  // كل تنبيهات إعادة الربط (`youtube_reauth_needed` و`platform_reauth_needed` وأي منصة)
+  // تزول بالدليل الحقيقي نفسه: عاد الاتصال ومُثبت من المزوّد. كان `platform_reauth_needed`
+  // بلا حالة إغلاق فيبقى حرجاً غير مقروء للأبد حتى بعد نجاح الربط.
+  const reauthPlatform = reauthPlatformOf(n);
+  if (reauthPlatform) {
+    const c: any = platformConnections.get(reauthPlatform);
+    return c?.status === "connected" && c?.providerVerified === true;
+  }
+  switch (type) {
+    case "youtube_watcher_failure": {
+      // عادت الدورة بلا أخطاء فعلية (NOT_CONNECTED ليس نجاحاً؛ إعادة الربط وحدها تزيله).
+      return Number(watcherState.consecutiveErrors || 0) === 0 && String(watcherState.lastError || "") !== "NOT_CONNECTED";
+    }
+    case "youtube_quota_warning": {
+      const q: any = (() => { try { return youtubeQuotaStatusSnapshot(); } catch { return null; } })();
+      return Boolean(q) && !q.thresholdReached && !q.exhausted;
     }
     case "engineer_deploy":
       return lastDeployOkAtMs > created;
@@ -17210,7 +17227,7 @@ app.get("/api/engineer", requireOwner, (_req, res) => {
 app.get("/api/engineer/repair-cycles", requireOwner, (_req, res) => {
   const nowMs = Date.now();
   const esc = (() => { try { return triageEscalations(socialEscalationsList() as any, nowMs); } catch { return null; } })();
-  const notif = (() => { try { return triageNotifications(workspaceNotifications(), notificationCauseCleared, nowMs); } catch { return null; } })();
+  const notif = (() => { try { return triageNotifications(workspaceNotifications(), notificationCauseCleared, nowMs, notificationFamilyKey); } catch { return null; } })();
   res.json({
     success: true,
     generatedAt: new Date().toISOString(),
@@ -24885,6 +24902,12 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
+    // ملف شاشة مفقود (بصمة نسخة سابقة بعد النشر) يجب أن يفشل 404 صريحاً. قبل هذا
+    // كان SPA fallback يرد index.html بحالة 200 وContent-Type: text/html، فيرى
+    // المتصفح HTML مكان JavaScript ويرفع TypeError غامضاً بدل خطأ تحميل مفهوم.
+    app.use("/assets", (_req, res) => {
+      res.status(404).type("text/plain; charset=utf-8").send("asset_not_found");
+    });
     // مسارات الـAPI غير المعروفة تُعالَج في الشبكة أعلاه بـJSON 404، وليست هنا.
     // أي مسار يشبه ملف تحقق TikTok (ولو بمسار فرعي أو شرطة مائلة زائدة) لا
     // يُخدَم كواجهة React: HTML بحالة 200 يجعل TikTok يقرأ صفحة بدل التوقيع.

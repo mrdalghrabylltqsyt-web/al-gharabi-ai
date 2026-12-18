@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 213 مجموعة · `final-audit` = 1962 فحصاً.
+**الأعداد الحالية:** `npm test` = 215 مجموعة · `final-audit` = 1962 فحصاً.
 
 **تسجيل قرارات المتابعة بالتغيّر لا بالتكرار + صدق لوحات الغرفة الحية (2026-10-29):** دورة العقل التجاري كانت
 تكتب `commercial_followup_not_eligible`/`commercial_followup_blocked_meta_window` لكل زبون في كل دورة بالسبب نفسه،

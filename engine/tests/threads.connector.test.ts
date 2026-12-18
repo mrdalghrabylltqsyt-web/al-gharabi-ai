@@ -19,6 +19,7 @@ import {
   threadsGraphUrl,
   buildThreadsContainerBody,
   buildThreadsPublishBody,
+  buildThreadsRefreshBody,
   ThreadsClient,
   type ThreadsFetch,
 } from '../social/threads';
@@ -183,6 +184,9 @@ async function run(): Promise<void> {
   const refreshed = await new ThreadsClient(refreshFetch, 'https://graph.example').refreshLongLivedToken('LONG_1');
   check('التجديد يعيد رمزاً جديداً', refreshed.ok === true && refreshed.data?.accessToken === 'LONG_2');
   check('التجديد ذهب إلى /refresh_access_token', refreshRequests[0]?.includes('/refresh_access_token'));
+  check('★ التجديد استخدم grant_type=th_refresh_token (وثيقة Threads)', refreshRequests[0]?.includes('grant_type=th_refresh_token'));
+  check('★ التجديد لا يستخدم th_exchange_token (كان يرد CLIENT_ERROR)', !refreshRequests[0]?.includes('grant_type=th_exchange_token'));
+  check('★ buildThreadsRefreshBody يحمل th_refresh_token', buildThreadsRefreshBody('LONG_1').get('grant_type') === 'th_refresh_token');
 
   // لا نجاح وهمي بلا رمز في استجابة التجديد.
   const badRefresh = await new ThreadsClient(async () => ({ ok: true, status: 200, json: async () => ({}) })).refreshLongLivedToken('LONG_1');
