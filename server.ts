@@ -2379,7 +2379,7 @@ app.delete("/api/users/:id", requireOwner, (req, res) => {
 });
 
 // Persistent multi-platform control state. Accounts remain disconnected until a real OAuth/API callback explicitly marks them connected.
-type PlatformConnection = { platform: string; status: "connected" | "reauth_needed" | "disconnected"; accountName?: string; accountId?: string; connectedAt?: string; lastSyncAt?: string; providerVerified?: boolean; provider?: string };
+type PlatformConnection = { platform: string; status: "connected" | "reauth_needed" | "disconnected"; accountName?: string; accountId?: string; connectedAt?: string; lastSyncAt?: string; providerVerified?: boolean; provider?: string; /** بداية الانقطاع الموثّقة (ISO) — لحساب «منقطعة منذ X». */ reauthSince?: string };
 // مصدر الحقيقة الوحيد للمنصات وقدراتها هو سجل الموصلات (engine/social/registry.ts).
 // القائمة مشتقة منه فلا يمكن أن تنحرف عن قدرات الموصلات الفعلية، وتظهر في شكل
 // { id, name, capabilities } الذي تتوقعه بقية مسارات الخادم.
@@ -2985,7 +2985,7 @@ function saveThreadsCredentials(input: { accessToken: string; expiresAt?: number
 async function markThreadsReauthNeeded(reason: string): Promise<void> {
   const stored = threadsStoredCredentials() || {};
   const current: any = platformConnections.get("threads");
-  platformConnections.set("threads", { platform: "threads", status: "reauth_needed", accountId: String(stored?.threadsUserId || current?.accountId || ""), connectedAt: stored?.connectedAt || current?.connectedAt || new Date().toISOString() });
+  platformConnections.set("threads", { platform: "threads", status: "reauth_needed", accountId: String(stored?.threadsUserId || current?.accountId || ""), connectedAt: stored?.connectedAt || current?.connectedAt || new Date().toISOString(), reauthSince: current?.reauthSince || new Date().toISOString() });
   savePlatformConnections();
   await persistStateDurable();
   audit("system", "threads_reauth_needed", reason || "token_expired");
@@ -3004,7 +3004,7 @@ function markProviderReauthNeeded(platform: string, reason: string): void {
   const current: any = platformConnections.get(platform);
   if (!current) return;
   if (current.status === 'reauth_needed') return;
-  platformConnections.set(platform, { ...current, platform, status: 'reauth_needed' });
+  platformConnections.set(platform, { ...current, platform, status: 'reauth_needed', reauthSince: current.reauthSince || new Date().toISOString() });
   savePlatformConnections();
   void persistStateDurable();
   audit('system', `${platform}_reauth_needed`, reason || 'oauth_exception');
@@ -4473,6 +4473,12 @@ for (const p of SUPPORTED_PLATFORMS) platformConnections.set(p.id, { platform: p
 // داخل workspace.providerTokens، واتصالات المنصات في platformConnections.
 function savePlatformConnections() {
   resolveReauthNotificationsForConnected();
+  // اتصال عاد سليماً: لا نحتفظ بـreauthSince قديم (وإلا بدا انقطاع لاحق أقدم مما هو).
+  for (const [id, c] of platformConnections) {
+    if (c.status !== "connected" || !c.reauthSince) continue;
+    const { reauthSince: _old, ...rest } = c;
+    platformConnections.set(id, rest);
+  }
   persistState();
 }
 /**
@@ -4499,7 +4505,12 @@ function loadPlatformConnections() {
   const stored = (persisted as any).platformConnections;
   if (!Array.isArray(stored)) return;
   for (const item of stored) {
-    if (item?.platform && platformConnections.has(item.platform)) platformConnections.set(item.platform, item);
+    if (!item?.platform || !platformConnections.has(item.platform)) continue;
+    // توافق خلفي: اتصال قديم محفوظ بلا reauthSince — نستخدم آخر مزامنة/ربط كبداية موثّقة.
+    const normalized = item.status === "reauth_needed" && !item.reauthSince
+      ? { ...item, reauthSince: item.lastSyncAt || item.connectedAt || null }
+      : item;
+    platformConnections.set(item.platform, normalized);
   }
 }
 loadPlatformConnections();
@@ -4603,7 +4614,9 @@ async function ensureYouTubeAccessToken(opts: { ahead?: boolean } = {}): Promise
     }
     youtubeLastRefreshError = reasonCode;
     // لا فشل صامت: يُعلن أن الاتصال يحتاج إعادة ربط حقيقية بدل ادعاء اتصال قائم.
-    platformConnections.set("youtube", { platform: "youtube", status: "reauth_needed", accountId: String(stored?.channelId || ""), connectedAt: stored?.connectedAt || new Date().toISOString() });
+    const ytPrev: any = platformConnections.get("youtube");
+    const ytExpiredAt = tokenExpiryMs(stored?.expiresAt);
+    platformConnections.set("youtube", { platform: "youtube", status: "reauth_needed", accountId: String(stored?.channelId || ""), connectedAt: stored?.connectedAt || new Date().toISOString(), reauthSince: ytPrev?.reauthSince || (ytExpiredAt ? new Date(ytExpiredAt).toISOString() : new Date().toISOString()) });
     savePlatformConnections();
     await persistStateDurable();
     audit("system", "youtube_refresh_failed", res.code || "provider_error");
@@ -4800,6 +4813,29 @@ function youtubeHealthState() {
     capabilityMatrix: YOUTUBE_CAPABILITY_MATRIX,
   };
 }
+/**
+ * بداية انقطاع المنصة بدليل حقيقي: `reauthSince` المحفوظ، أو انتهاء رمز YouTube
+ * المخزّن (آخر لحظة كان التفويض صالحاً)، أو آخر مزامنة/ربط موثّق. لا يُخترع وقت.
+ */
+function platformDisconnectedSince(platform: string): string | null {
+  const c: any = platformConnections.get(platform);
+  if (!c || c.status === "connected") return null;
+  if (platform === "youtube") {
+    const stored: any = youtubeStoredCredentials();
+    const exp = tokenExpiryMs(stored?.expiresAt);
+    if (exp) return new Date(exp).toISOString();
+  }
+  const saved = c.reauthSince || c.lastSyncAt || c.connectedAt;
+  const t = saved ? Date.parse(String(saved)) : NaN;
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+/** هل يملك النظام تجديداً آلياً لهذه المنصة الآن؟ (حارس الرموز هو المرجع). */
+function platformTokenRefreshable(platform: string, nowMs: number, states?: TokenState[]): boolean {
+  const t = (states || tokenStates()).find((x) => x.id === platform);
+  return t ? autoRenewable(t, nowMs) : false;
+}
+
 /** يحوّل فيديوهات YouTube إلى سجلات مؤشرات للتحليلات/التعلّم بلا اختراع قيم. */
 function youtubeVideoMetricRecords(videos: YouTubeVideo[]): YouTubeVideoMetricRecord[] {
   const at = new Date().toISOString();
@@ -14143,7 +14179,7 @@ app.get("/api/platforms/:platform/health", authenticateToken, async (req,res)=>{
       const me = await client.getMe();
       if(!me.ok){
         // رمز مرفوض = الاتصال لم يعد صالحاً؛ نُعلن reauth_needed ولا ندّعي الصحة.
-        platformConnections.set("telegram",{...(c||{}),platform:"telegram",status:"reauth_needed"});
+        platformConnections.set("telegram",{...(c||{}),platform:"telegram",status:"reauth_needed",reauthSince:c?.reauthSince||new Date().toISOString()});
         savePlatformConnections(); audit((req as any).user.id,"telegram_health_failed","reauth_needed");
         return res.status(409).json({success:false,platform,healthy:false,provider:"telegram",status:"reauth_needed",error:me.error||"رمز Telegram لم يعد صالحاً."});
       }
@@ -14161,7 +14197,7 @@ app.get("/api/platforms/:platform/health", authenticateToken, async (req,res)=>{
           return res.status(429).json({success:false,platform,healthy:false,provider:"youtube",status:"quota_exceeded",error:proof.error||"حصة YouTube Data API مستنفدة؛ تُستأنف بعد تجدّد الحصة اليومية.",errorKind:proof.code});
         }
         // رمز مرفوض/صلاحية ناقصة = الاتصال لم يعد صالحاً؛ نُعلن reauth_needed بلا ادعاء صحة.
-        platformConnections.set("youtube",{...(c||{}),platform:"youtube",status:"reauth_needed"});
+        platformConnections.set("youtube",{...(c||{}),platform:"youtube",status:"reauth_needed",reauthSince:c?.reauthSince||platformDisconnectedSince("youtube")||new Date().toISOString()});
         savePlatformConnections();
         // تنبيه المالك مرة واحدة: توقّف الرد الآلي فعلياً ويحتاج إعادة ربط (بلا إغراق).
         maybeAlertYouTubeReauth();
@@ -15593,6 +15629,7 @@ function engineerSnapshot(): EngineerSnapshot {
   const mc: any = (metaPollingState as any)?.controls || {};
   const tc: any = (telegramPollingState as any)?.controls || {};
   const linked = (id: string) => { const c: any = platformConnections.get(id); return Boolean(c?.status === "connected" && c?.providerVerified === true); };
+  const tStates = (() => { try { return tokenStates(); } catch { return [] as TokenState[]; } })();
   const fresh = (() => { try { return backupFreshness(drControl.driveAutoBackup, nowMs); } catch { return null; } })();
   const dr: any = (() => { try { return (app as any).drAutoBackup?.status?.() || null; } catch { return null; } })();
   return {
@@ -15613,6 +15650,18 @@ function engineerSnapshot(): EngineerSnapshot {
       .filter(([p, st]) => linked(p) && Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES)
       .map(([platform, st]) => ({ platform, code: st?.lastErrorCode ? String(st.lastErrorCode) : null, streak: Number(st?.consecutiveErrors || 0) })),
     youtube: { connected: linked("youtube"), consecutiveErrors: Number(watcherState.consecutiveErrors || 0), lastError: watcherState.lastError ? String(watcherState.lastError) : null },
+    // لا تُختصر المنصات في «connected»: reauth_needed/انقطاع بلا تجديد آلي يجب أن يصل للرصد.
+    platforms: SUPPORTED_PLATFORMS.map((p: any) => {
+      const c: any = platformConnections.get(p.id);
+      const connected = Boolean(c?.status === "connected" && c?.providerVerified === true);
+      return {
+        id: p.id, label: platformAr(p.id), status: String(c?.status || "disconnected"),
+        connected, providerVerified: c?.providerVerified === true,
+        tokenRefreshable: platformTokenRefreshable(p.id, nowMs, tStates),
+        disconnectedSince: platformDisconnectedSince(p.id),
+        wasLinked: Boolean(c?.connectedAt || c?.accountId || c?.status === "reauth_needed"),
+      };
+    }),
     memoryMb: Math.round(process.memoryUsage().rss / 1048576),
     limitMb: 512,
     loopLagMs: liveLoop.lagMs,
@@ -15891,7 +15940,7 @@ function repairDescriptorFor(inc: Incident): RepairPlan {
     const g = defectLedger.groups[String(inc.target)];
     return g ? effectiveRepairPlan(g) : { action: "developer" };
   }
-  if (inc.kind === "storage_down" || inc.kind === "meta_read_failing" || inc.kind === "youtube_errors") {
+  if (inc.kind === "storage_down" || inc.kind === "meta_read_failing" || inc.kind === "youtube_errors" || inc.kind === "platform_reauth") {
     return { action: "owner", instructions: inc.needsOwner || "أعد ربط المنصة/راجع إعدادها من مركز ربط المنصات." };
   }
   if (inc.kind === "cycle_stale") return { action: "verify_server", path: "/api/health" };
@@ -16269,7 +16318,7 @@ function patrolFacts(module: string | null = null): PatrolFacts {
         const c: any = platformConnections.get(p.id); const t = ts.get(p.id);
         // رمز صفحة Facebook/Instagram دائم: انتهاء رمز المستخدم ليس انتهاء المنصة.
         const exp = t && (t.renewal === "permanent_page_token" || t.renewal === "static") ? null : tokenExpiry(p.id);
-        return { id: p.id, connected: c?.status === "connected", providerVerified: c?.providerVerified === true, expiresAt: exp, tokenReadable: tokenReadable(p.id), autoRenew: t ? autoRenewable(t, nowMs) : false };
+        return { id: p.id, connected: c?.status === "connected", providerVerified: c?.providerVerified === true, expiresAt: exp, tokenReadable: tokenReadable(p.id), autoRenew: t ? autoRenewable(t, nowMs) : false, reauthNeeded: c?.status === "reauth_needed" || (c?.status === "connected" && c?.providerVerified !== true), disconnectedSince: platformDisconnectedSince(p.id), wasLinked: Boolean(c?.connectedAt || c?.accountId || c?.status === "reauth_needed") };
       });
     })(),
     reauthUnread: owner.filter((n) => !n.read && /reauth/.test(String(n.type || ""))).length,
@@ -16935,7 +16984,7 @@ function refreshForecasts(): void {
     const needs: Forecast[] = ownerTokenNeeds(tStates, nowMs).map((n) => ({ ...n, owner: "owner" as const }));
     const built = buildForecasts({
       nowMs,
-      platforms: f.platforms.map((p) => { const t = tById.get(p.id); return { id: p.id, label: platformAr(p.id), connected: p.connected, expiresAt: t ? (t.accessExpiresAt ? new Date(t.accessExpiresAt).toISOString() : null) : p.expiresAt, refreshable: t ? autoRenewable(t, nowMs) : false }; }),
+      platforms: f.platforms.map((p) => { const t = tById.get(p.id); return { id: p.id, label: platformAr(p.id), connected: p.connected, expiresAt: t ? (t.accessExpiresAt ? new Date(t.accessExpiresAt).toISOString() : null) : p.expiresAt, refreshable: t ? autoRenewable(t, nowMs) : false, reauthNeeded: p.reauthNeeded === true, disconnectedSince: p.disconnectedSince || null, wasLinked: p.wasLinked === true }; }),
       collections: f.collections.map((c) => ({ key: c.key, label: COLLECTION_AR[c.key] || c.key, size: c.size, cap: COLLECTION_CAPS[c.key], growthPerDay: c.growthPerDay })),
       memory: { mb: f.memoryMb, limitMb: f.limitMb, slopeMbPerHour: f.memorySlopeMbPerHour },
       youtubeQuota: yq && typeof yq.usedPercent === "number" ? { usedPercent: yq.usedPercent, resetInHours: hoursUntilPacificMidnight(nowMs) } : null,
@@ -20669,7 +20718,17 @@ async function handleOwnerTelegramCallback(cb: { callbackId: string; fromId: str
 
 /** يزامن تنبيهات انقطاع الربط من الحالات الحيّة (يُستدعى عند كل نبضة إرسال). */
 function syncOwnerReauthAlerts(): void {
-  const connections = Array.from(platformConnections.values()).map((c: any) => ({ platform: String(c.platform), status: c.status, reason: c.platform === "youtube" ? youtubeReauthReason() : null }));
+  const nowMs = Date.now();
+  const tStates = (() => { try { return tokenStates(); } catch { return [] as TokenState[]; } })();
+  const connections = Array.from(platformConnections.values()).map((c: any) => {
+    const wasLinked = Boolean(c.connectedAt || c.accountId);
+    const refreshable = platformTokenRefreshable(String(c.platform), nowMs, tStates);
+    return {
+      platform: String(c.platform), status: c.status, providerVerified: c.providerVerified === true, reason: c.platform === "youtube" ? youtubeReauthReason() : null,
+      reauthRequired: c.status === "reauth_needed" || (c.status === "connected" && c.providerVerified !== true) || (wasLinked && c.status !== "connected" && !refreshable),
+      disconnectedSince: platformDisconnectedSince(String(c.platform)),
+    };
+  });
   const before = ownerAlertState.pending;
   const next = syncReauthAlerts(ownerAlertState, connections, new Date().toISOString());
   if (next !== ownerAlertState) {

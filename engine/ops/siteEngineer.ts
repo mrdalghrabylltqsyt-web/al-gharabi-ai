@@ -24,7 +24,7 @@ export type EngineerModule =
 export type IncidentSeverity = 'warning' | 'critical';
 export type IncidentKind =
   | 'cycle_stale' | 'persist_failing' | 'storage_down' | 'backup_stale'
-  | 'meta_read_failing' | 'youtube_errors' | 'memory_high' | 'loop_lag' | 'patrol_fix'
+  | 'meta_read_failing' | 'youtube_errors' | 'platform_reauth' | 'memory_high' | 'loop_lag' | 'patrol_fix'
   /** عطل حقيقي من سجل الأعطال (defectLedger) له خطة إصلاح. */
   | 'defect_fix';
 
@@ -47,6 +47,20 @@ export interface Incident {
   cooldownMs?: number;
 }
 
+export interface PlatformReachState {
+  id: string;
+  label: string;
+  status: string;
+  connected: boolean;
+  providerVerified: boolean;
+  /** هل يملك النظام طريقاً آلياً لتجديد الرمز؟ false = إعادة الربط بيد المالك. */
+  tokenRefreshable: boolean;
+  /** بداية الانقطاع الموثّقة (ISO) إن عُرفت. */
+  disconnectedSince?: string | null;
+  /** هل سبق ربط المنصة فعلاً؟ يمنع اعتبار المنصات غير المربوطة يوماً عطلاً. */
+  wasLinked?: boolean;
+}
+
 export interface EngineerSnapshot {
   nowMs: number;
   storageReady: boolean;
@@ -55,7 +69,9 @@ export interface EngineerSnapshot {
   cycles: Array<{ key: string; label: string; cadenceMs: number | null; lastRunAt: string | null; active: boolean; deferred: boolean }>;
   backup: { configured: boolean; level: 'ok' | 'warning' | 'critical' | null; running: boolean; lastSuccessAt: string | null; consecutiveFailures: number };
   metaFailing: Array<{ platform: string; code: string | null; streak: number }>;
-  youtube: { connected: boolean; consecutiveErrors: number; lastError: string | null };
+  youtube: { connected: boolean; consecutiveErrors: number; lastError: string | null; status?: string; providerVerified?: boolean; tokenRefreshable?: boolean; disconnectedSince?: string | null };
+  /** حالة كل المنصات (اختياري للتوافق مع اللقطات القديمة). */
+  platforms?: PlatformReachState[];
   memoryMb: number;
   limitMb: number;
   loopLagMs: number;
@@ -67,6 +83,24 @@ const CYCLE_MODULE: Record<string, EngineerModule> = {
 const HEAVY_CYCLES = new Set(['brain', 'commercial', 'metrics']);
 /** رموز تعني أن الإصلاح بيد المالك (صلاحية/رمز ملغى) لا بيد المهندس. */
 const OWNER_CODES = new Set(['190', '10', '200', 'invalid_grant', 'AUTH', 'UNAUTHORIZED', 'TOKEN_REVOKED', 'REAUTH_REQUIRED']);
+
+const PLATFORM_AR: Record<string, string> = {
+  facebook: 'فيسبوك', instagram: 'إنستغرام', youtube: 'يوتيوب', threads: 'ثريدز', tiktok: 'تيك توك',
+  telegram: 'تيليغرام', whatsapp: 'واتساب', google_business: 'Google Business', x: 'X', snapchat: 'سناب شات',
+};
+
+function platformLabel(id: string): string { return PLATFORM_AR[id] || id; }
+
+function sinceLabel(iso: string | null | undefined, nowMs: number): string | null {
+  if (!iso) return null;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t) || t > nowMs) return null;
+  const days = Math.floor((nowMs - t) / 86400000);
+  if (days >= 2) return `منذ ${days} يوماً`;
+  const hours = Math.floor((nowMs - t) / 3600000);
+  if (hours >= 2) return `منذ ${hours} ساعة`;
+  return 'منذ أقل من ساعة';
+}
 
 function missed(lastRunAt: string | null, cadenceMs: number | null, nowMs: number): number {
   if (!lastRunAt || !cadenceMs || cadenceMs <= 0) return 0;
@@ -109,6 +143,33 @@ export function detectIncidents(s: EngineerSnapshot, streaks: Record<string, num
       key: `meta_read_failing:${f.platform}`, kind: 'meta_read_failing', target: f.platform, module: 'platforms', severity: 'warning',
       title: `قراءة تعليقات ${f.platform} متعثّرة`, evidence: [`${f.streak} دورات فاشلة متتالية`, code ? `الرمز ${code}` : ''].filter(Boolean),
       needsOwner: OWNER_CODES.has(code) ? 'الصلاحية أو الرمز ملغى/ناقص — أعد ربط المنصة من «مركز ربط المنصات»' : null,
+    });
+  }
+  // المنصة المنقطعة ليست «لا شيء»: reauth_needed، أو انقطاع بلا تجديد آلي، عطل حرج بيد المالك
+  // حتى لو لم تكن connected. كان الشرط القديم `youtube.connected && errors>=3` يستبعدها تماماً.
+  const platformStates: PlatformReachState[] = s.platforms?.length ? s.platforms : [{
+    id: 'youtube', label: 'يوتيوب',
+    status: s.youtube.status || (s.youtube.connected ? 'connected' : (s.youtube.lastError === 'NOT_CONNECTED' ? 'reauth_needed' : 'disconnected')),
+    connected: s.youtube.connected,
+    providerVerified: s.youtube.providerVerified ?? s.youtube.connected,
+    tokenRefreshable: s.youtube.tokenRefreshable ?? true,
+    disconnectedSince: s.youtube.disconnectedSince ?? null,
+    wasLinked: true,
+  }];
+  for (const p of platformStates) {
+    if (p.connected || p.wasLinked === false) continue;
+    const reauth = p.status === 'reauth_needed';
+    const unverified = p.status === 'connected' && !p.connected;
+    const noAutoRenewal = p.tokenRefreshable === false;
+    if (!reauth && !unverified && !noAutoRenewal) continue;
+    const label = p.label || platformLabel(p.id);
+    const since = sinceLabel(p.disconnectedSince, s.nowMs);
+    out.push({
+      key: `platform_reauth:${p.id}`, kind: 'platform_reauth', target: p.id, module: 'platforms', severity: 'critical',
+      title: `${label} منقطعة${since ? ` ${since}` : ' — مدة الانقطاع غير معلومة'}`,
+      evidence: [`الحالة: ${p.status}`, 'connected=false', `tokenRefreshable=${p.tokenRefreshable}`, p.disconnectedSince ? `بداية الانقطاع: ${p.disconnectedSince}` : ''].filter(Boolean),
+      needsOwner: `أعد ربط ${label} من «مركز ربط المنصات» — التفويض منتهٍ ولا يُصلحه التجديد الآلي.`,
+      cooldownMs: 72 * 3600000,
     });
   }
   if (s.youtube.connected && s.youtube.consecutiveErrors >= 3) {

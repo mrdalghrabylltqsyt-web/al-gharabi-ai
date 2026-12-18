@@ -222,6 +222,15 @@ export function ownerNeedFor(input: { rule: string; title: string; diagnosis: st
       instructions: `أعد ربط ${PLATFORM_AR[p] || p} من مركز ربط المنصات (تفويض جديد). التجديد الآلي لا ينجح بعد إلغاء الإذن.`,
     };
   }
+  if (rule === 'platform_reauth') {
+    return {
+      code: 'platform_token_expired',
+      reason: `${input.title} — التفويض منتهٍ أو ملغى ولا يُصلحه التجديد الآلي.`,
+      link: 'platform_connections',
+      linkLabel: 'افتح «مركز ربط المنصات» وأعد الربط',
+      instructions: 'أعد ربط المنصة المتأثرة من مركز ربط المنصات. لا يُصلح انتهاء التفويض بإعادة المحاولة.',
+    };
+  }
   if (rule.startsWith('graph-perm:') || rule.startsWith('metrics-perm:')) return {
     code: 'platform_settings',
     reason: 'إذن/نطاق مطلوب غير ممنوح لتطبيقنا لدى المنصة.',

@@ -76,7 +76,7 @@ export interface PatrolFacts {
   brainEnabled: boolean; brainLastStatus: string | null; brainLastError: string | null; brainLastSuccessAt: string | null; brainLastCompletedAt: string | null; brainCadenceMs: number;
   brainMemoryRecords: number; brainMemoryCap: number | null;
   // platforms
-  platforms: Array<{ id: string; connected: boolean; providerVerified: boolean; expiresAt: string | null; tokenReadable: boolean | null; /** يُجدَّد آلياً بحارس الرموز (لا يحتاج المالك). */ autoRenew?: boolean }>;
+  platforms: Array<{ id: string; connected: boolean; providerVerified: boolean; expiresAt: string | null; tokenReadable: boolean | null; /** يُجدَّد آلياً بحارس الرموز (لا يحتاج المالك). */ autoRenew?: boolean; /** المنصة أعلنت reauth_needed. */ reauthNeeded?: boolean; /** بداية الانقطاع الموثّقة. */ disconnectedSince?: string | null; /** سبق ربطها فعلاً (لا نُنذر عن منصة لم تُربط يوماً). */ wasLinked?: boolean }>;
   reauthUnread: number;
   publishFailed24h: number; publishOk24h: number;
   // gate
