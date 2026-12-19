@@ -231,7 +231,7 @@ add('render-no-secrets', (() => {
 })(), 'render.yaml بلا أي سر أو نص اتصال قاعدة');
 add('render-secrets-sync-false', (() => { const r = read('render.yaml'); return ['SESSION_SECRET','PLATFORM_TOKEN_ENCRYPTION_KEY','GEMINI_API_KEY','RESEND_API_KEY','DATABASE_URL','OWNER_EMAIL'].every((k) => new RegExp(`key:\\s*${k}\\s*\\n\\s*sync:\\s*false`).test(r)); })(), 'كل الأسرار sync: false في render.yaml');
 add('render-free-plan-docker-node22', /plan:\s*free/.test(read('render.yaml')) && /runtime:\s*docker/.test(read('render.yaml')) && /dockerfilePath:\s*\.\/Dockerfile/.test(read('render.yaml')) && /FROM node:22-slim AS runtime/.test(read('Dockerfile')) && /RUN npm run build/.test(read('Dockerfile')) && /CMD \["node", "dist\/server\.cjs"\]/.test(read('Dockerfile')), 'R6: render.yaml يطابق الخدمة الحية (Docker، خطة Free) وصورة Node 22 تبني وتشغّل dist/server.cjs');
-add('render-healthcheck', /healthCheckPath:\s*\/api\/health/.test(read('render.yaml')), 'Render healthCheckPath هو /api/health');
+add('render-healthcheck', /healthCheckPath:\s*\/healthz/.test(read('render.yaml')), 'Render healthCheckPath هو /healthz (liveness) وليس /api/health (readiness)');
 
 // قبول Batch 4: بوابة التصريح تُختبر على الخادم الفعلي (لا بحقن برمجي).
 add('authz-real-server-test', fs.existsSync(path.join(root, 'engine/tests/acceptance.authz.real.test.ts')), 'اختبار التصريح على الخادم الفعلي موجود');
@@ -1153,6 +1153,9 @@ add('public-error-sanitizer-wired-server',
 // حارس خصوصية النقطتين العامتين: اختبار حقيقي يزرع canary ويقرأ الاستجابات الفعلية.
 const healthPrivacyTest = fs.existsSync(path.join(root, 'engine/tests/health.privacy.test.ts')) ? read('engine/tests/health.privacy.test.ts') : '';
 add('health-privacy-test-registered', (pkg.scripts['test'] || '').includes('test:health-privacy') && pkg.scripts['test:health-privacy'] === 'tsx engine/tests/health.privacy.test.ts', 'اختبار خصوصية /api/health و/api/readiness مسجّل ضمن npm test');
+add('health-liveness-test-registered', (pkg.scripts['test'] || '').includes('test:health-liveness') && pkg.scripts['test:health-liveness'] === 'tsx engine/tests/health.liveness.test.ts', 'اختبار فصل /healthz عن /api/health مسجّل ضمن npm test');
+add('state-export-test-registered', (pkg.scripts['test'] || '').includes('test:state-export') && pkg.scripts['test:state-export'] === 'tsx engine/tests/state.export.test.ts', 'اختبار تنقية تصدير الحالة مسجّل ضمن npm test');
+add('storage-error-diagnostics-test-registered', (pkg.scripts['test'] || '').includes('test:storage-error-diagnostics') && pkg.scripts['test:storage-error-diagnostics'] === 'tsx engine/tests/storage.error.diagnostics.test.ts', 'اختبار تشخيص storage_error الكامل مسجّل ضمن npm test');
 add('health-privacy-canary-live', healthPrivacyTest.includes('PRIVACY_CANARY_AUTHOR_ZZZ') && healthPrivacyTest.includes('PRIVACY_CANARY_COMMENT_TEXT_ZZZ') && healthPrivacyTest.includes('PRIVACY_CANARY_REPLY_TEXT_ZZZ') && healthPrivacyTest.includes('hasLeak(health)'), 'اختبار يزرع canary (اسم/نص تعليق/نص رد) ويتحقق أن الاستجابة العامة لا تكشفه');
 add('health-privacy-field-allowlist', healthPrivacyTest.includes('ALLOWED_WATCHER_PUBLIC_KEYS') && healthPrivacyTest.includes('FORBIDDEN_CUSTOMER_FIELDS') && healthPrivacyTest.includes('watcherPublicExtra'), 'حارس allow-list صارم للكتلة العامة + قائمة حقول عميل ممنوعة (يمنع رجوع أي حقل حسّاس جديد)');
 add('health-privacy-detail-owner-only', healthPrivacyTest.includes('/api/agent/youtube/watcher') && healthPrivacyTest.includes('owner.watcher?.attentionRequired?.[0]?.text === LEAK_COMMENT') && healthPrivacyTest.includes('lastReply?.replyText === LEAK_REPLY'), 'البيانات التفصيلية تبقى متاحة للمالك عبر المسار المحمي (لا حذف من النظام)');
@@ -3588,14 +3591,14 @@ add('watcher-advisory-not-authority',
     const crons = [...wf.matchAll(/cron:\s*["']?([^"'\n]+)["']?/g)].map((m) => m[1].trim());
     if (crons.length === 0) return false;
     const allExpected = crons.every((c) => c === '*/10 3-20 * * *');
-    const hitsHealth = wf.includes('https://al-gharabi-ai.onrender.com/api/health');
+    const hitsHealth = wf.includes('https://al-gharabi-ai.onrender.com/healthz');
     // منع أي جدول يغطّي كل الساعات: حقل الساعة (الثاني) = * أو 0-23.
     const anyFullDay = crons.some((c) => {
       const hour = (c.split(/\s+/) || [])[1];
       return hour === '*' || hour === '0-23';
     });
     return allExpected && hitsHealth && !anyFullDay;
-  })(), 'نبضة الإيقاظ محصورة بنافذة 18 ساعة (كل جدول cron = "*/10 3-20 * * *") وتستهدف /api/health فقط، بلا أي جدول يغطّي 24 ساعة');
+  })(), 'نبضة الإيقاظ محصورة بنافذة 18 ساعة (كل جدول cron = "*/10 3-20 * * *") وتستهدف /healthz فقط، بلا أي جدول يغطّي 24 ساعة');
 
   // حارس انحراف النشر: خطوة إنشاء التذكرة تستخدم gh CLI بلا actions/checkout، فيجب
   // ضبط GH_REPO وإلا يفشل gh ("not a git repository") ويفشل الحارس صامتاً بلا إشعار —
@@ -4891,7 +4894,7 @@ add('watcher-advisory-not-authority',
     !/platform === "youtube"[\s\S]{0,1600}code: "PLATFORM_USE_DEDICATED_PUBLISH"/.test(server),
     'YouTube يُنفَّذ داخل المنفّذ الموحّد عبر الدالة الداخلية (حجز واحد فقط — لا 409 حجز مزدوج)');
   add('unified-youtube-single-reservation',
-    /async function executePlatformPublish\([\s\S]{0,2200}beginExternalOperation\(\{ platform, operation: "publish", targetId: publishTargetId \}\)/.test(server) &&
+    /async function executePlatformPublish\([\s\S]{0,2200}beginExternalOperation\(\{ platform, operation: "publish", targetId: publishTargetId, mode \}\)/.test(server) &&
     (() => {
       const i = server.indexOf('async function executePlatformPublishInner');
       const j = server.indexOf('async function executePlatformPublish(', i);
@@ -5028,6 +5031,32 @@ add('watcher-advisory-not-authority',
     server.includes('succeeded: persistStats.succeeded') &&
     server.includes('failed: persistStats.failed'),
     '/api/health يعيد 503 عند فشل الكتابة ويعرض failStreak وlastSuccessfulPersistAt وattempted/succeeded/failed');
+  add('healthz-liveness-route',
+    server.includes('app.get("/healthz"') &&
+    server.includes('status: "alive"') &&
+    /app.get\("\/healthz"[\s\S]{0,500}?status: "alive"/.test(server) &&
+    read('Dockerfile').includes('/healthz') &&
+    read('.github/workflows/keep-alive.yml').includes('/healthz'),
+    '/healthz liveness منفصل: 200 دائماً بلا قراءة تخزين، ويعتمده Render/Docker/keep-alive');
+  add('state-export-route',
+    server.includes('app.get("/api/owner/state-export"') &&
+    server.includes('buildStateExportSnapshot') &&
+    read('engine/storage/stateExport.ts').includes('EXPORT_REDACTED') &&
+    read('engine/storage/stateExport.ts').includes('revokedSessions') &&
+    fs.existsSync(path.join(root, 'engine/tests/state.export.test.ts')),
+    'تصدير الحالة الطارئ للمالك فقط مع تنقية الأسرار/التوكنات/الجلسات واختبار');
+  add('fail-closed-policy-module',
+    fs.existsSync(path.join(root, 'engine/ops/failClosedPolicy.ts')) &&
+    read('engine/ops/failClosedPolicy.ts').includes('automatic_persist_failing') &&
+    read('engine/ops/failClosedPolicy.ts').includes('manual_persist_recovery') &&
+    server.includes('evaluateExternalOperationGate') &&
+    (pkg.scripts['test'] || '').includes('test:fail-closed-policy'),
+    'سياسة fail-closed واحدة: التلقائي يُحجب عند فشل الحفظ، واليدوي يثبت الحالة أولاً');
+  add('storage-error-memory-context',
+    read('engine/storage/errorDiagnostics.ts').includes('stateBytes') &&
+    read('engine/storage/errorDiagnostics.ts').includes('heapUsed') &&
+    read('engine/storage/errorDiagnostics.ts').includes('rss'),
+    'storage_error يسجل حجم الحالة والذاكرة (rss/heapUsed) لا الرمز وحده');
   add('owner-storage-diagnostics-route',
     server.includes('app.get("/api/owner/storage-diagnostics"') &&
     server.includes('diagnosticsReport') &&

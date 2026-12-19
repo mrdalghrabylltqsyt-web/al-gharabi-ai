@@ -3,6 +3,7 @@ import express from "express";
 import path from "path";
 import crypto from "crypto";
 import fs from "fs";
+import zlib from "zlib";
 import dotenv from "dotenv";
 import { AiEngine, type AiUsageGuard } from "./engine/ai/engine";
 import { createGeminiProvider } from "./engine/ai/provider";
@@ -700,6 +701,8 @@ import {
   type StorageAdapter,
   type StorageStatus,
 } from "./engine/storage/adapter";
+import { buildStateExportSnapshot } from "./engine/storage/stateExport";
+import { evaluateExternalOperationGate, type ExternalOperationMode } from "./engine/ops/failClosedPolicy";
 import {
   accrueRenderUptime,
   accrueTransfer,
@@ -1351,10 +1354,19 @@ async function beginExternalOperation(input: {
   targetId: string;
   contentId?: string;
   idempotencyKey?: string;
+  mode?: ExternalOperationMode;
 }): Promise<{ key: string; blocked: { status: number; body: any } | null }> {
   const key = buildIdempotencyKey(input);
   const health = storageAdapter.status();
-  if (!storageReady || health.healthy !== true || persistStats.failStreak > 0) {
+  const mode: ExternalOperationMode = input.mode === "owner_manual" ? "owner_manual" : "automatic";
+  const gate = evaluateExternalOperationGate({
+    storageReady,
+    storageHealthy: health.healthy === true,
+    failStreak: persistStats.failStreak,
+    mode,
+  });
+  if (gate.decision === "block") {
+    const automatic = gate.reason === "automatic_persist_failing";
     return {
       key,
       blocked: {
@@ -1362,7 +1374,13 @@ async function beginExternalOperation(input: {
         body: {
           success: false,
           code: "STORAGE_WRITE_UNAVAILABLE",
-          error: "الخزن غير جاهز أو فشل الحفظ؛ أُوقف التنفيذ الخارجي (fail-closed) ولم يُرسَل أي نداء مزود. أصلح الحفظ ثم أعد المحاولة.",
+          reason: gate.reason,
+          error: gate.reason === "storage_unavailable"
+            ? "الخزن غير جاهز؛ أُوقف التنفيذ الخارجي (fail-closed) ولم يُرسَل أي نداء مزود. أصلح الخزن ثم أعد المحاولة."
+            : automatic
+              ? "فشل الحفظ؛ أُوقف التنفيذ التلقائي الخارجي (fail-closed) ولم يُرسَل أي نداء مزود."
+              : "تعذّر تثبيت الحالة كتابةً قبل الإجراء اليدوي؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.",
+          mode,
           failStreak: persistStats.failStreak,
           lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
           lastPersistError,
@@ -1370,6 +1388,32 @@ async function beginExternalOperation(input: {
         },
       },
     };
+  }
+  // الإجراء اليدوي وحده يُحاول تثبيت الحالة كتابةً حقيقية أولاً. إن نجح صار
+  // الحفظ سليماً فعلاً واستُكمل الإجراء؛ وإن فشل يُحجب. لا إرسال يدوي فوق حفظ
+  // فاشل بلا إثبات كتابة، لأن سجل الموافقة/الرد قد يضيع بعد restart.
+  if (gate.decision === "retry_persist_then_allow") {
+    try {
+      await persistCriticalNowStrict();
+    } catch (error: any) {
+      return {
+        key,
+        blocked: {
+          status: 503,
+          body: {
+            success: false,
+            code: "STORAGE_WRITE_UNAVAILABLE",
+            reason: "manual_persist_failed",
+            error: "تعذّر تثبيت الحالة كتابةً قبل الإجراء اليدوي؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.",
+            mode,
+            failStreak: persistStats.failStreak,
+            lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+            lastPersistError: String(error?.code || error?.message || lastPersistError || "persist_failed").slice(0, 120),
+            storageDetail: health.detail,
+          },
+        },
+      };
+    }
   }
   const result = await idempotencyGuard.reserve(key, { ttlMs: IDEMPOTENCY_RESERVATION_TTL_MS });
   if (reservationAllowsExecution(result)) return { key, blocked: null };
@@ -5731,7 +5775,7 @@ app.post("/api/platforms/whatsapp/reply", requireOwner, async (req, res) => {
     commentText: typeof req.body?.commentText === "string" ? req.body.commentText : "",
     productId: typeof req.body?.productId === "string" ? req.body.productId.trim() : "",
     productName: typeof req.body?.productName === "string" ? req.body.productName.trim() : "",
-  }, user.id);
+  }, user.id, "owner_manual");
   return res.status(result.status).json(result.body);
 });
 
@@ -5872,6 +5916,7 @@ async function executeMetaCommentReply(
   platform: 'facebook' | 'instagram',
   input: { externalId: string; text: string; commentText?: string; productId?: string; productName?: string; idempotencyKey?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const text = String(input.text || '').trim();
@@ -5924,7 +5969,7 @@ async function executeMetaCommentReply(
 
     // 3) F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات): من نجح
     //    حجزه وحده يُرسل، فلا رد مكرر بعد إعادة التشغيل ولا عبر نسختين.
-    const idem = await beginExternalOperation({ platform, operation: 'comment_reply', targetId: externalId, idempotencyKey });
+    const idem = await beginExternalOperation({ platform, operation: 'comment_reply', targetId: externalId, idempotencyKey, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -5985,6 +6030,7 @@ async function executeMetaMessageReply(
   platform: 'facebook' | 'instagram',
   input: { externalId: string; recipientId?: string; text: string; commentText?: string; productId?: string; productName?: string; idempotencyKey?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const recipientId = String(input.recipientId || '').trim();
@@ -6036,7 +6082,7 @@ async function executeMetaMessageReply(
     const guardExternalId = externalId || `${platform}-msg:${targetRecipient}`;
     // F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات) — يغلق سباق
     //    «فحص منع التكرار ← انتظار شبكي ← تسجيل متأخر» عبر العمليات.
-    const idem = await beginExternalOperation({ platform, operation: 'message_reply', targetId: guardExternalId, idempotencyKey });
+    const idem = await beginExternalOperation({ platform, operation: 'message_reply', targetId: guardExternalId, idempotencyKey, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -6096,6 +6142,7 @@ async function executeMetaMessageReply(
 async function executeTelegramMessageReply(
   input: { externalId: string; text: string; commentText?: string; productId?: string; productName?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const text = String(input.text || '').trim();
@@ -6145,7 +6192,7 @@ async function executeTelegramMessageReply(
     }
 
     // F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات).
-    const idem = await beginExternalOperation({ platform: 'telegram', operation: 'message_reply', targetId: externalId });
+    const idem = await beginExternalOperation({ platform: 'telegram', operation: 'message_reply', targetId: externalId, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -6194,6 +6241,7 @@ async function executeTelegramMessageReply(
 async function executeWhatsAppMessageReply(
   input: { externalId: string; recipientId?: string; text: string; commentText?: string; productId?: string; productName?: string; idempotencyKey?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const recipientId = String(input.recipientId || '').trim();
@@ -6241,7 +6289,7 @@ async function executeWhatsAppMessageReply(
     }
 
     const guardExternalId = externalId || `whatsapp-msg:${targetRecipient}`;
-    const idem = await beginExternalOperation({ platform: 'whatsapp', operation: 'message_reply', targetId: guardExternalId, idempotencyKey });
+    const idem = await beginExternalOperation({ platform: 'whatsapp', operation: 'message_reply', targetId: guardExternalId, idempotencyKey, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -6703,7 +6751,7 @@ app.post("/api/platforms/facebook/reply", requireOwner, async (req,res)=>{
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
     productId:typeof req.body?.productId==="string"?req.body.productId:"",
     productName:typeof req.body?.productName==="string"?req.body.productName:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -6718,7 +6766,7 @@ app.post("/api/platforms/facebook/message-reply", requireOwner, async (req,res)=
     recipientId:typeof req.body?.recipientId==="string"?req.body.recipientId:"",
     text:typeof req.body?.text==="string"?req.body.text:"",
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -6831,7 +6879,7 @@ app.post("/api/platforms/instagram/reply", requireOwner, async (req,res)=>{
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
     productId:typeof req.body?.productId==="string"?req.body.productId:"",
     productName:typeof req.body?.productName==="string"?req.body.productName:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -6846,7 +6894,7 @@ app.post("/api/platforms/instagram/message-reply", requireOwner, async (req,res)
     recipientId:typeof req.body?.recipientId==="string"?req.body.recipientId:"",
     text:typeof req.body?.text==="string"?req.body.text:"",
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -7726,7 +7774,7 @@ app.get("/api/platforms/youtube/comments", authenticateToken, async (req, res) =
  * حساب المعرض → rate limit → comments.insert. يستخدمه المسار الخارجي والعقل
  * المركزي معاً فلا يوجد مسار يتجاوز بوابة. لا يُسجَّل `sent` بلا معرّف من Google.
  */
-async function executeYouTubeReply(input: { commentId: string; text: string; commentText?: string; productId?: string }, actor: string): Promise<{ status: number; body: any }> {
+async function executeYouTubeReply(input: { commentId: string; text: string; commentText?: string; productId?: string }, actor: string, mode: ExternalOperationMode = "automatic"): Promise<{ status: number; body: any }> {
   const started = Date.now();
   const parentCommentId = String(input.commentId || "").trim();
   const text = String(input.text || "").trim();
@@ -7766,7 +7814,7 @@ async function executeYouTubeReply(input: { commentId: string; text: string; com
   // منع الرد المكرر عبر معرّف التعليق + بصمة النص (حماية replay/retry).
   // F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات) — يمنع رداً
   // مكرراً بعد إعادة التشغيل أو عبر نسختين (يدوي + مراقب تلقائي معاً).
-  const idem = await beginExternalOperation({ platform: "youtube", operation: "comment_reply", targetId: parentCommentId });
+  const idem = await beginExternalOperation({ platform: "youtube", operation: "comment_reply", targetId: parentCommentId, mode });
   if (idem.blocked) return idem.blocked;
   idemKey = idem.key;
   const history: ReplyRecord[] = ((workspace as any).socialReplies || []).map((r: any) => ({ externalId: r.externalId, replyFingerprint: r.replyFingerprint, repliedAt: r.repliedAt }));
@@ -11144,10 +11192,10 @@ async function decideCommercialDraft(draftId: string, rawKindInput: unknown, edi
   const productId = draft.productId || undefined;
   const sendText = updated.approvedText || updated.text;
   const res_ = draft.platform === 'whatsapp'
-    ? await executeWhatsAppMessageReply({ externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval')
+    ? await executeWhatsAppMessageReply({ externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval', 'owner_manual')
     : draft.kind === 'message'
-      ? await executeMetaMessageReply(draft.platform as any, { externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval')
-      : await executeMetaCommentReply(draft.platform as any, { externalId: draft.externalId, text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval');
+      ? await executeMetaMessageReply(draft.platform as any, { externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval', 'owner_manual')
+      : await executeMetaCommentReply(draft.platform as any, { externalId: draft.externalId, text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval', 'owner_manual');
   const delivered = Boolean(res_.body?.delivered && res_.body?.providerReplyId);
   updated = markDraftDelivery(updated, { sent: delivered, providerReplyId: res_.body?.providerReplyId || null, error: res_.body?.error || null });
   const idx = commercialDrafts.findIndex((d) => d.id === draft.id);
@@ -11197,7 +11245,7 @@ function recentThreadsPostIds(nowMs: number): string[] {
 }
 
 /** منفّذ الرد الحقيقي على تعليق Threads (= رد على رد الزبون) — كل البوابات هنا. */
-async function executeThreadsCommentReply(input: { externalId: string; text: string; commentText?: string; productId?: string }, actor: string): Promise<{ status: number; body: any }> {
+async function executeThreadsCommentReply(input: { externalId: string; text: string; commentText?: string; productId?: string }, actor: string, mode: ExternalOperationMode = "automatic"): Promise<{ status: number; body: any }> {
   const externalId = String(input.externalId || '').trim();
   const text = String(input.text || '').trim();
   const commentText = typeof input.commentText === 'string' ? input.commentText : '';
@@ -11228,7 +11276,7 @@ async function executeThreadsCommentReply(input: { externalId: string; text: str
     const safety = analyzeBusinessClaims(text, buildFactsForProduct(product, Number(product?.downPaymentPercent || 0), Number(product?.durationMonths || 0)));
     if (!safety.safe) return { status: 422, body: { success: false, error: 'نص الرد يحمل عرضاً تجارياً غير مسجّل، وأُوقف قبل الإرسال.', contentSafety: { safe: false, violations: safety.blocked.map((v) => v.detail) } } };
     // حجز النتيجة قبل أي نداء مزوّد (لا رد مكرر بعد إعادة التشغيل).
-    const idem = await beginExternalOperation({ platform: 'threads', operation: 'comment_reply', targetId: externalId, idempotencyKey: '' });
+    const idem = await beginExternalOperation({ platform: 'threads', operation: 'comment_reply', targetId: externalId, idempotencyKey: '', mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
     const history: ReplyRecord[] = ((workspace as any).socialReplies || []).filter((r: any) => r.platform === 'threads').map((r: any) => ({ externalId: r.externalId, replyFingerprint: r.replyFingerprint, repliedAt: r.repliedAt, idempotencyKey: r.idempotencyKey }));
@@ -11424,12 +11472,12 @@ async function dispatchOutboundApproval(r: OutboundApprovalRequest, text: string
   const recipientId = String(r.recipientId || '');
   const productId = r.productId || undefined;
   let res: { status: number; body: any };
-  if (ex === 'youtube_comment') res = await executeYouTubeReply({ commentId: externalId, text, commentText, productId }, actorId);
-  else if (ex === 'meta_comment') res = await executeMetaCommentReply(r.platform as any, { externalId, text, commentText, productId }, actorId);
-  else if (ex === 'meta_message') res = await executeMetaMessageReply(r.platform as any, { externalId, recipientId, text, commentText, productId }, actorId);
-  else if (ex === 'threads_comment') res = await executeThreadsCommentReply({ externalId, text, commentText, productId }, actorId);
-  else if (ex === 'telegram_message') res = await executeTelegramMessageReply({ externalId, text, commentText, productId }, actorId);
-  else if (ex === 'whatsapp_message') res = await executeWhatsAppMessageReply({ externalId, recipientId, text, commentText, productId }, actorId);
+  if (ex === 'youtube_comment') res = await executeYouTubeReply({ commentId: externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'meta_comment') res = await executeMetaCommentReply(r.platform as any, { externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'meta_message') res = await executeMetaMessageReply(r.platform as any, { externalId, recipientId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'threads_comment') res = await executeThreadsCommentReply({ externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'telegram_message') res = await executeTelegramMessageReply({ externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'whatsapp_message') res = await executeWhatsAppMessageReply({ externalId, recipientId, text, commentText, productId }, actorId, "owner_manual");
   else return { status: 422, delivered: false, providerReplyId: null, error: 'لا منفّذ إرسال لهذه العملية على هذه المنصة.', code: 'NO_EXECUTOR' };
   const providerReplyId = String(res.body?.providerReplyId || res.body?.externalReplyId || '') || null;
   const delivered = Boolean(res.body?.delivered && providerReplyId);
@@ -12507,7 +12555,7 @@ app.post("/api/agent/youtube/watcher/review", requireOwner, async (req, res) => 
     const productRes = resolveYouTubeVideoProduct(entry.videoId);
     const priceReply = verifiedProductFactsForReply({ product: productRes.product, commentText: String(entry.text || "") });
     const text = String(req.body?.text || "").trim() || (priceReply.verified ? priceReply.replyText : watcherIraqiReply(String(entry.text || "")));
-    const result = await executeYouTubeReply({ commentId, text, commentText: String(entry.text || ""), productId: priceReply.verified ? String(priceReply.product?.id || "") : "" }, user.id);
+    const result = await executeYouTubeReply({ commentId, text, commentText: String(entry.text || ""), productId: priceReply.verified ? String(priceReply.product?.id || "") : "" }, user.id, "owner_manual");
     if (result.status !== 200 || !result.body?.delivered) {
       // لا نُسجّل قراراً ناجحاً ولا نغيّر الحالة عند فشل الإرسال — نُبلّغ السبب الدقيق.
       audit(user.id, "youtube_watcher_review_allow_reply_failed", `youtube:${commentId}:${result.body?.code || result.status}`);
@@ -12829,7 +12877,7 @@ app.post("/api/platforms/youtube/reply", requireOwner, async (req, res) => {
     text: typeof req.body?.text === "string" ? req.body.text : "",
     commentText: typeof req.body?.commentText === "string" ? req.body.commentText : "",
     productId: typeof req.body?.productId === "string" ? req.body.productId : "",
-  }, user.id);
+  }, user.id, "owner_manual");
   return res.status(result.status).json(result.body);
 });
 
@@ -12861,7 +12909,7 @@ async function executeYouTubePublish(input: {
 }, actor: string): Promise<{ status: number; body: any }> {
   const started = Date.now();
   if (!input.postId) return logPublishAttempt("youtube", started, await executeYouTubePublishInner(input, actor));
-  const idem = await beginExternalOperation({ platform: "youtube", operation: "publish", targetId: String(input.postId) });
+  const idem = await beginExternalOperation({ platform: "youtube", operation: "publish", targetId: String(input.postId), mode: input.mode === "manual" ? "owner_manual" : "automatic" });
   if (idem.blocked) return logPublishAttempt("youtube", started, idem.blocked);
   let outcome: IdempotencyFinishStatus | null = "failed";
   try {
@@ -12896,6 +12944,7 @@ app.post("/api/platforms/youtube/publish", express.json({ limit: CONTENT_UPLOAD_
     mediaRef: typeof req.body?.mediaRef === "string" ? req.body.mediaRef : undefined,
     queueItemId: typeof req.body?.queueItemId === "string" ? req.body.queueItemId : undefined,
     productId: typeof req.body?.productId === "string" ? req.body.productId : undefined,
+    mode: "manual",
   }, user.id);
   return res.status(result.status).json(result.body);
 });
@@ -14173,7 +14222,7 @@ function newPublishAttempt(platform: string, postId: string, nowIso: string): Pu
   };
 }
 
-async function executePlatformPublish(platform: string, body: any, actor: string): Promise<{ status: number; body: any }> {
+async function executePlatformPublish(platform: string, body: any, actor: string, mode: ExternalOperationMode = "automatic"): Promise<{ status: number; body: any }> {
   const publishTargetId = typeof body?.postId === "string" && body.postId.trim() ? body.postId.trim() : "";
   const started = Date.now();
   if (!publishTargetId) return logPublishAttempt(platform, started, await executePlatformPublishInner(platform, body, actor));
@@ -14193,7 +14242,7 @@ async function executePlatformPublish(platform: string, body: any, actor: string
       },
     });
   }
-  const idem = await beginExternalOperation({ platform, operation: "publish", targetId: publishTargetId });
+  const idem = await beginExternalOperation({ platform, operation: "publish", targetId: publishTargetId, mode });
   if (idem.blocked) return logPublishAttempt(platform, started, idem.blocked);
 
   let attempt = existing || newPublishAttempt(platform, publishTargetId, new Date().toISOString());
@@ -14289,7 +14338,7 @@ async function executePlatformPublish(platform: string, body: any, actor: string
 
 app.post("/api/platforms/:platform/publish", requireOwner, async (req, res) => {
   const user = (req as any).user as { id: string };
-  const result = await executePlatformPublish(req.params.platform, req.body, user.id);
+  const result = await executePlatformPublish(req.params.platform, req.body, user.id, "owner_manual");
   return res.status(result.status).json(result.body);
 });
 /**
@@ -14998,6 +15047,70 @@ app.get("/api/control/audit", authenticateToken, (req, res) => {
 app.get("/api/system/backups", requireOwner, (_req, res) => {
   const backups = storageAdapter.listBackups();
   res.json({ success: true, backups, retention: 7, backend: storageAdapter.backend });
+});
+
+/**
+ * تصدير طارئ للمالك فقط (2026-12-19): نسخة قراءة فقط من الحالة في الذاكرة الآن،
+ * مضغوطة gzip، بعد تنقية كل سرّ/توكن/كلمة مرور/معرّف جلسة. لا تُكتب أي حالة
+ * ولا تُستدعى أي قراءة من القاعدة؛ المصدر هو الذاكرة وحدها.
+ */
+app.get("/api/owner/state-export", requireOwner, (_req, res) => {
+  try {
+    const state = buildPersistedState();
+    const storage = storageStatus();
+    const write = typeof storageAdapter.writeHealth === "function" ? storageAdapter.writeHealth() : null;
+    const w = (state as any).workspace || {};
+    const counts = {
+      users: Array.isArray((state as any).users) ? (state as any).users.length : 0,
+      audit: Array.isArray((state as any).audit) ? (state as any).audit.length : 0,
+      jobs: Array.isArray((state as any).jobs) ? (state as any).jobs.length : 0,
+      platformConnections: Array.isArray((state as any).platformConnections) ? (state as any).platformConnections.length : 0,
+      products: Array.isArray(w.products) ? w.products.length : 0,
+      posts: Array.isArray(w.posts) ? w.posts.length : 0,
+      socialComments: Array.isArray(w.socialComments) ? w.socialComments.length : 0,
+      socialReplies: Array.isArray(w.socialReplies) ? w.socialReplies.length : 0,
+      publishRecords: Array.isArray(w.publishRecords) ? w.publishRecords.length : 0,
+      publishAttempts: Array.isArray(w.publishAttempts) ? w.publishAttempts.length : 0,
+    };
+    const payload = buildStateExportSnapshot(state, {
+      generatedAt: new Date().toISOString(),
+      persist: {
+        requested: persistStats.requested,
+        attempted: persistStats.attempted,
+        succeeded: persistStats.succeeded,
+        failed: persistStats.failed,
+        written: persistStats.written,
+        coalesced: persistStats.coalesced,
+        failStreak: persistStats.failStreak,
+        failingSince: persistStats.failingSince,
+        lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+        lastError: lastPersistError,
+      },
+      storage: {
+        backend: storage.backend,
+        healthy: storage.healthy,
+        detail: storage.detail,
+        durable: storage.durable,
+        write,
+      },
+      counts,
+    });
+    const body = zlib.gzipSync(Buffer.from(JSON.stringify(payload), "utf8"), { level: 9 });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    res.setHeader("Content-Type", "application/gzip");
+    res.setHeader("Content-Disposition", `attachment; filename="gharabi-state-${stamp}.json.gz"`);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Gharabi-Export-Redacted", "true");
+    res.status(200).send(body);
+  } catch (error: any) {
+    res.status(500).json({
+      success: false,
+      code: "STATE_EXPORT_FAILED",
+      error: "تعذّر بناء نسخة الحالة من الذاكرة.",
+      detail: String(error?.code || error?.message || "export_failed").slice(0, 120),
+    });
+  }
 });
 
 /**
@@ -18104,7 +18217,7 @@ app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) =>
       // ROOT-7: معرّف المنتج المسجّل على المنشور يُمرَّر للنشر ليُحفظ على سجل النشر،
       // فيُربط المنشور الخارجي بمنتجه وتُستخدم حقائق السعر/القسط في الردود بدل التصعيد.
       productId: typeof post.productId === "string" && post.productId ? post.productId : undefined,
-    }, user.id);
+    }, user.id, "owner_manual");
     return { platform, result };
   }));
 
@@ -18145,7 +18258,21 @@ app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) =>
   // معلّق على الحصة: نجح بعضها ويوتيوب معلّق ⇒ نُعلنها صراحةً للمالك بلا إيهام فشل.
   const pendingPlatforms = Object.entries(results).filter(([, r]: [string, any]) => r.state === "pending_retry").map(([pf]) => pf);
   if (anyDelivered) post.status = "published";
-  persistState();
+  // الإجراء اليدوي لا يُعلن نجاحاً قبل تثبيت نتيجته على القرص. إن فشل الحفظ
+  // بعد نجاح المزود، نُعلن الحالة صراحةً ونمنع اعتبارها مكتملة بلا دليل.
+  try {
+    await persistStateNowStrict();
+  } catch {
+    return res.status(503).json({
+      success: false,
+      code: "PUBLISH_STATE_NOT_PERSISTED",
+      error: "نُفِّذ نداء النشر لكن تعذّر تثبيت حالته في المخزن الدائم؛ لا تُعد المحاولة قبل مطابقة المنصة.",
+      post,
+      results,
+      anyDelivered,
+      providerMayHavePublished: anyDelivered,
+    });
+  }
   audit(user.id, "workspace_content_multiplatform_publish", post.id);
   return res.json({ success: true, post, results, anyDelivered, quotaPending: pendingPlatforms.length > 0, quotaPendingPlatforms: pendingPlatforms, retryAt: pendingPlatforms.length ? (results[pendingPlatforms[0]]?.retryAt || null) : null });
 });
@@ -22716,6 +22843,24 @@ function installPublicHealthGuard(res: any): void {
   res.json = guardPublicHealthPayload(res.json.bind(res));
 }
 
+/**
+ * liveness فقط: هل العملية تعمل؟ 200 دائماً ما دامت تستجيب، بلا أي قراءة
+ * تخزين أو فحص جاهزية. Render وkeep-alive يعتمدان على هذا المسار، فلا تُسقط
+ * خدمةَ المراقبة عند فشل الحفظ. الجاهزية (503 عند فشل الحفظ) في /api/health.
+ */
+app.get("/healthz", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.status(200).json({
+    status: "alive",
+    service: "Al-Gharabi AI Backend",
+    version: PROJECT_VERSION,
+    commit: DEFECT_VERSION,
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
 app.get("/api/health", (_req, res) => {
   installPublicHealthGuard(res);
   const hasKey = Boolean(process.env.GEMINI_API_KEY);
@@ -22724,12 +22869,10 @@ app.get("/api/health", (_req, res) => {
   // (متصفح/وسيط/حافة) قد يقدّم استجابة قديمة مجمّدة فيُوهم بعطل نشر غير موجود.
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   res.setHeader("Pragma", "no-cache");
-  // CONFIRMED HIGH (تدقيق مستقل): هذا المسار هو healthCheckPath الرسمي لدى Render
-  // (render.yaml) وHEALTHCHECK الخاص بـ Docker، وكان يُرجع 200 دائماً بصرف النظر
-  // عن الحالة الفعلية — فلا يمكن لأي مراقبة آلية اكتشاف عطل حقيقي أبداً.
-  // الإصلاح محافظ عمداً: الفشل الوحيد الذي يُسقط رمز الحالة هو عطل مخزن حقيقي
-  // (healthy=false — الكتابة نفسها تفشل)، وليس وضع "ephemeral" الدائم المقصود
-  // والموثّق بلا DATABASE_URL — ذاك وضع تشغيل مقبول رسمياً، لا عطل.
+  // readiness: هذا المسار هو فحص الجاهزية (503 عند فشل الحفظ). Render وkeep-alive
+  // يعتمدان على /healthz (liveness) كي لا تُسقط مراقبةَ العملية عند فشل التخزين.
+  // الفشل الوحيد الذي يُسقط رمز الحالة هو عطل مخزن حقيقي (healthy=false أو
+  // failStreak>0)، وليس وضع "ephemeral" الدائم المقصود والموثّق بلا DATABASE_URL.
   const storageStatusNow = storageStatus();
   const storageWrite = typeof storageAdapter.writeHealth === "function" ? storageAdapter.writeHealth() : null;
   // fail-closed: فشل كتابة واحد (حتى لو بقي الاتصال سليماً) يُسقط health إلى 503

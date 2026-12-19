@@ -197,14 +197,22 @@ export function describeStorageError(error: any, context: StorageErrorContext = 
 
 /** سطر سجل JSON كامل — يُكتب في Render ويُقرأ عند التشخيص. */
 export function formatStorageErrorLog(diagnostics: StorageErrorDiagnostics, context: StorageErrorContext = {}): string {
+  const memory = process.memoryUsage();
   const line = {
     event: "storage_error",
     at: new Date().toISOString(),
     routine: context.routine || diagnostics.routine,
     operation: context.operation || null,
     key: context.key || null,
-    bytes: Number.isFinite(Number(context.bytes)) ? Number(context.bytes) : null,
+    // حجم القيمة المسلسلة التي حاولنا كتابتها (بايت) — يفصل ضغط التطبيق عن ضغط القاعدة.
+    stateBytes: Number.isFinite(Number(context.bytes)) ? Number(context.bytes) : null,
     durationMs: Number.isFinite(Number(context.durationMs)) ? Number(context.durationMs) : null,
+    // ذاكرة العملية نفسها: JSON.stringify لحالة ضخمة قد يقتل العملية أو يضغطها
+    // قبل أن تصل القاعدة، فلا يجوز تفسير 53000 كعطل قاعدة بلا هذه الأرقام.
+    rss: memory.rss,
+    heapUsed: memory.heapUsed,
+    heapTotal: memory.heapTotal,
+    external: memory.external,
     code: diagnostics.code,
     severity: diagnostics.severity,
     message: diagnostics.message,

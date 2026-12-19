@@ -76,7 +76,9 @@ FROM pg_settings
 WHERE name IN ('work_mem', 'maintenance_work_mem', 'shared_buffers', 'max_connections', 'statement_timeout')
 ORDER BY name;
 
--- 10) ملاحظة عن CU-hours: لا يُقرأ من SQL. اقرأه من Neon Console:
+-- 10) حدود Neon Free الموثّقة (2026-12-14): 1 GB تخزين/مشروع و20 GB/حساب،
+--     و100 CU-hours/مشروع شهرياً. قارن database_bytes بالحد الأول.
+-- 11) ملاحظة عن CU-hours: لا يُقرأ من SQL. اقرأه من Neon Console:
 --     Project → Consumption / Billing → Compute hours هذا الشهر.
 --     الحد الموثّق (2026-12-14): 100 CU-hours لكل مشروع شهرياً.
 --     إن ظهرت الحوسبة موقوفة/معلّقة فهذا سبب مستقل عن امتلاء التخزين.

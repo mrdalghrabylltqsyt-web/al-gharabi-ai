@@ -23,7 +23,14 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 216 مجموعة · `final-audit` = 1967 فحصاً.
+**الأعداد الحالية:** `npm test` = 222 مجموعة · `final-audit` = 1974 فحصاً.
+
+**مراجعة المرحلة 0/0-ب (2026-12-19، فرع `phase-0-diagnostics-and-damage-stop`):**
+- **فصل الحياة عن الجاهزية:** `/healthz` = liveness (200 دائماً بلا قراءة تخزين)، و`/api/health` = readiness (503 عند فشل الحفظ/الخزن مع `failStreak` و`lastSuccessfulPersistAt` و`attempted/succeeded/failed`). Render `healthCheckPath` وDocker HEALTHCHECK وkeep-alive وdeploy-drift كلها على `/healthz`. اختبار `test:health-liveness` يشغّل خادماً بمجلد حالة غير قابل للكتابة ويثبت أن `/healthz` بقي 200 بينما `/api/health` صار 503.
+- **تصدير الحالة الطارئ:** `GET /api/owner/state-export` للمالك فقط، قراءة من الذاكرة، gzip، مع تنقية كل توكن/سرّ/كلمة مرور/معرّف جلسة (`engine/storage/stateExport.ts`). اختبار `test:state-export` + قسم في `test:health-privacy`.
+- **fail-closed موحّد:** `engine/ops/failClosedPolicy.ts` + `beginExternalOperation`: التلقائي يُحجب 503 عند `failStreak>0`؛ اليدوي (زر المالك) يُحاول `persistCriticalNowStrict()` أولاً، فإن نجح يُسمح وإن فشل يُحجب. المصفوفة الكاملة في `docs/ops/FAIL_CLOSED_MATRIX.md`. اختبار `test:fail-closed-policy`.
+- **تشخيص أعمق:** سطر `storage_error` صار يحمل `stateBytes` و`rss/heapUsed/heapTotal/external` إضافة إلى code/message/detail/hint/severity/routine. تقرير السبب الجذري (غير مثبت بعد) والفرضيات في `docs/diagnostics/PHASE0_ROOT_CAUSE.md` مع `neon-measurement.sql`.
+- **الثوابت:** Neon Free 1GB/مشروع و100 CU-ساعة/شهر (مصدر Neon 2026-12-14) في `FREE_TIER_QUOTAS`؛ لا تغيير لمتغيرات البيئة أو الأسرار. تغيير مسار فحص Render/Docker إلى `/healthz` موجود في الفرع فقط ولم يُنشر؛ يُطبَّق بعد موافقتك ودمج PR.
 
 **المرحلة 0-ب — إيقاف الضرر (2026-12-19):** (أ) تشخيص تخزين كامل في
 `engine/storage/errorDiagnostics.ts` (code/message/detail/hint/severity/routine + المفتاح/الحجم/المدة، بلا أسرار)
@@ -250,7 +257,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1967 فحصاً)
+npm run final-audit    # node final-audit.mjs (1974 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
