@@ -164,6 +164,91 @@ export function searchFeatures(query: string, isOwner: boolean, limit = 40): Fea
   return hits.sort((a, b) => b.score - a.score || a.title.length - b.title.length).slice(0, limit);
 }
 
+/** هل الهدف خارج العرض ويحتاج إعادة تمرير؟ الهامش يمنع الالتصاق بالحافة. */
+export function targetNeedsScroll(rect: { top: number; bottom: number }, viewportHeight: number, margin = 8): boolean {
+  const viewport = Math.max(0, viewportHeight);
+  const safe = Math.max(0, margin);
+  // بطاقة أطول من الشاشة لا يمكن أن تظهر كاملة؛ يكفي أن يظهر رأسها (أعلاها).
+  if (rect.bottom - rect.top > viewport - 2 * safe) return rect.top < -1 || rect.bottom <= 0;
+  if (rect.bottom <= safe || rect.top >= viewport - safe) return true;
+  if (rect.top < safe) return true;
+  return rect.bottom > viewport - safe && rect.top > safe;
+}
+
+/** البطاقة الأطول من الشاشة تُمرَّر إلى أعلاها كي يظهر عنوانها وإجراؤها. */
+function scrollBlockFor(rect: { top: number; bottom: number }, viewportHeight: number): ScrollLogicalPosition {
+  return rect.bottom - rect.top > viewportHeight - 16 ? 'start' : 'center';
+}
+
+export interface ReflowRescrollOptions {
+  /** سقف زمني للمراقبة؛ بعده يفصل نفسه (لا حلقة). */
+  windowMs?: number;
+  debounceMs?: number;
+  /** للاختبار: مصدر تغيّر التخطيط بدل ResizeObserver. */
+  observe?: (onChange: () => void) => () => void;
+  setTimer?: (fn: () => void, ms: number) => number;
+  clearTimer?: (id: number) => void;
+  now?: () => number;
+}
+
+/** بديل ResizeObserver حين يغيب: محاولات محدودة بسقف، لا مؤقت دائم. */
+function observeLayout(target: HTMLElement, onChange: () => void): () => void {
+  const view = target.ownerDocument?.defaultView;
+  if (typeof ResizeObserver !== 'undefined') {
+    const observer = new ResizeObserver(onChange);
+    observer.observe(target);
+    const root = target.ownerDocument?.querySelector('main') || target.ownerDocument?.body;
+    if (root && root !== target) observer.observe(root);
+    return () => observer.disconnect();
+  }
+  const timers: number[] = [];
+  for (const ms of [250, 750, 1500, 2500]) {
+    const id = view?.setTimeout(onChange, ms);
+    if (id !== undefined) timers.push(id);
+  }
+  return () => { for (const id of timers) view?.clearTimeout(id); };
+}
+
+/**
+ * يعيد تمرير الهدف عند كل تغيّر في تخطيط الصفحة (بطاقات تُرسم بعد وصول بياناتها)،
+ * ثم يتوقف بعد نافذة زمنية قصيرة. التمرير نفسه لا يغيّر التخطيط فلا حلقة.
+ */
+export function scheduleReflowRescroll(target: HTMLElement, scroll: () => void, options: ReflowRescrollOptions = {}): () => void {
+  const windowMs = Math.max(0, options.windowMs ?? 3000);
+  const debounceMs = Math.max(0, options.debounceMs ?? 120);
+  const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => window.setTimeout(fn, ms));
+  const clearTimer = options.clearTimer ?? ((id: number) => window.clearTimeout(id));
+  const now = options.now ?? (() => Date.now());
+  const started = now();
+  let stopped = false;
+  let debounce: number | null = null;
+  let end: number | null = null;
+  let disconnect = () => { /* لا شيء */ };
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (debounce !== null) clearTimer(debounce);
+    if (end !== null) clearTimer(end);
+    disconnect();
+  };
+  const fire = () => {
+    debounce = null;
+    if (stopped) return;
+    if (now() - started >= windowMs) { stop(); return; }
+    scroll();
+  };
+  const onChange = () => {
+    if (stopped) return;
+    if (debounce !== null) clearTimer(debounce);
+    debounce = setTimer(fire, debounceMs);
+  };
+  disconnect = options.observe ? options.observe(onChange) : observeLayout(target, onChange);
+  end = setTimer(stop, windowMs + debounceMs);
+  return stop;
+}
+
+let activeReflowStop: (() => void) | null = null;
+
 /**
  * بعد فتح الشاشة: يجد العنوان المطلوب داخلها، يمرّر إليه، يفتح ما كان مطوياً (details)،
  * يضغط التبويب الداخلي إن كان الهدف تبويباً، ويبرزه لحظة. يعيد المحاولة حتى تُحمَّل الشاشة.
@@ -185,7 +270,18 @@ export function focusFeature(anchor: string | null, kind: 'panel' | 'tab' | null
     if (details && !details.open) details.open = true;
     if (kind === 'tab' && (found.tagName === 'BUTTON' || found.getAttribute('role') === 'tab')) { try { found.click(); } catch { /* تجاهل */ } }
     const box = (found.closest('section') as HTMLElement | null) || found;
-    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const viewport = window.innerHeight || document.documentElement.clientHeight;
+    box.scrollIntoView({ behavior: 'smooth', block: scrollBlockFor(box.getBoundingClientRect(), viewport), inline: 'nearest' });
+    activeReflowStop?.();
+    const stop = scheduleReflowRescroll(box, () => {
+      if (!box.isConnected) return;
+      const rect = box.getBoundingClientRect();
+      const height = window.innerHeight || document.documentElement.clientHeight;
+      if (!targetNeedsScroll(rect, height)) return;
+      box.scrollIntoView({ behavior: 'auto', block: scrollBlockFor(rect, height), inline: 'nearest' });
+    }, { windowMs: 3000, debounceMs: 120 });
+    activeReflowStop = stop;
+    window.setTimeout(() => { if (activeReflowStop === stop) { stop(); activeReflowStop = null; } }, 3400);
     const prev = box.style.outline; const prevOff = box.style.outlineOffset;
     box.style.outline = '2px solid #34D399'; box.style.outlineOffset = '4px';
     window.setTimeout(() => { box.style.outline = prev; box.style.outlineOffset = prevOff; }, 2200);
