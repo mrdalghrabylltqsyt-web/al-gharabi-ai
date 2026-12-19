@@ -351,7 +351,7 @@ export const LiveControlCenter: React.FC<{ data: any; refresh: () => void; now: 
           : [...alerts].sort((a, b) => ({ critical: 0, warning: 1, info: 2 } as any)[sevOf(a.severity)] - ({ critical: 0, warning: 1, info: 2 } as any)[sevOf(b.severity)]).map((a) => {
             const s = SEV[sevOf(a.severity)];
             return (
-              <div key={a.id} className={freshIds.has(`a:${a.id}`) ? 'lcc-new' : ''} style={{ display: 'flex', gap: 10, alignItems: 'flex-start', padding: 10, borderRadius: 12, border: `1px solid ${s.c}55`, background: s.bg }}>
+              <div key={a.id} className={freshIds.has(`a:${a.id}`) ? 'lcc-new' : ''} style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'flex-start', padding: 10, borderRadius: 12, border: `1px solid ${s.c}55`, background: s.bg }}>
                 <span className={a.severity === 'critical' ? 'lbr-blink' : ''} style={{ width: 10, height: 10, marginTop: 4, flex: 'none', borderRadius: '50%', background: s.c, boxShadow: `0 0 10px ${s.c}` }} />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 700 }}>{a.title} <span style={{ fontSize: 10, color: s.c }}>· {s.t}</span></div>
