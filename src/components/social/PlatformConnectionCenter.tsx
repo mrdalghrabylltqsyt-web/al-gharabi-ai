@@ -953,7 +953,7 @@ export const PlatformConnectionCenter: React.FC = () => {
           // Instagram بعد OAuth قد ينتظر اختيار الحساب المهني من بين عدة صفحات.
           const igPageSelection = p.platform === 'instagram' && p.pageSelectionPending === true;
           return (
-            <div key={p.platform} className="p-5 rounded-2xl glass">
+            <div key={p.platform} data-platform={p.platform} aria-label={`منصة ${p.displayName}`} className="p-5 rounded-2xl glass">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">

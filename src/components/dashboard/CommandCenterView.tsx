@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { apiService } from '../../services/api';
 import { SalesReadinessPanel } from './SalesReadinessPanel';
 import { NAV_SECTIONS } from '../common/Sidebar';
+import { platformDestination, goToDestination, type Destination } from '../common/destinations';
 import {
   ShieldCheck,
   AlertTriangle,
@@ -31,6 +32,7 @@ import {
  */
 interface PlatformRow {
   platform: string;
+  displayName?: string;
   state: string;
   stateLabelAr?: string;
   accountName?: string | null;
@@ -76,6 +78,7 @@ export const CommandCenterView: React.FC = () => {
   const deploy = health?.deploy || {};
 
   const go = (id: string) => setActiveTab(id);
+  const goto = (dest: Destination) => goToDestination(dest, setActiveTab);
   const sectionIcon = (id: string) => NAV_SECTIONS.find((s) => s.id === id)?.icon || Home;
 
   const Card = ({ children, className = '' }: { children: React.ReactNode; className?: string }) => (
@@ -124,16 +127,21 @@ export const CommandCenterView: React.FC = () => {
           <div className="flex items-center gap-2 text-rose-300 text-xs font-bold">
             <AlertTriangle className="w-4 h-4" /> لا استقبال تعليقات/رسائل حديث من بعض المنصات:
           </div>
-          <ul className="mt-1 text-[11px] text-rose-200/90 list-disc pr-5">
+          <ul className="mt-1 text-[11px] text-rose-200/90 list-none pr-0 space-y-1">
             {health.metaPolling.warnings.map((w: any, i: number) => (
               <li key={i}>
-                <span className="font-bold uppercase">{w.platform}</span>
-                {typeof w.hoursSince === 'number' ? ` — آخر استقبال قبل ${w.hoursSince} ساعة. ` : ' — '}
-                {w.reason}
+                <button type="button" onClick={() => goto(platformDestination(String(w.platform)))}
+                  aria-label={`اربط ${w.platform} لاستعادة استقبال التعليقات والرسائل`}
+                  className="w-full min-h-[44px] text-right hover:underline">
+                  <span className="font-bold uppercase">{w.platform}</span>
+                  {typeof w.hoursSince === 'number' ? ` — آخر استقبال قبل ${w.hoursSince} ساعة. ` : ' — '}
+                  {w.reason}
+                  <span className="text-rose-300"> · اربط الآن ←</span>
+                </button>
               </li>
             ))}
           </ul>
-          <button onClick={() => go('social')} className="text-[11px] text-rose-200 mt-2 hover:underline">فحص حالة المراقب والصلاحيات ←</button>
+          <button type="button" onClick={() => go('social')} className="text-[11px] text-rose-200 mt-2 hover:underline min-h-[44px]">سجل المراقب والصلاحيات ←</button>
         </Card>
       )}
 
@@ -178,27 +186,20 @@ export const CommandCenterView: React.FC = () => {
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {needingAction.map((p) => (
-              <div
+              <button
+                type="button"
                 key={p.platform}
-                role="button"
-                tabIndex={0}
-                aria-label={`ربط منصة ${p.platform} وإكمال الإعداد`}
-                onClick={() => go('platform_connections')}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    go('platform_connections');
-                  }
-                }}
-                className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 text-[11px] cursor-pointer hover:border-emerald-500/40 transition"
+                aria-label={`ربط منصة ${p.displayName || p.platform} وإكمال الإعداد`}
+                onClick={() => goto(platformDestination(p.platform))}
+                className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 text-[11px] text-right w-full min-h-[44px] cursor-pointer hover:border-emerald-500/40 transition"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-bold text-slate-200 uppercase">{p.platform}</span>
                   <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30">{p.stateLabelAr || p.state}</span>
                 </div>
                 <p className="text-slate-400 mt-1">{p.blockingReason || 'يحتاج إكمال إعداد.'}</p>
-                <span className="text-[10px] text-emerald-300 mt-1 inline-block hover:underline">ربط المنصات والإعداد ←</span>
-              </div>
+                <span className="text-[10px] text-emerald-300 mt-1 inline-block">افتح مركز الربط ←</span>
+              </button>
             ))}
           </div>
         </Card>

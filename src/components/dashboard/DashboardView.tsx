@@ -1,6 +1,7 @@
 import React from 'react';
 import { fmtDateTime } from '../../utils/displayTime';
 import { useApp } from '../../context/AppContext';
+import { platformDestination, goToDestination } from '../common/destinations';
 import {
   Sparkles,
   TrendingUp,
@@ -239,7 +240,7 @@ export const DashboardView: React.FC = () => {
             </p>
           </div>
           <button
-            onClick={() => setActiveTab('social')}
+            onClick={() => setActiveTab('platform_connections')}
             className="text-xs text-emerald-400 hover:text-emerald-300 font-semibold flex items-center gap-1 cursor-pointer"
           >
             إدارة المنصات والحسابات
@@ -249,10 +250,12 @@ export const DashboardView: React.FC = () => {
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           {platforms.map((p) => (
-            <div
+            <button
+              type="button"
               key={p.id}
-              onClick={() => setActiveTab('social')}
-              className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800 hover:border-slate-700 transition cursor-pointer group"
+              onClick={() => goToDestination(platformDestination(p.id), setActiveTab)}
+              aria-label={p.status === 'connected' ? `افتح ربط ${p.name} وحالته` : `اربط ${p.name} — غير مربوط`}
+              className="p-3.5 rounded-xl bg-slate-950/60 border border-slate-800 hover:border-slate-700 transition cursor-pointer group text-right w-full min-h-[44px]"
             >
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-white group-hover:text-emerald-400 transition">
@@ -271,7 +274,7 @@ export const DashboardView: React.FC = () => {
                   {fmtFollowers(p)}
                 </span>
               </div>
-            </div>
+            </button>
           ))}
         </div>
       </div>

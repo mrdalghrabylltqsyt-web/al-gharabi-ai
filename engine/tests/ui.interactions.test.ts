@@ -55,19 +55,18 @@ if (badTargets.length) console.error('    أهداف غير صالحة:', badTar
 console.log('\n=== 2) مركز القيادة: مسار العمل بأقسام هرمية صحيحة ===');
 check("النشر → 'section_publish'", cc.includes("go('section_publish')"));
 check("المنتجات → 'section_products'", cc.includes("go('section_products')"));
-check("ربط المنصات → 'platform_connections'", cc.includes("go('platform_connections')"));
+check("ربط المنصات → 'platform_connections' عبر وجهة المنصة", cc.includes('platformDestination(p.platform)') && cc.includes("from '../common/destinations'"));
 check("لا هدف قديم مكسور 'publish'", !cc.includes("go('publish')"));
 check("لا هدف قديم مكسور 'products'", !cc.includes("go('products')"));
 check("لا هدف قديم مكسور 'settings'", !cc.includes("go('settings')"));
 
-console.log('\n=== 3) صفوف «يحتاج إجراءً» قابلة للضغط بالكامل + لوحة المفاتيح ===');
+console.log('\n=== 3) صفوف «يحتاج إجراءً» أزرار حقيقية + لوحة المفاتيح ===');
 const needBlock = cc.slice(cc.indexOf('needingAction.map'), cc.indexOf('needingAction.length === 0'));
-check('role="button" على الصف', needBlock.includes('role="button"'));
-check('tabIndex للوصول بلوحة المفاتيح', needBlock.includes('tabIndex={0}'));
-check('onClick ينقل إلى ربط المنصات', needBlock.includes("onClick={() => go('platform_connections')}"));
-check('onKeyDown يدعم Enter/المسافة', needBlock.includes('onKeyDown') && needBlock.includes("e.key === 'Enter'"));
+check('صف <button type="button"> حقيقي (لا div بـrole)', needBlock.includes('<button') && needBlock.includes('type="button"') && !needBlock.includes('role="button"'));
+check('onClick ينقل إلى مركز ربط المنصات عند المنصة نفسها', needBlock.includes('onClick={() => goto(platformDestination(p.platform))}') && needBlock.includes('platformDestination'));
 check('aria-label وصفي', needBlock.includes('aria-label'));
-check('لا زر متداخل داخل الصف (منع تنفيذ مزدوج)', !/<button[^>]*onClick[^>]*>\s*ربط المنصات/.test(needBlock));
+check('لا زر متداخل داخل الصف (منع تنفيذ مزدوج)', !/<button[^>]*onClick[^>]*>[\s\S]*?<button/.test(needBlock));
+check('هدف لمس ≥44px', needBlock.includes('min-h-[44px]'));
 
 console.log('\n=== 4) بطاقات مؤشرات لوحة التحكم أزرار تنقل (لا عناصر شكلية) ===');
 for (const [label, tab] of [
@@ -102,7 +101,7 @@ check('الحالة مُنشأة (useState)', appCtx.includes("useState<string>(
 check('القيمة مُمرّرة في المزوّد', appCtx.includes('searchQuery,') && appCtx.includes('setSearchQuery,'));
 
 console.log('\n=== 8) سلامة الوصول: عناصر دلالية + مساحة لمس ===');
-check('البطاقات/الصفوف تستخدم button أو role=button', (dash.match(/<button/g) || []).length >= 4 && needBlock.includes('role="button"'));
+check('البطاقات/الصفوف تستخدم button أو role=button', (dash.match(/<button/g) || []).length >= 4 && needBlock.includes('<button'));
 check('أزرار KPI من نوع button (لا submit عرضي)', dash.includes('type="button"'));
 check('لا href="#" أو onClick فارغ في الملفات المعدّلة', ![...NAV_FILES, 'src/components/search/GlobalSearchView.tsx'].some((f) => /\{?href="#"/.test(read(f)) || /onClick=\{?\(\)\s*=>\s*\{?\s*\}?\s*\}/.test(read(f))));
 

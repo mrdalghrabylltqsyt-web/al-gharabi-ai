@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Gauge, Info, RefreshCw, ShieldAlert } from 'lucide-react';
 import { apiService } from '../../services/api';
 import { OwnerTelegramPair } from '../system/OwnerTelegramPair';
+import { readinessDestination, goToDestination } from '../common/destinations';
 
 /**
  * لوحة «جاهزية البيع» — يقرأ الموظف حالته الحقيقية ويخبر المالك بما يمنع البيع
@@ -81,7 +82,7 @@ export const SalesReadinessPanel: React.FC<{ onNavigate: (tab: string) => void }
           <ul className="space-y-2">
             {visible.map((it) => {
               const st = STYLE[it.severity];
-              const target = readinessTargetTab(it.id);
+              const dest = readinessDestination(it.id);
               return (
                 <li key={it.id} className={`p-3 rounded-xl border ${st.box}`}>
                   <div className="flex items-start gap-2">
@@ -92,9 +93,9 @@ export const SalesReadinessPanel: React.FC<{ onNavigate: (tab: string) => void }
                       {it.action && <p className="text-[11px] text-slate-200"><b>الحل:</b> {it.action}</p>}
                       {it.id === 'owner-telegram' && <OwnerTelegramPair compact onChange={(t) => { if (t?.configured) void load(); }} />}
                     </div>
-                    {target && it.severity !== 'ok' && (
-                      <button onClick={() => onNavigate(target)} className="shrink-0 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-emerald-300 font-bold cursor-pointer">فتح ←</button>
-                    )}
+                    {it.severity !== 'ok' && (dest
+                      ? <button type="button" onClick={() => goToDestination(dest, onNavigate)} aria-label={`${it.title} — ${dest.label}`} className="shrink-0 px-2.5 py-1 min-h-[44px] rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-emerald-300 font-bold cursor-pointer">{dest.label}</button>
+                      : <button type="button" disabled title="لا توجد شاشة مخصصة لهذا البند" aria-label={`${it.title}: لا توجد شاشة مخصصة لهذا البند`} className="shrink-0 px-2.5 py-1 min-h-[44px] rounded-lg bg-slate-800 text-[11px] text-slate-500 font-bold cursor-not-allowed">لا وجهة</button>)}
                   </div>
                 </li>
               );

@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { apiService } from '../../services/api';
 import { useApp } from '../../context/AppContext';
-import { LiveAlertStrip, LiveControlCenter } from './LiveControlCenter';
+import { LiveAlertStrip, LiveControlCenter, type ControlIntent } from './LiveControlCenter';
+import { goToDestination, platformDestination, cycleDestination, patrolModuleDestination } from '../common/destinations';
 import { SpiderPatrol, SPIDER_CSS } from './SpiderPatrol';
 import { GuardianPanel } from './GuardianPanel';
 import { getSoundtrack, SOUND_MODES, type SoundMode, type SoundState, type PingLevel } from './liveSoundtrack';
@@ -308,18 +309,22 @@ const Gauge: React.FC<{ value: number | null; max: number; label: string; text: 
   );
 };
 
-const Kpi: React.FC<{ label: string; value: number; suffix?: string; sub: string; color: string; spark?: number[]; id: string; station?: string }> = ({ label, value, suffix, sub, color, spark, id, station }) => {
+const Kpi: React.FC<{ label: string; value: number; suffix?: string; sub: string; color: string; spark?: number[]; id: string; station?: string; onClick?: () => void; ariaLabel?: string }> = ({ label, value, suffix, sub, color, spark, id, station, onClick, ariaLabel }) => {
   const v = useCountUp(value);
-  return (
-    <div className="lbr-panel lbr-kpi" data-station={station} data-st-name={label} style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+  const content = (
+    <>
       <div style={{ fontSize: 12, color: '#93A1C3' }}>{label}</div>
       <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 8 }}>
         <span className="v lbr-mono" dir="ltr" style={{ color }}>{fmt(v)}{suffix || ''}</span>
         {spark && spark.length > 1 && <Spark vals={spark} color={color} id={id} w={96} h={30} />}
       </div>
       <div style={{ fontSize: 11, color: '#7C89AD' }}>{sub}</div>
-    </div>
+    </>
   );
+  const base = { className: 'lbr-panel lbr-kpi', 'data-station': station, 'data-st-name': label, style: { padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 } as React.CSSProperties };
+  return onClick
+    ? <button type="button" {...base} onClick={onClick} aria-label={ariaLabel || label} style={{ ...base.style, minHeight: 44, cursor: 'pointer', textAlign: 'right', color: 'inherit', font: 'inherit' }}>{content}</button>
+    : <div {...base}>{content}</div>;
 };
 
 /**
@@ -366,7 +371,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const mobile = device.handheld && !fullOnPhone;
   const wall = isWall && !mobile;
   const toggleFullOnPhone = useCallback(() => setFullOnPhone((v) => { const n = !v; try { window.localStorage.setItem(HANDHELD_PREF_KEY, n ? '1' : '0'); } catch { /* تفضيل اختياري */ } return n; }), []);
-  const { currentUser, showToast } = useApp();
+  const { currentUser, showToast, setActiveTab } = useApp();
   const isOwner = currentUser?.role === 'owner';
   const [data, setData] = useState<any>(null);
   const [events, setEvents] = useState<LiveEvt[]>([]);
@@ -432,6 +437,16 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const firstLoad = useRef(true);
   const stageWrap = useRef<HTMLDivElement>(null);
   const controlRef = useRef<HTMLDivElement>(null);
+  // طلب فتح قائمة محددة داخل مركز السيطرة من شريط الإنذار (نفس الشاشة، بلا تنقّل بعيد).
+  const [controlIntent, setControlIntent] = useState<ControlIntent | null>(null);
+  const openControl = useCallback((kind: ControlIntent['kind']) => {
+    setControlIntent({ kind, nonce: Date.now() });
+    controlRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+  // وجهة أي عنصر أحمر: فتح التبويب ثم التمرير للعنصر وتمييزه. في الشاشة الحية تُغلق الطبقة.
+  const goto = useCallback((dest: ReturnType<typeof platformDestination>) => {
+    if (goToDestination(dest, setActiveTab) && isWall) onCloseRef.current?.();
+  }, [setActiveTab, isWall]);
   const stageBox = useBox(stageWrap, { w: W, h: H });
   const wrapW = stageBox.w;
   const scale = wall
@@ -834,20 +849,20 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
     </div>
   ) : null;
   const alertEl = (
-        <LiveAlertStrip data={data} hideJump={wall} onJump={() => controlRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })} />
+        <LiveAlertStrip data={data} hideJump={wall} onJump={() => controlRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })} onOpenControl={openControl} />
   );
   const kpisEl = (
         <section aria-label="المؤشرات الحية" data-mod="customers owner platforms" style={{ display: 'grid', gridTemplateColumns: wall ? 'repeat(6, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(170px, 1fr))', gap: wall ? 10 : 12 }}>
           <Kpi id="k1" station="check:customers.inbound" label="تفاعلات الزبائن · 24 ساعة" value={sum(hourly)} sub={`من كل المنصات — الإجمالي ${fmt(sum((ins.byPlatform || []).map((p: any) => p.total)))}`} color="#7DD3FC" spark={hourly} />
           <Kpi id="k2" station="check:customers.escalations,customers.leads" label="استفسارات تجارية · 24 ساعة" value={sum(hourlyInq)} sub="سعر · تقسيط · توفر" color="#F0ABFC" spark={hourlyInq} />
-          <Kpi id="k3" station="check:owner.pending,owner.backlog" label="ردود بانتظار موافقتك" value={Number(appr.pending || 0)} sub="جاهزة للإرسال بنقرة" color="#FCD34D" />
-          <Kpi id="k4" station="check:platforms.verified,platforms.token,platforms.expiry" label="منصات متصلة" value={connected} suffix={` / ${fmt(plats.length || 10)}`} sub="بتحقق من المزوّد" color="#6EE7B7" />
+          <Kpi id="k3" station="check:owner.pending,owner.backlog" label="ردود بانتظار موافقتك" value={Number(appr.pending || 0)} sub="جاهزة للإرسال بنقرة" color="#FCD34D" onClick={() => goto({ tab: 'commercial_inbox', anchor: 'صندوق الزبائن', anchorKind: 'panel', label: 'افتح صندوق الزبائن' })} ariaLabel="افتح صندوق الزبائن لمراجعة الردود المعلّقة" />
+          <Kpi id="k4" station="check:platforms.verified,platforms.token,platforms.expiry" label="منصات متصلة" value={connected} suffix={` / ${fmt(plats.length || 10)}`} sub="بتحقق من المزوّد" color="#6EE7B7" onClick={() => goto({ tab: 'platform_connections', label: 'افتح مركز ربط المنصات' })} ariaLabel="افتح مركز ربط المنصات" />
           <Kpi id="k5" station="check:platforms.publish" label="منشورات بمعرّف حقيقي" value={publishedTotal} sub={scheduledTotal ? `منشورة فعلاً · ${fmt(scheduledTotal)} مجدولة لدى المنصات` : 'منشورة فعلاً على المنصات'} color="#A5B4FC" />
           <Kpi id="k6" station="check:core.events" label="نبض الأحداث · دقيقة" value={perMinute} sub="أحداث حقيقية آخر 60 ثانية" color="#22D3EE" spark={buckets} />
         </section>
   );
   const controlEl = (
-        <LiveControlCenter data={data} refresh={() => { void poll(); }} now={now} anchorRef={controlRef} compact={wall} onLeave={isWall ? () => onCloseRef.current?.() : undefined} />
+        <LiveControlCenter data={data} refresh={() => { void poll(); }} now={now} anchorRef={controlRef} compact={wall} onLeave={isWall ? () => onCloseRef.current?.() : undefined} openIntent={controlIntent} />
   );
   const selectedBlock = (
               <div style={{ marginTop: 12, border: '1px solid rgba(192,132,252,.35)', borderRadius: 16, background: 'linear-gradient(110deg, rgba(42,15,69,.55), rgba(10,16,38,.7))', padding: '14px 16px', display: 'flex', flexWrap: 'wrap', gap: 18 }}>
@@ -1143,10 +1158,12 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                   {!(ins.leadStages || []).length && <span style={{ fontSize: 12, color: '#93A1C3' }}>لا زبائن محتملين بعد.</span>}
                 </div>
                 {appr.latest && (
-                  <div style={{ marginTop: 12, padding: 12, borderRadius: 14, border: '1px solid rgba(252,211,77,.4)', background: 'linear-gradient(135deg, rgba(120,80,10,.25), rgba(10,12,30,.6))', boxShadow: '0 0 24px rgba(252,211,77,.12)' }}>
-                    <div style={{ fontSize: 11, color: '#FCD34D', marginBottom: 4 }}>أحدث رد بانتظار موافقتك · {appr.latest.platform} · {ago(appr.latest.at, now)}</div>
-                    <div style={{ fontSize: 13, lineHeight: 1.7 }}>«{appr.latest.text}»</div>
-                  </div>
+                  <button type="button" onClick={() => goto({ tab: 'commercial_inbox', anchor: 'صندوق الزبائن', anchorKind: 'panel', label: 'افتح صندوق الزبائن' })}
+                    aria-label="افتح صندوق الزبائن لمراجعة أحدث رد بانتظار موافقتك"
+                    style={{ marginTop: 12, padding: 12, borderRadius: 14, border: '1px solid rgba(252,211,77,.4)', background: 'linear-gradient(135deg, rgba(120,80,10,.25), rgba(10,12,30,.6))', boxShadow: '0 0 24px rgba(252,211,77,.12)', display: 'block', width: '100%', textAlign: 'right', color: 'inherit', font: 'inherit', cursor: 'pointer', minHeight: 44 }}>
+                    <span style={{ display: 'block', fontSize: 11, color: '#FCD34D', marginBottom: 4 }}>أحدث رد بانتظار موافقتك · {appr.latest.platform} · {ago(appr.latest.at, now)} — اعرضها الآن</span>
+                    <span style={{ display: 'block', fontSize: 13, lineHeight: 1.7 }}>«{appr.latest.text}»</span>
+                  </button>
                 )}
               </section>
   );
@@ -1351,6 +1368,12 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                             <div style={{ display: 'flex', gap: 6, alignItems: 'baseline' }}><b style={{ color: ST_COL[g.status] }}>{ST_ICON[g.status]}</b><b style={{ flex: 1 }}>{g.label}</b><span style={{ fontSize: 10, color: '#7C89AD' }}>{SEC_AR[g.module] || g.module}</span></div>
                             <div style={{ color: '#C9D3EA' }}>{g.detail}</div>
                             {g.advice && <div style={{ color: g.repair ? '#6EE7B7' : '#FCD34D' }}>{g.repair ? '🔧 ' : '👤 '}{g.advice}</div>}
+                            {g.status !== 'ok' && (() => {
+                              const d = patrolModuleDestination(g.module);
+                              return d.disabledReason
+                                ? <button type="button" className="lbr-eng-btn" disabled title={d.disabledReason} aria-label={`${g.label}: ${d.disabledReason}`} style={{ minHeight: 44 }}>{d.label}</button>
+                                : <button type="button" className="lbr-eng-btn" onClick={() => goto(d)} aria-label={`${g.label} — ${d.label}`} style={{ minHeight: 44 }}>{d.label}</button>;
+                            })()}
                           </div>
                         ))
                     )}
@@ -1460,10 +1483,13 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                 const c = p.connected ? (p.partial ? STATUS_COLOR.partial : STATUS_COLOR.ok) : STATUS_COLOR.off;
                 const txt = p.connected ? (p.partial ? `متصل — ${p.partial}` : `متصل${typeof p.followers === 'number' ? ` · ${fmt(p.followers)}` : ''}`) : 'غير مربوط';
                 return (
-                  <div key={p.id} data-station={p.connected ? 'check:platforms.token,platforms.expiry,platforms.reauth' : 'check:platforms.verified'} data-st-name={PLATFORM_AR[p.id] || p.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: wall ? 'flex-start' : 'center', flexDirection: wall ? 'column' : 'row', gap: wall ? 2 : 8, padding: wall ? '5px 0' : '7px 0', borderBottom: '1px solid rgba(27,37,80,.6)', fontSize: wall ? 11.5 : 12 }}>
+                  <button type="button" key={p.id} data-station={p.connected ? 'check:platforms.token,platforms.expiry,platforms.reauth' : 'check:platforms.verified'} data-st-name={PLATFORM_AR[p.id] || p.id}
+                    onClick={() => goto(platformDestination(p.id))}
+                    aria-label={p.connected ? `افتح ربط ${PLATFORM_AR[p.id] || p.id} وحالته` : `اربط ${PLATFORM_AR[p.id] || p.id} — غير مربوط`}
+                    style={{ display: 'flex', width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', textAlign: 'right', cursor: 'pointer', minHeight: 44, justifyContent: 'space-between', alignItems: wall ? 'flex-start' : 'center', flexDirection: wall ? 'column' : 'row', gap: wall ? 2 : 8, padding: wall ? '5px 0' : '7px 0', borderBottom: '1px solid rgba(27,37,80,.6)', fontSize: wall ? 11.5 : 12 }}>
                     <span style={{ color: PLATFORM_COLOR[p.id] || '#E7ECF8', fontWeight: 600 }}>{PLATFORM_AR[p.id] || p.id}</span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: c, textAlign: 'left' }}><span className={p.connected && !p.partial ? '' : 'lbr-blink'} style={{ width: 8, height: 8, flex: 'none', borderRadius: '50%', background: c, boxShadow: `0 0 8px ${c}` }} />{txt}</span>
-                  </div>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: c, textAlign: 'left' }}><span className={p.connected && !p.partial ? '' : 'lbr-blink'} style={{ width: 8, height: 8, flex: 'none', borderRadius: '50%', background: c, boxShadow: `0 0 8px ${c}` }} />{txt}{!p.connected && <span style={{ fontSize: 10, color: '#93A1C3' }}> · اربط الآن ←</span>}</span>
+                  </button>
                 );
               })}
               </div>
@@ -1472,23 +1498,37 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const cyclesEl = (
             <section className="lbr-panel" data-mod="automation agents backup memory">
               <h2 className="lbr-h" style={{ marginBottom: 8 }}>نبض الدورات 24/7</h2>
-              {pulseRows.map((c) => (
-                <div key={c.key} data-station={CYCLE_ST[c.key] || 'check:automation.timers'} data-st-name={c.name} title={c.title || undefined} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid rgba(27,37,80,.6)', fontSize: 12 }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                    {/* النقطة تنبض فقط حين تعمل الدورة في موعدها؛ وإلا تأخذ لون حالتها ثابتة. */}
-                    <span className={c.ok ? 'lbr-blink' : ''} style={{ width: 7, height: 7, flex: 'none', borderRadius: '50%', background: c.ok ? c.color : c.stateColor, boxShadow: `0 0 8px ${c.ok ? c.color : c.stateColor}` }} />
-                    {c.name}{c.sub && <span style={{ color: '#6B7AA0', fontSize: 10 }}>{c.sub}</span>}
-                  </span>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
-                    {c.state && <span style={{ fontSize: 10, padding: '1px 7px', borderRadius: 999, border: `1px solid ${c.stateColor}`, color: c.stateColor }}>{c.state}</span>}
-                    <span className="lbr-mono" style={{ fontSize: 11, color: '#C9D3EA' }}>{c.value}</span>
-                  </span>
-                </div>
-              ))}
+              {pulseRows.map((c) => {
+                const rowStyle: React.CSSProperties = { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '7px 0', borderBottom: '1px solid rgba(27,37,80,.6)', fontSize: 12 };
+                const inner = (
+                  <>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      {/* النقطة تنبض فقط حين تعمل الدورة في موعدها؛ وإلا تأخذ لون حالتها ثابتة. */}
+                      <span className={c.ok ? 'lbr-blink' : ''} style={{ width: 7, height: 7, flex: 'none', borderRadius: '50%', background: c.ok ? c.color : c.stateColor, boxShadow: `0 0 8px ${c.ok ? c.color : c.stateColor}` }} />
+                      {c.name}{c.sub && <span style={{ color: '#6B7AA0', fontSize: 10 }}>{c.sub}</span>}
+                    </span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                      {c.state && <span style={{ fontSize: 10, padding: '1px 7px', borderRadius: 999, border: `1px solid ${c.stateColor}`, color: c.stateColor }}>{c.state}</span>}
+                      <span className="lbr-mono" style={{ fontSize: 11, color: '#C9D3EA' }}>{c.value}</span>
+                    </span>
+                  </>
+                );
+                return c.ok
+                  ? <div key={c.key} data-station={CYCLE_ST[c.key] || 'check:automation.timers'} data-st-name={c.name} title={c.title || undefined} style={rowStyle}>{inner}</div>
+                  : <button type="button" key={c.key} data-station={CYCLE_ST[c.key] || 'check:automation.timers'} data-st-name={c.name} title={c.title || undefined}
+                      onClick={() => goto(cycleDestination(c.key))} aria-label={`${c.name} ${c.state || 'غير سليمة'} — افتح شاشة الإصلاح`}
+                      style={{ ...rowStyle, width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', textAlign: 'right', cursor: 'pointer', minHeight: 44 }}>{inner}</button>;
+              })}
               {!pulseRows.length && <div style={{ fontSize: 12, color: '#93A1C3', padding: '6px 0' }}>{data ? 'لا بيانات دورات من الخادم.' : 'جارٍ الاتصال…'}</div>}
               {pulseRows.some((c) => c.note && !c.ok) && (
                 <div style={{ marginTop: 8, fontSize: 11, color: '#93A1C3', lineHeight: 1.6 }}>
-                  {pulseRows.filter((c) => c.note && !c.ok).map((c) => <div key={'n' + c.key}><span style={{ color: c.stateColor }}>● </span>{c.name}: {c.note}</div>)}
+                  {pulseRows.filter((c) => c.note && !c.ok).map((c) => (
+                    <button type="button" key={'n' + c.key} onClick={() => goto(cycleDestination(c.key))}
+                      aria-label={`${c.name}: ${c.note} — افتح شاشة الإصلاح`}
+                      style={{ display: 'block', width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', textAlign: 'right', cursor: 'pointer', minHeight: 44, padding: '4px 0' }}>
+                      <span style={{ color: c.stateColor }}>● </span>{c.name}: {c.note} <span style={{ color: '#6EE7B7' }}>· أصلح الآن ←</span>
+                    </button>
+                  ))}
                 </div>
               )}
             </section>
