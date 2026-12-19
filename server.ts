@@ -110,6 +110,13 @@ import {
   jobAutomationPublicBlock,
 } from "./engine/social/jobAutomation";
 import { CONVERSATION_STATE_MAX, conversationLimitsPublicBlock } from "./engine/social/conversationLimits";
+import {
+  canStartPublish,
+  reconcileOnStartup,
+  classifyPublishResult,
+  type PublishAttempt,
+  type PublishAttemptState,
+} from "./engine/social/publishStateMachine";
 import { classifyConversation } from "./engine/brain/audience/conversationIntelligence";
 import { capabilityRow } from "./engine/brain/strategy/capabilityMatrix";
 import { registerDriveRoutes } from "./engine/dr/routes";
@@ -1333,9 +1340,10 @@ const idempotencyGuard: IdempotencyGuard = createIdempotencyGuard({
 });
 
 /**
- * F-07: يحجز عملية خارجية في المخزن الدائم قبل أي نداء مزود. عند الرفض (محجوز
- * حيّ أو منتهٍ بنجاح) يُعيد حظراً صريحاً (409) بلا أي نداء مزود؛ وعند تعذّر
- * المخزن يسمح بالتنفيذ (fail-open موثّق — `replyInFlightLock` يبقى طبقة أولى).
+ * F-07 (مُشدَّد في المرحلة 0-ب): يحجز عملية خارجية في المخزن الدائم قبل أي نداء
+ * مزود. **fail-closed**: إن لم يكن الخزن جاهزاً/سليماً أو فشل الحفظ، أو تعذّر
+ * تثبيت الحجز، يُمنع التنفيذ (503) ولا يُرسَل أي نداء. الحظر 409 فقط عند حجز
+ * قائم/مكتمل. لا يُفسَّر `backend_unavailable` كإذن بالتنفيذ أبداً.
  */
 async function beginExternalOperation(input: {
   platform: string;
@@ -1345,8 +1353,43 @@ async function beginExternalOperation(input: {
   idempotencyKey?: string;
 }): Promise<{ key: string; blocked: { status: number; body: any } | null }> {
   const key = buildIdempotencyKey(input);
+  const health = storageAdapter.status();
+  if (!storageReady || health.healthy !== true || persistStats.failStreak > 0) {
+    return {
+      key,
+      blocked: {
+        status: 503,
+        body: {
+          success: false,
+          code: "STORAGE_WRITE_UNAVAILABLE",
+          error: "الخزن غير جاهز أو فشل الحفظ؛ أُوقف التنفيذ الخارجي (fail-closed) ولم يُرسَل أي نداء مزود. أصلح الحفظ ثم أعد المحاولة.",
+          failStreak: persistStats.failStreak,
+          lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+          lastPersistError,
+          storageDetail: health.detail,
+        },
+      },
+    };
+  }
   const result = await idempotencyGuard.reserve(key, { ttlMs: IDEMPOTENCY_RESERVATION_TTL_MS });
   if (reservationAllowsExecution(result)) return { key, blocked: null };
+  if (result.reason === "backend_unavailable") {
+    return {
+      key,
+      blocked: {
+        status: 503,
+        body: {
+          success: false,
+          code: "IDEMPOTENCY_BACKEND_UNAVAILABLE",
+          reason: result.reason,
+          error: "تعذّر تثبيت حجز منع التكرار في المخزن الدائم؛ أُوقف التنفيذ الخارجي (fail-closed) ولم يُرسَل أي نداء مزود.",
+          failStreak: persistStats.failStreak,
+          lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+          lastPersistError,
+        },
+      },
+    };
+  }
   const done = result.reason === "already_done";
   return {
     key,
@@ -1627,7 +1670,7 @@ function freeTierUsageHealthBlock(): any {
       usedPercent: null,
       alertThresholdPercent: USAGE_ALERT_THRESHOLD,
       warning: false,
-      note: 'لم أجد واجهة REST بسيطة لقراءة حجم القاعدة الحقيقي من داخل التطبيق (يتطلّب psql/اللوحة). الحدّ المجاني الموثّق 0.5 GiB/مشروع — لم أُضف استعلاماً غير مُختبَر لتفادي أي أثر. مقياس Drive API أدناه صار measured فعلياً.',
+      note: 'القياس الحقيقي متاح للمالك عبر GET /api/owner/storage-diagnostics (pg_database_size + pg_total_relation_size + pg_column_size لكل مفتاح). حد Neon Free الموثّق (2026-12-14): 1 GB Postgres لكل مشروع و20 GB للحساب، و100 CU-hours لكل مشروع شهرياً. هذا المؤشر تقديري حتى تُقرأ الأرقام الفعلية من المسار.',
     },
     renderUptime: render,
     driveApi: driveApi,
@@ -1726,6 +1769,8 @@ for (const entry of Array.isArray(persisted.userRevocations) ? persisted.userRev
 }
 const serverUsers: ServerUser[] = persisted.users;
 const workspace = persisted.workspace;
+// سجل محاولات النشر الدائم (آلة الحالات): يمنع النشر الثاني بعد نجاح لم يُحفظ.
+if (!Array.isArray((workspace as any).publishAttempts)) (workspace as any).publishAttempts = [];
 // المرحلة 5: بيانات المعرض المؤكدة تُملأ للحقول **الفارغة فقط** (لا تطمس أي قيمة
 // قائمة أدخلها المالك). تُطبَّق على الإقلاع أيضاً داخل `applyStateSnapshot` بعد
 // قراءة Postgres. لا تُضاف أي بيانات ضمان (قرار المالك).
@@ -14063,26 +14108,183 @@ async function executePlatformPublishInner(platform: string, body: any, actor: s
  * المفتاح = المنصة + العملية + معرّف المنشور الداخلي. غياب معرّف المنشور (نشر
  * مباشر بلا منشور مسجّل) يبقى بلا حجز دائم — لا معرّف هدف ثابت لمنع تكرار صحيح.
  */
+const PUBLISH_ATTEMPT_MAX = 1000;
+function publishAttemptKeyFor(platform: string, postId: string): string { return `${platform}:publish:${postId}`; }
+function findPublishAttempt(key: string): PublishAttempt | null {
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  return list.find((attempt) => attempt.key === key) || null;
+}
+function upsertPublishAttempt(attempt: PublishAttempt): PublishAttempt {
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  const index = list.findIndex((item) => item.key === attempt.key);
+  if (index >= 0) list[index] = attempt; else list.unshift(attempt);
+  if (list.length > PUBLISH_ATTEMPT_MAX) list.length = PUBLISH_ATTEMPT_MAX;
+  (workspace as any).publishAttempts = list;
+  return attempt;
+}
+/** يثبّت حالة المحاولة على القرص؛ يرمي إن لم تُحفظ (فلا نداء مزود بلا حالة دائمة). */
+async function persistPublishAttemptStrict(attempt: PublishAttempt): Promise<void> {
+  upsertPublishAttempt(attempt);
+  await persistCriticalNowStrict();
+}
+/**
+ * عند الإقلاع: كل `publishing` انقطع بلا نتيجة يُحوَّل إلى
+ * `unknown_needs_reconciliation`. لا يُعاد النشر تلقائياً — المطابقة أو المالك.
+ */
+async function reconcilePublishAttemptsOnStartup(reason: string): Promise<{ reconciled: number; pending: number; jobsReconciled: number }> {
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  let reconciled = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const next = reconcileOnStartup(list[i], Date.now());
+    if (next !== list[i]) { list[i] = next; reconciled += 1; }
+  }
+  let jobsReconciled = 0;
+  for (const job of automationJobs as any[]) {
+    if (job.status !== "publishing") continue;
+    const started = Date.parse(job.publishingAt || job.updatedAt || job.createdAt || "");
+    if (Number.isFinite(started) && Date.now() - started < 2 * 60 * 1000) continue;
+    job.status = "unknown_needs_reconciliation";
+    job.publishState = "unknown_needs_reconciliation";
+    job.lastError = "انقطع التنفيذ بعد publishing وقبل تثبيت النتيجة؛ لا يُعاد قبل المطابقة أو قرار المالك.";
+    jobsReconciled += 1;
+  }
+  const pending = list.filter((a) => a.state === "publishing" || a.state === "unknown_needs_reconciliation").length;
+  if (reconciled > 0 || jobsReconciled > 0) {
+    try {
+      await persistCriticalNowStrict();
+      console.warn(`[publish-state] ${reason}: reconciled=${reconciled} jobs=${jobsReconciled} pending=${pending} — no automatic republish`);
+    } catch (error: any) {
+      console.error(`[publish-state] ${reason}: reconcile persist failed code=${String(error?.code || "unknown").slice(0, 40)} reconciled=${reconciled} jobs=${jobsReconciled}`);
+    }
+  }
+  return { reconciled, pending, jobsReconciled };
+}
+
+function newPublishAttempt(platform: string, postId: string, nowIso: string): PublishAttempt {
+  return {
+    key: publishAttemptKeyFor(platform, postId),
+    platform, postId,
+    state: "ready",
+    createdAt: nowIso, updatedAt: nowIso,
+    claimedAt: null, publishingAt: null, finishedAt: null,
+    providerPostId: null, externalVideoId: null,
+    code: null, error: null, retryable: true,
+    reconciledAt: null, reconciliationNote: null,
+  };
+}
+
 async function executePlatformPublish(platform: string, body: any, actor: string): Promise<{ status: number; body: any }> {
   const publishTargetId = typeof body?.postId === "string" && body.postId.trim() ? body.postId.trim() : "";
   const started = Date.now();
   if (!publishTargetId) return logPublishAttempt(platform, started, await executePlatformPublishInner(platform, body, actor));
+  const attemptKey = publishAttemptKeyFor(platform, publishTargetId);
+  const existing = findPublishAttempt(attemptKey);
+  const gate = canStartPublish(existing);
+  if (!gate.allow) {
+    return logPublishAttempt(platform, started, {
+      status: 409,
+      body: {
+        success: false,
+        code: gate.code,
+        error: gate.code === "IDEMPOTENT_ALREADY_COMPLETED"
+          ? "نُشر هذا الهدف بنجاح سابقاً؛ لا نشر ثانٍ."
+          : "آخر محاولة نشر لهذا الهدف لم تُثبت نتيجتها بعد (publishing/unknown). لا يُعاد النشر قبل مطابقة المنصة أو قرار المالك.",
+        attempt: existing,
+      },
+    });
+  }
   const idem = await beginExternalOperation({ platform, operation: "publish", targetId: publishTargetId });
   if (idem.blocked) return logPublishAttempt(platform, started, idem.blocked);
-  let outcome: IdempotencyFinishStatus | null = "failed";
+
+  let attempt = existing || newPublishAttempt(platform, publishTargetId, new Date().toISOString());
+  const nowIso = new Date().toISOString();
+  attempt = { ...attempt, state: "claimed", claimedAt: nowIso, updatedAt: nowIso, code: null, error: null };
   try {
-    const result = logPublishAttempt(platform, started, await executePlatformPublishInner(platform, body, actor));
-    // F-07: 200 = نجح/تهيئة مقبولة (TikTok publishing)؛ pendingRetry = انتظار حصة
-    // مقصود (pending_quota لا done)؛ وإلا يُصنَّف الفشل (انقطاع ≠ فشل مؤكد).
-    outcome = classifyExternalOperationOutcome({
-      ok: result.status === 200,
-      pending: result.body?.pendingRetry === true,
-      failureKind: providerFailureKind(result.body?.code),
+    // 1) claimed ثم publishing — **قبل** أي نداء مزود. فشل أي كتابة = لا نداء.
+    await persistPublishAttemptStrict(attempt);
+    attempt = { ...attempt, state: "publishing", publishingAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    await persistPublishAttemptStrict(attempt);
+  } catch (error: any) {
+    await endExternalOperation(idem.key, "failed").catch(() => { /* يبقى الحجز حتى TTL */ });
+    return logPublishAttempt(platform, started, {
+      status: 503,
+      body: {
+        success: false,
+        code: "PUBLISH_STATE_NOT_PERSISTED",
+        error: "تعذّر تثبيت حالة publishing في المخزن الدائم؛ أُوقف النشر قبل أي نداء مزود (fail-closed).",
+        attempt,
+        persistError: String(error?.code || error?.message || "persist_failed").slice(0, 80),
+      },
     });
-    return result;
-  } finally {
-    await endExternalOperation(idem.key, outcome);
   }
+
+  let result: { status: number; body: any };
+  try {
+    result = logPublishAttempt(platform, started, await executePlatformPublishInner(platform, body, actor));
+  } catch (error: any) {
+    const cls = classifyPublishResult({ ok: false, failureKind: "network_after_send", code: "EXCEPTION_AFTER_SEND", error: String(error?.message || error).slice(0, 200) });
+    const next = { ...attempt, state: cls.state, code: cls.code, error: String(error?.message || error).slice(0, 300), retryable: cls.retryable, finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    let persisted = true;
+    try { await persistPublishAttemptStrict(next); } catch { persisted = false; }
+    await endExternalOperation(idem.key, null).catch(() => { /* يبقى reserved */ });
+    return { status: persisted ? 502 : 503, body: {
+      success: false,
+      code: persisted ? cls.code : "PUBLISH_STATE_NOT_PERSISTED",
+      error: persisted
+        ? "انقطع نداء المزود بعد الإرسال؛ الحالة unknown_needs_reconciliation ولا يُعاد النشر قبل المطابقة."
+        : "فشل النداء وفشل تثبيت النتيجة؛ الحالة الدائمة publishing ولا يُعاد النشر قبل المطابقة.",
+      attempt: next,
+      providerMayHavePublished: true,
+    } };
+  }
+
+  const providerPostId = result.body?.providerPostId || result.body?.providerPublishId || null;
+  const externalVideoId = result.body?.externalVideoId || null;
+  const cls = classifyPublishResult({
+    ok: result.status === 200,
+    pendingRetry: result.body?.pendingRetry === true,
+    failureKind: providerFailureKind(result.body?.code),
+    providerPostId, externalVideoId,
+    code: result.body?.code || null,
+    error: result.body?.error || null,
+  });
+  const next: PublishAttempt = {
+    ...attempt,
+    state: cls.state,
+    providerPostId: providerPostId || attempt.providerPostId,
+    externalVideoId: externalVideoId || attempt.externalVideoId,
+    code: cls.code,
+    error: cls.state === "published" ? null : (result.body?.error || null),
+    retryable: cls.retryable,
+    finishedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  let persisted = true;
+  try { await persistPublishAttemptStrict(next); } catch { persisted = false; }
+  const outcome: IdempotencyFinishStatus | null = cls.state === "published"
+    ? "done"
+    : cls.state === "unknown_needs_reconciliation"
+      ? null
+      : (result.body?.pendingRetry === true ? "pending_quota" : "failed");
+  await endExternalOperation(idem.key, outcome).catch(() => { /* الحالة الدائمة تحمي من التكرار */ });
+
+  if (!persisted) {
+    // المزود قد يكون نشر فعلاً. لا نُعلن نجاحاً غير مثبت، ولا نسمح بإعادة عمياء:
+    // الحالة الدائمة بقيت publishing فتمنع أي نشر ثانٍ.
+    return {
+      status: 503,
+      body: {
+        success: false,
+        code: "PUBLISH_STATE_NOT_PERSISTED",
+        error: "نُفِّذ النداء لكن تعذّر تثبيت نتيجته في المخزن الدائم. الحالة بقيت publishing؛ لا يُعاد النشر قبل المطابقة أو قرار المالك.",
+        providerPostId: providerPostId || null,
+        externalVideoId: externalVideoId || null,
+        providerMayHavePublished: true,
+        attempt: next,
+      },
+    };
+  }
+  return result;
 }
 
 app.post("/api/platforms/:platform/publish", requireOwner, async (req, res) => {
@@ -14798,6 +15000,113 @@ app.get("/api/system/backups", requireOwner, (_req, res) => {
   res.json({ success: true, backups, retention: 7, backend: storageAdapter.backend });
 });
 
+/**
+ * تشخيص الخزن للمالك (2026-12-19): كل مفتاح في gharabi_state بحجم pg_column_size،
+ * وحجم الجدول الكلي/الheap/الفهارس، وعدد الصفوف، وحجم القاعدة، مقابل حد Neon
+ * المجاني الموثّق. قراءة فقط، ولا يعيد أي قيمة أو سرّ. تُظهر أيضاً سلسلة فشل
+ * الحفظ وآخر نجاح فعلي، فلا يُعلن «سليم» بلا دليل.
+ */
+app.get("/api/owner/storage-diagnostics", requireOwner, async (_req, res) => {
+  const status = storageStatus();
+  const write = typeof storageAdapter.writeHealth === "function" ? storageAdapter.writeHealth() : null;
+  const report = typeof storageAdapter.diagnosticsReport === "function"
+    ? await storageAdapter.diagnosticsReport().catch(() => null)
+    : null;
+  if (!report) {
+    return res.status(503).json({
+      success: false,
+      backend: status.backend,
+      code: "STORAGE_DIAGNOSTICS_UNAVAILABLE",
+      error: "تعذّر قراءة تشخيص الخزن الآن (القاعدة غير متاحة أو الاستعلام فشل). راجع سجل الخادم للسطر المنظّم storage_error.",
+      detail: status.detail,
+      write,
+      generatedAt: new Date().toISOString(),
+    });
+  }
+  const limitBytes = FREE_TIER_QUOTAS.neonStorageBytes;
+  const usedPercent = report.databaseBytes != null && limitBytes > 0 ? Math.round((report.databaseBytes / limitBytes) * 1000) / 10 : null;
+  res.json({
+    success: true,
+    backend: report.backend,
+    generatedAt: report.generatedAt,
+    source: report.source,
+    database: {
+      bytes: report.databaseBytes,
+      pretty: report.databasePretty,
+      limitBytes,
+      usedPercent,
+      limitSource: "Neon Free — 1 GB Postgres storage per project, 20 GB account total (neon.com/docs/introduction/plans, last updated 2026-12-14)",
+    },
+    table: {
+      name: "gharabi_state",
+      totalBytes: report.tableTotalBytes,
+      pretty: report.tablePretty,
+      heapBytes: report.tableHeapBytes,
+      indexBytes: report.tableIndexBytes,
+      payloadBytes: report.payloadBytes,
+      rowCount: report.rowCount,
+    },
+    keys: report.keys,
+    largest: report.largest,
+    notes: report.notes,
+    write,
+    persist: {
+      requested: persistStats.requested,
+      attempted: persistStats.attempted,
+      succeeded: persistStats.succeeded,
+      failed: persistStats.failed,
+      written: persistStats.written,
+      coalesced: persistStats.coalesced,
+      failStreak: persistStats.failStreak,
+      failingSince: persistStats.failingSince,
+      lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+      lastError: lastPersistError,
+    },
+    measurementSql: "docs/diagnostics/neon-measurement.sql",
+  });
+});
+
+/** سجل محاولات النشر الدائم — للمالك فقط، بلا أسرار ولا محتوى. */
+app.get("/api/owner/publish/attempts", requireOwner, (_req, res) => {
+  const attempts = (((workspace as any).publishAttempts || []) as PublishAttempt[]).slice(0, 200);
+  res.json({
+    success: true,
+    generatedAt: new Date().toISOString(),
+    count: attempts.length,
+    pendingReconciliation: attempts.filter((a) => a.state === "publishing" || a.state === "unknown_needs_reconciliation").length,
+    attempts,
+    note: "الحالات publishing/unknown_needs_reconciliation تمنع أي نشر ثانٍ حتى مطابقة المنصة أو قرار المالك.",
+  });
+});
+
+/** قرار المالك على محاولة غامضة: نُشرت فعلاً أم لا — يفتح/يمنع إعادة النشر. */
+app.post("/api/owner/publish/resolve", requireOwner, async (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const key = typeof req.body?.key === "string" ? req.body.key.trim() : "";
+  const resolution = req.body?.resolution === "published" ? "published" : req.body?.resolution === "not_published" ? "not_published" : "";
+  if (!key || !resolution) return res.status(400).json({ success: false, code: "INVALID_RESOLUTION", error: "key وresolution (published|not_published) مطلوبان." });
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  const index = list.findIndex((a) => a.key === key);
+  if (index < 0) return res.status(404).json({ success: false, code: "ATTEMPT_NOT_FOUND", error: "لا محاولة نشر بهذا المفتاح." });
+  const current = list[index];
+  if (current.state !== "publishing" && current.state !== "unknown_needs_reconciliation") {
+    return res.status(409).json({ success: false, code: "NOT_PENDING_RECONCILIATION", error: `حالة المحاولة ${current.state} لا تحتاج قراراً.` });
+  }
+  const nowIso = new Date().toISOString();
+  const providerPostId = typeof req.body?.providerPostId === "string" && req.body.providerPostId.trim() ? req.body.providerPostId.trim() : current.providerPostId;
+  const next: PublishAttempt = resolution === "published"
+    ? { ...current, state: "published", providerPostId: providerPostId || null, externalVideoId: current.externalVideoId || providerPostId || null, error: null, retryable: false, finishedAt: nowIso, updatedAt: nowIso, reconciledAt: nowIso, reconciliationNote: "owner_confirmed_published" }
+    : { ...current, state: "failed", retryable: true, finishedAt: nowIso, updatedAt: nowIso, reconciledAt: nowIso, reconciliationNote: "owner_confirmed_not_published" };
+  list[index] = next;
+  try {
+    await persistCriticalNowStrict();
+  } catch (error: any) {
+    return res.status(503).json({ success: false, code: "PUBLISH_STATE_NOT_PERSISTED", error: "تعذّر تثبيت القرار في المخزن الدائم؛ لم يتغيّر شيء.", detail: String(error?.code || error?.message || "persist_failed").slice(0, 80) });
+  }
+  audit(user.id, "publish_attempt_resolved", `${key}:${resolution}`);
+  res.json({ success: true, attempt: next, note: resolution === "published" ? "أُغلق المفتاح كمنشور؛ لا إعادة نشر." : "أُغلق كغير منشور؛ يمكن إعادة المحاولة يدوياً." });
+});
+
 app.post("/api/control/jobs/preflight", requireOwner, (req, res) => {
   const changed = runSafeJobPreflight();
   const ready = automationJobs.filter((j: any) => j.status === "ready").length;
@@ -15202,6 +15511,29 @@ const tiktokReconcileTimer = setInterval(safeTimerCallback(() => {
  * بوابات النشر (جاهزية + اتصال موثق). لا يختلق تنفيذاً: أي نوع غير مدعوم يعيد
  * فشلاً صريحاً. سُحبت من المسار كي يستخدمها العقل المركزي بلا تكرار ولا تجاوز.
  */
+/**
+ * يثبّت `publishing` على المهمة **قبل** نداء المزود. فشل التثبيت = لا نداء.
+ * تُعاد المهمة إلى ready في الذاكرة فقط إن فشل الحفظ (القرص ما زال ready)، فلا
+ * يُنشأ أثر خارجي بلا حالة دائمة.
+ */
+async function markJobPublishing(job: any): Promise<{ ok: boolean; error?: string }> {
+  const nowIso = new Date().toISOString();
+  const previous = job.status;
+  job.status = "publishing";
+  job.publishState = "publishing";
+  job.publishingAt = nowIso;
+  if (!job.claimedAt) job.claimedAt = nowIso;
+  try {
+    await persistCriticalNowStrict();
+    return { ok: true };
+  } catch (error: any) {
+    job.status = previous;
+    job.publishState = undefined;
+    job.publishingAt = undefined;
+    return { ok: false, error: String(error?.code || error?.message || "persist_failed").slice(0, 80) };
+  }
+}
+
 async function executeApprovedJob(job: any, userId: string): Promise<{ status: number; body: any }> {
   if (!job) return { status: 404, body: { success: false, error: "المهمة غير موجودة." } };
   if (job.status !== "ready") return { status: 409, body: { success: false, error: "المهمة ليست جاهزة للتنفيذ." } };
@@ -15227,14 +15559,22 @@ async function executeApprovedJob(job: any, userId: string): Promise<{ status: n
       }
       const client = telegramClient(); if (!client) return { status: 503, body: { success: false, error: "موصل Telegram غير مهيأ (رمز بوت غير متوفر)." } };
       const chatId = String(process.env.TELEGRAM_DEFAULT_CHAT_ID || job.payload?.chatId || ""); if (!chatId) return { status: 503, body: { success: false, error: "Telegram يحتاج TELEGRAM_DEFAULT_CHAT_ID أو chatId في المهمة." } };
+      const marked = await markJobPublishing(job);
+      if (!marked.ok) {
+        idemOutcome = "failed";
+        return { status: 503, body: { success: false, code: "JOB_STATE_NOT_PERSISTED", error: "تعذّر تثبيت حالة publishing قبل الإرسال؛ لم يُرسَل شيء.", persistError: marked.error, job } };
+      }
       const sent = await client.sendMessage({ chatId, text: content });
       if (!sent.ok) {
         // F-07: انقطاع بعد الإرسال (network) يبقي الحجز reserved، ورفض المزود مؤكد.
         idemOutcome = classifyExternalOperationOutcome({ ok: false, failureKind: providerFailureKind(sent.code) });
-        job.status = "failed"; job.lastError = String(sent.error || "فشل إرسال Telegram").slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
-        return { status: 502, body: { success: false, error: job.lastError, job } };
+        const unknown = providerFailureKind(sent.code) === "network_after_send";
+        job.status = unknown ? "unknown_needs_reconciliation" : "failed";
+        job.publishState = unknown ? "unknown_needs_reconciliation" : "failed";
+        job.lastError = String(sent.error || "فشل إرسال Telegram").slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
+        return { status: 502, body: { success: false, error: job.lastError, job, providerMayHavePublished: unknown } };
       }
-      job.status = "executed"; job.executedAt = new Date().toISOString(); job.providerVerified = true; job.providerReceipt = { provider: "telegram", messageId: sent.providerMessageId, executedAt: new Date().toISOString() }; persistState(); audit(userId, "job_executed", `${job.id}:telegram`);
+      job.status = "executed"; job.publishState = "published"; job.executedAt = new Date().toISOString(); job.providerVerified = true; job.providerReceipt = { provider: "telegram", messageId: sent.providerMessageId, executedAt: new Date().toISOString() }; persistState(); audit(userId, "job_executed", `${job.id}:telegram`);
       idemOutcome = "done";
       return { status: 200, body: { success: true, job, receipt: job.providerReceipt } };
     }
@@ -15246,6 +15586,11 @@ async function executeApprovedJob(job: any, userId: string): Promise<{ status: n
     // (`operation: "publish"`) عن مفتاح المهمة المحجوز أعلاه (`operation: "job_execute"`)،
     // فالحجزان مختلفان (لا تعارض)، وكلٌّ يمنع تكراره الخاص. المحتوى معتمد صراحةً
     // (المهمة كانت approved ثم صارت ready).
+    const marked = await markJobPublishing(job);
+    if (!marked.ok) {
+      idemOutcome = "failed";
+      return { status: 503, body: { success: false, code: "JOB_STATE_NOT_PERSISTED", error: "تعذّر تثبيت حالة publishing قبل النشر؛ لم يُرسَل شيء.", persistError: marked.error, job } };
+    }
     const pubResult = await executePlatformPublish(platform, {
       content,
       approved: true,
@@ -15262,22 +15607,33 @@ async function executeApprovedJob(job: any, userId: string): Promise<{ status: n
       productId: job.payload?.productId,
     }, userId);
     const providerPostId = pubResult.body?.providerPostId || pubResult.body?.providerPublishId || pubResult.body?.externalVideoId || null;
+    if (pubResult.body?.code === "PUBLISH_STATE_NOT_PERSISTED" && pubResult.body?.providerMayHavePublished !== true) {
+      // فشل تثبيت حالة المحاولة **قبل** النداء: لا أثر خارجي. تُعاد المهمة ready.
+      job.status = "ready"; job.publishState = undefined; job.publishingAt = undefined;
+      job.lastError = String(pubResult.body?.error || "تعذّر تثبيت حالة النشر.").slice(0, 500);
+      try { await persistCriticalNowStrict(); } catch { /* يبقى publishing على القرص = حظر آمن */ }
+      idemOutcome = "failed";
+      return { status: 503, body: { success: false, code: "PUBLISH_STATE_NOT_PERSISTED", error: job.lastError, job } };
+    }
     if (pubResult.status === 200 && (providerPostId || pubResult.body?.pendingRetry === true)) {
-      job.status = "executed"; job.executedAt = new Date().toISOString(); job.providerVerified = Boolean(providerPostId);
+      job.status = "executed"; job.publishState = "published"; job.executedAt = new Date().toISOString(); job.providerVerified = Boolean(providerPostId);
       job.providerReceipt = { provider: platform, postId: providerPostId, mediaKind: pubResult.body?.receipt?.mediaKind ?? null, pendingRetry: pubResult.body?.pendingRetry === true, executedAt: new Date().toISOString() };
       persistState();
       audit(userId, "job_executed", `${job.id}:${platform}`);
       idemOutcome = classifyExternalOperationOutcome({ ok: true, pending: pubResult.body?.pendingRetry === true, failureKind: providerFailureKind(pubResult.body?.code) });
       return { status: 200, body: { success: true, job, receipt: job.providerReceipt } };
     }
-    job.status = "failed"; job.lastError = String(pubResult.body?.error || "فشل تنفيذ المهمة.").slice(0, 500);
+    const unknown = providerFailureKind(pubResult.body?.code) === "network_after_send" || pubResult.body?.code === "PUBLISH_STATE_NOT_PERSISTED";
+    job.status = unknown ? "unknown_needs_reconciliation" : "failed";
+    job.publishState = unknown ? "unknown_needs_reconciliation" : "failed";
+    job.lastError = String(pubResult.body?.error || "فشل تنفيذ المهمة.").slice(0, 500);
     persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
     idemOutcome = classifyExternalOperationOutcome({ ok: false, pending: pubResult.body?.pendingRetry === true, failureKind: providerFailureKind(pubResult.body?.code) });
-    return { status: pubResult.status && pubResult.status >= 400 ? pubResult.status : 502, body: { success: false, error: job.lastError, code: pubResult.body?.code || "PROVIDER_ERROR", job } };
+    return { status: pubResult.status && pubResult.status >= 400 ? pubResult.status : 502, body: { success: false, error: job.lastError, code: pubResult.body?.code || "PROVIDER_ERROR", job, providerMayHavePublished: unknown } };
   } catch (e: any) {
-    job.status = "failed"; job.lastError = String(e?.message || e).slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
+    job.status = "unknown_needs_reconciliation"; job.publishState = "unknown_needs_reconciliation"; job.lastError = String(e?.message || e).slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
     idemOutcome = "failed";
-    return { status: 502, body: { success: false, error: job.lastError, job } };
+    return { status: 502, body: { success: false, error: job.lastError, job, providerMayHavePublished: true } };
   } finally {
     await endExternalOperation(idem.key, idemOutcome);
   }
@@ -18822,7 +19178,7 @@ function allowChallengeAttempt(key: string): boolean {
   item.count += 1; return true;
 }
 const auditLog: Array<{ id: string; at: string; userId: string; action: string; detail?: string }> = persisted.audit;
-const automationJobs: Array<{ id: string; type: string; status: "queued" | "approved" | "ready" | "executed" | "failed"; createdAt: string; createdBy: string; payload: any; requiresExternalConnection: boolean; scheduledFor?: string; readyAt?: string; executedAt?: string; lastError?: string; providerVerified?: boolean; providerReceipt?: any }> = persisted.jobs as any;
+const automationJobs: Array<{ id: string; type: string; status: "queued" | "approved" | "ready" | "claimed" | "publishing" | "executed" | "failed" | "unknown_needs_reconciliation"; createdAt: string; createdBy: string; payload: any; requiresExternalConnection: boolean; scheduledFor?: string; readyAt?: string; executedAt?: string; claimedAt?: string; publishingAt?: string; publishState?: PublishAttemptState; lastError?: string; providerVerified?: boolean; providerReceipt?: any }> = persisted.jobs as any;
 
 /**
  * يطبّق لقطة حالة (من المخزن) على كل الحاويات الحيّة دون استبدال مراجعها،
@@ -18834,6 +19190,7 @@ function applyStateSnapshot(snapshot: any): void {
   serverUsers.splice(0, serverUsers.length, ...next.users);
   for (const key of Object.keys(workspace)) delete (workspace as any)[key];
   Object.assign(workspace, next.workspace);
+  if (!Array.isArray((workspace as any).publishAttempts)) (workspace as any).publishAttempts = [];
   // المرحلة 5: نفس التغذية غير المُدمِّرة بعد قراءة Postgres (حقول فارغة فقط).
   applyShowroomSeedDefaults((workspace as any).showroom || ((workspace as any).showroom = {}));
   revokedSessions.clear();
@@ -18976,6 +19333,8 @@ async function bootstrapStorage(): Promise<void> {
   }
   // الجهوزية تُعلن قبل مزامنة البصمة كي تُحفظ حالة التحكّم فعلاً عند أول إقلاع.
   storageReady = true;
+  // بعد تحميل الحالة: أي publishing انقطع يُعلَن unknown — لا نشر ثانٍ أعمى.
+  await reconcilePublishAttemptsOnStartup("bootstrap");
   reconcilePreviewTokenEpoch();
   // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
   hydrateAiLiveVerificationFromDurable();
@@ -21116,7 +21475,7 @@ function buildPersistedState() {
       inventoryMovements: (workspace as any).inventoryMovements.slice(0, 20000), notifications: (workspace as any).notifications.slice(0, 10000), webhookEvents: (workspace as any).webhookEvents.slice(0, 10000), providerEvents: (workspace as any).providerEvents.slice(0, 10000),
       // سجلات مدير السوشيال ميديا: بدونها لا تصمد حماية replay/duplicate بعد restart.
       socialComments: (workspace as any).socialComments.slice(0, 10000),
-      socialReplies: (workspace as any).socialReplies.slice(0, 5000), socialApprovals: (workspace as any).socialApprovals.slice(0, 5000), publishRecords: (workspace as any).publishRecords.slice(0, 5000), performanceRecords: (workspace as any).performanceRecords.slice(0, 20000), marketingDecisions: (workspace as any).marketingDecisions.slice(0, 2000), strategiesTested: (workspace as any).strategiesTested.slice(0, 2000),
+      socialReplies: (workspace as any).socialReplies.slice(0, 5000), socialApprovals: (workspace as any).socialApprovals.slice(0, 5000), publishRecords: (workspace as any).publishRecords.slice(0, 5000), publishAttempts: ((workspace as any).publishAttempts || []).slice(0, 1000), performanceRecords: (workspace as any).performanceRecords.slice(0, 20000), marketingDecisions: (workspace as any).marketingDecisions.slice(0, 2000), strategiesTested: (workspace as any).strategiesTested.slice(0, 2000),
       // نوافذ المحادثة قصيرة المدى (منصة+خيط): تصمد بعد restart وتُغذّي عزل السياق.
       socialConversations: ((workspace as any).socialConversations || []).slice(0, CONVERSATION_STATE_MAX),
       // تصعيدات بشرية ودورة حياة المحادثات: تصمد بعد restart (تمنع إغلاقاً مع تصعيد معلّق).
@@ -21153,7 +21512,41 @@ let lastPersistError: string | null = null;
 // الكتابة تبني اللقطة لحظة بدئها فتشمل كل التغييرات السابقة. الضمان نفسه محفوظ: كل
 // تغيير يتبعه كتابة تبدأ بعده. persistStateDurable ما زالت تُرجع الطابور فتنتظر الكتابة.
 let persistPending = false;
-const persistStats = { requested: 0, written: 0, coalesced: 0, failStreak: 0, failingSince: null as string | null };
+/**
+ * عدّادات الحفظ الصادقة: `written` لا يزيد إلا بعد نجاح الكتابة الفعلية.
+ * `attempted/succeeded/failed` تشمل كل مسارات حفظ لقطة الحالة، و`lastSuccessfulPersistAt`
+ * يجيب سؤال المالك: متى نجح آخر حفظ فعلاً؟
+ */
+const persistStats = {
+  requested: 0,
+  attempted: 0,
+  written: 0,
+  succeeded: 0,
+  failed: 0,
+  coalesced: 0,
+  failStreak: 0,
+  failingSince: null as string | null,
+  lastSuccessfulPersistAt: null as string | null,
+};
+function notePersistAttempt(): void { persistStats.attempted += 1; }
+function notePersistSuccess(): void {
+  const at = new Date().toISOString();
+  persistStats.succeeded += 1;
+  persistStats.written += 1;
+  persistStats.lastSuccessfulPersistAt = at;
+  lastStateWriteAt = Date.now();
+  if (persistStats.failStreak) console.log(`[storage] state_write outcome=recovered after=${persistStats.failStreak}`);
+  persistStats.failStreak = 0;
+  persistStats.failingSince = null;
+  lastPersistError = null;
+}
+function notePersistFailure(error: any): void {
+  lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
+  persistStats.failed += 1;
+  persistStats.failStreak += 1;
+  if (!persistStats.failingSince) persistStats.failingSince = new Date().toISOString();
+  console.warn("Could not persist server state:", lastPersistError, `streak=${persistStats.failStreak}`);
+}
 function persistState(): void {
   // لا كتابة قبل جهوزية المخزن: كتابة لقطة فارغة فوق حالة قائمة أسوأ من عدم الكتابة.
   if (!storageReady) {
@@ -21168,20 +21561,13 @@ function persistState(): void {
       // يُصفَّر قبل بناء اللقطة: أي تغيير بعد هذه اللحظة يجدول كتابة جديدة بعدها.
       persistPending = false;
       const snapshot = buildPersistedState();
-      persistStats.written += 1;
-      return storageAdapter.write(STORAGE_KEY_STATE, snapshot).then((v) => { lastStateWriteAt = Date.now(); return v; });
+      notePersistAttempt();
+      return storageAdapter.write(STORAGE_KEY_STATE, snapshot);
     })
-    .then(() => {
-      lastPersistError = null;
-      if (persistStats.failStreak) console.log(`[storage] state_write outcome=recovered after=${persistStats.failStreak}`);
-      persistStats.failStreak = 0; persistStats.failingSince = null;
-    })
+    .then(() => notePersistSuccess())
     .catch((error: any) => {
       persistPending = false;
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      persistStats.failStreak += 1;
-      if (!persistStats.failingSince) persistStats.failingSince = new Date().toISOString();
-      console.warn("Could not persist server state:", lastPersistError, `streak=${persistStats.failStreak}`);
+      notePersistFailure(error);
     });
 }
 
@@ -21203,12 +21589,9 @@ function persistStateDurable(): Promise<void> {
 function persistStateNow(): Promise<void> {
   const snapshot = buildPersistedState();
   return persistQueue
-    .then(() => storageAdapter.write(STORAGE_KEY_STATE, snapshot))
-    .then(() => { lastPersistError = null; })
-    .catch((error: any) => {
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      console.warn("Could not persist server state:", lastPersistError);
-    });
+    .then(() => { notePersistAttempt(); return storageAdapter.write(STORAGE_KEY_STATE, snapshot); })
+    .then(() => notePersistSuccess())
+    .catch((error: any) => { notePersistFailure(error); });
 }
 
 /**
@@ -21221,7 +21604,13 @@ function persistStateNow(): Promise<void> {
  */
 function persistStateNowStrict(): Promise<void> {
   const snapshot = buildPersistedState();
-  return persistQueue.then(() => storageAdapter.write(STORAGE_KEY_STATE, snapshot));
+  return persistQueue
+    .then(() => { notePersistAttempt(); return storageAdapter.write(STORAGE_KEY_STATE, snapshot); })
+    .then(() => notePersistSuccess())
+    .catch((error: any) => {
+      notePersistFailure(error);
+      throw error;
+    });
 }
 
 async function persistStateDurableOrThrow(): Promise<void> {
@@ -21232,16 +21621,11 @@ async function persistStateDurableOrThrow(): Promise<void> {
   const strict = persistStateNowStrict();
   // لا نسمّم الطابور المشترك: نُثبّت نتيجة الكتابة (نجاحاً/فشلاً) ونُسجّل الخطأ.
   persistQueue = strict.then(
-    () => { lastPersistError = null; },
-    (error: any) => {
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      console.warn("Could not persist server state:", lastPersistError);
-    },
+    () => { /* نجاح مسجَّل في notePersistSuccess */ },
+    () => { /* فشل مسجَّل في notePersistFailure */ },
   );
   return strict.catch((error: any) => {
-    const code = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-    lastPersistError = code;
-    throw new Error(code);
+    throw new Error(String(error?.code || error?.name || "persist_failed").slice(0, 60));
   });
 }
 
@@ -21321,23 +21705,25 @@ async function saveControlStateStrict(): Promise<void> {
 async function persistCriticalNowStrict(): Promise<void> {
   const stateSnapshot = buildPersistedState();
   const controlSnapshot = buildControlState();
-  const strict = persistQueue.then(() =>
-    storageAdapter.writeMany!([
-      { key: STORAGE_KEY_STATE, value: stateSnapshot },
-      { key: STORAGE_KEY_CONTROL, value: controlSnapshot },
-    ]),
-  );
+  const strict = persistQueue
+    .then(() => {
+      notePersistAttempt();
+      return storageAdapter.writeMany!([
+        { key: STORAGE_KEY_STATE, value: stateSnapshot },
+        { key: STORAGE_KEY_CONTROL, value: controlSnapshot },
+      ]);
+    })
+    .then(() => notePersistSuccess())
+    .catch((error: any) => {
+      notePersistFailure(error);
+      throw error;
+    });
   persistQueue = strict.then(
-    () => { lastPersistError = null; },
-    (error: any) => {
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      console.warn("Could not persist critical state:", lastPersistError);
-    },
+    () => { /* نجاح مسجَّل */ },
+    () => { /* فشل مسجَّل */ },
   );
   return strict.catch((error: any) => {
-    const code = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-    lastPersistError = code;
-    throw new Error(code);
+    throw new Error(String(error?.code || error?.name || "persist_failed").slice(0, 60));
   });
 }
 
@@ -22344,7 +22730,11 @@ app.get("/api/health", (_req, res) => {
   // الإصلاح محافظ عمداً: الفشل الوحيد الذي يُسقط رمز الحالة هو عطل مخزن حقيقي
   // (healthy=false — الكتابة نفسها تفشل)، وليس وضع "ephemeral" الدائم المقصود
   // والموثّق بلا DATABASE_URL — ذاك وضع تشغيل مقبول رسمياً، لا عطل.
-  const storageHealthy = storageStatus().healthy;
+  const storageStatusNow = storageStatus();
+  const storageWrite = typeof storageAdapter.writeHealth === "function" ? storageAdapter.writeHealth() : null;
+  // fail-closed: فشل كتابة واحد (حتى لو بقي الاتصال سليماً) يُسقط health إلى 503
+  // حتى تنجح كتابة لاحقة. لا يُعلن «ok» بينما التغييرات لا تُحفظ.
+  const storageHealthy = storageStatusNow.healthy && persistStats.failStreak === 0;
   // إصلاح 2026-10-20: تحذير عام صريح إن مرّ على آخر دورة فعلية أكثر من دورتين
   // متتاليتين لأي مراقب/دورة — فلا يبدو النظام «ok» وهو متوقّف بصمت.
   const cycleHealth = cycleHealthWarning();
@@ -22573,8 +22963,23 @@ app.get("/api/health", (_req, res) => {
         backend: status.backend,
         durable,
         mode: durable ? "durable" : "ephemeral",
-        healthy: status.healthy,
+        healthy: status.healthy && persistStats.failStreak === 0,
         stateWritable: status.writable,
+        // فشل الكتابة يُعلن بالأرقام لا برمز واحد: كم محاولة، كم نجحت، كم فشلت،
+        // وسلسلة الفشل الحالية، ومتى نجح آخر حفظ فعلاً.
+        write: storageWrite,
+        persist: {
+          requested: persistStats.requested,
+          attempted: persistStats.attempted,
+          succeeded: persistStats.succeeded,
+          failed: persistStats.failed,
+          written: persistStats.written,
+          coalesced: persistStats.coalesced,
+          failStreak: persistStats.failStreak,
+          failingSince: persistStats.failingSince,
+          lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+          lastError: lastPersistError,
+        },
         // F-17: تلف ملف الحالة المحلي يُعلن صراحةً (أسماء مفاتيح فقط، بلا قيمة)
         // فلا يُبنى النظام فوق حالة معطوبة بصمت.
         stateCorrupt: (() => { const c = status.backend === "file" && typeof (storageAdapter as any).corruptKeyList === "function" ? (storageAdapter as any).corruptKeyList() : []; return c.length > 0; })(),
@@ -22582,11 +22987,13 @@ app.get("/api/health", (_req, res) => {
         // F-27: لا نكشف مسار المجلد الداخلي في النقطة العامة (يُسرّب بنية الخادم).
         // مالك النظام يقرأه من سجلات الخادم عند الحاجة للتشخيص.
         lastPersistError,
-        warning: durable
-          ? null
-          : status.backend === "file"
-            ? "MISSING DATABASE_URL: الحالة على ملف محلي غير دائم وستُفقد عند كل إعادة نشر. اضبط DATABASE_URL (Neon Free) لتفعيل Postgres."
-            : `مخزن Postgres غير مهيّأ: ${status.detail || "غير متاح"}. لن تُحفظ الحالة حتى يعود الاتصال.`,
+        warning: persistStats.failStreak > 0
+          ? `فشل الحفظ ${persistStats.failStreak} مرة متتالية منذ ${persistStats.failingSince || "—"} (${lastPersistError || "خطأ"}) — التنفيذ الخارجي التلقائي متوقف حتى يعود الحفظ.`
+          : durable
+            ? null
+            : status.backend === "file"
+              ? "MISSING DATABASE_URL: الحالة على ملف محلي غير دائم وستُفقد عند كل إعادة نشر. اضبط DATABASE_URL (Neon Free) لتفعيل Postgres."
+              : `مخزن Postgres غير مهيّأ: ${status.detail || "غير متاح"}. لن تُحفظ الحالة حتى يعود الاتصال.`,
         sessionsDurable: SESSIONS_DURABLE,
         sessionSecretSource: SESSION_SECRET_SOURCE,
         challengeMode: "stateless-hmac",

@@ -118,8 +118,8 @@ function staleReservationReusable(): void {
   check('السجل الآن reserved بوقت انتهاء جديد', records[key].status === 'reserved' && records[key].expiresAt === new Date(after + IDEMPOTENCY_RESERVATION_TTL_MS).toISOString());
 }
 
-// 7) تعذّر الخلفية => fail-open موثّق (لا إسقاط كل رد بسبب مخزن متعذّر).
-async function backendUnavailableFailOpen(): Promise<void> {
+// 7) تعذّر الخلفية => fail-closed: لا تنفيذ خارجي بلا حجز دائم مثبت.
+async function backendUnavailableFailClosed(): Promise<void> {
   const broken: IdempotencyBackend = {
     reserve: async () => { throw new Error('db down'); },
     finish: async () => { throw new Error('db down'); },
@@ -128,7 +128,7 @@ async function backendUnavailableFailOpen(): Promise<void> {
   const guard = createIdempotencyGuard(broken);
   const r = await guard.reserve(buildIdempotencyKey({ platform: 'x', operation: 'publish', targetId: 'P1' }));
   check('تعذّر المخزن => سبب backend_unavailable', r.reason === 'backend_unavailable');
-  check('تعذّر المخزن => يُسمح بالتنفيذ (fail-open موثّق)', reservationAllowsExecution(r));
+  check('تعذّر المخزن => يُمنع التنفيذ (fail-closed)', !reservationAllowsExecution(r));
 }
 
 // 8) ثوابت المصدر الواحد.
@@ -180,7 +180,7 @@ async function run(): Promise<void> {
   await doneBlocksRepeat();
   await failedAllowsRetry();
   staleReservationReusable();
-  await backendUnavailableFailOpen();
+  await backendUnavailableFailClosed();
   await upgradeTransactionTests();
 
   console.log(`PASSED: ${passed} idempotency-store checks`);

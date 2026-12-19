@@ -260,7 +260,7 @@ export const PATROL_CHECKS: Readonly<Record<EngineerModule, Check[]>> = Object.f
     c('storage.tls', 'تشفير الاتصال بالقاعدة', 'اتصال بلا تحقق من الشهادة قابل للاعتراض.', (f) => f.storageBackend !== 'postgres' ? { status: 'skip', detail: 'تخزين ملف محلي' } : f.tls === 'verified' ? { status: 'ok', detail: 'TLS موثّق' } : { status: 'warn', detail: `TLS: ${f.tls || '—'}`, advice: 'راجع إعداد SSL لـ Neon' }),
     c('storage.persist', 'الحفظ', 'فشل الحفظ يعني ضياع كل تغيير عند إعادة التشغيل.', (f) => f.persistFailStreak ? { status: 'fail', detail: `${f.persistFailStreak} فشل متتالٍ`, advice: 'المهندس يعيد المحاولة', repair: 'persist' } : { status: 'ok', detail: `${f.writesDone} كتابة منفّذة` }),
     c('storage.coalesce', 'كفاءة الكتابة', 'دمج الكتابات يحمي حصة Neon المجانية.', (f) => f.writesRequested < 20 ? { status: 'ok', detail: 'عيّنة قليلة بعد' } : { status: 'ok', detail: `${Math.round((1 - f.writesDone / Math.max(1, f.writesRequested)) * 100)}% موفّرة` }),
-    c('storage.size', 'حجم القاعدة مقابل سقف الخطة المجانية', 'Neon المجاني 0.5 غيغا للحساب؛ عند امتلائها يتوقف الحفظ كلياً.', (f) => {
+    c('storage.size', 'حجم القاعدة مقابل سقف الخطة المجانية', 'Neon المجاني: 1 غيغا Postgres لكل مشروع و20 غيغا للحساب (2026-12-14)؛ عند تجاوزها تفشل الكتابة حتى تُفرَّغ مساحة.', (f) => {
       const v = f.storageSize;
       if (!v || v.status === 'skip') return { status: 'skip', detail: v?.detail || 'لم يُقس بعد' };
       return { status: v.status, detail: v.detail, advice: v.advice };

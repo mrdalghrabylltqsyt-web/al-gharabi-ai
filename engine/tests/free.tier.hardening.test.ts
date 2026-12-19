@@ -181,7 +181,7 @@ function run(): void {
   // ── 5) ثوابت الحدود الموثّقة ─────────────────────────────────────
   group('5) ثوابت الحدود الموثّقة (وثائق المزوّدين)');
   {
-    check('neon storage 0.5 GiB', FREE_TIER_QUOTAS.neonStorageBytes === 512 * 1024 * 1024);
+    check('neon storage 1 GB/project (docs 2026-12-14)', FREE_TIER_QUOTAS.neonStorageBytes === 1024 * 1024 * 1024);
     check('neon transfer 5 GiB', FREE_TIER_QUOTAS.neonMonthlyTransferBytes === 5 * 1024 * 1024 * 1024);
     check('neon compute 100 CU-h', FREE_TIER_QUOTAS.neonMonthlyComputeCuHours === 100);
     check('drive storage 15 GiB', FREE_TIER_QUOTAS.driveStorageBytes === 15 * 1024 * 1024 * 1024);

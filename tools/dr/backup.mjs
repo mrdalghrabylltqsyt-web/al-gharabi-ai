@@ -140,7 +140,22 @@ async function runBackupInner({ store, files, dumpDatabase, encryptDatabase, fin
     try {
       rawSql = await dumpDatabase();
     } catch (err) {
-      return { state: 'failed', reason: 'database_dump_failed', message: `تعذّر إنشاء نسخة قاعدة البيانات: ${String(err?.code || err?.message || 'error').slice(0, 80)}`, treeHash, sourceHash, at: now };
+      return {
+        state: 'failed',
+        reason: 'database_dump_failed',
+        message: `تعذّر إنشاء نسخة قاعدة البيانات: ${String(err?.code || err?.message || 'error').slice(0, 80)}`,
+        // نُبقي الرمز الأصلي (مثل 53000) كي يسجّله الخادم كاملاً بدل «dump failed» فقط.
+        errorDetails: {
+          code: err?.code ?? null,
+          message: err?.message ? String(err.message).slice(0, 500) : null,
+          detail: err?.detail ?? null,
+          hint: err?.hint ?? null,
+          severity: err?.severity ?? null,
+        },
+        treeHash,
+        sourceHash,
+        at: now,
+      };
     }
     if (rawSql == null) {
       return { state: 'failed', reason: 'database_unavailable', message: 'لا قاعدة بيانات لإنتاج نسخة منها.', treeHash, sourceHash, at: now };

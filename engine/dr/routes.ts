@@ -65,6 +65,7 @@ import { buildRestorePlan, runRecoveryDrill, verifyRecoveryPoint, applyDatabaseD
 import { pruneCompletedRestorePoints, retentionEnabled, resolveKeep, resolveProtectedIds } from '../../tools/dr/retention.mjs';
 import { listRecoveryPoints, runStandaloneRestore, inspectRecoveryReadiness, inspectTargetEnvironment } from '../../tools/dr/standalone-recovery.mjs';
 import { computeLiveDatabaseFingerprint, evaluateDatabaseBalance } from './dbBalance';
+import { describeStorageError, formatStorageErrorLog, publicStorageDiagnostics } from '../storage/errorDiagnostics';
 import {
   buildRecoveryInformation,
   buildRecoveryInstructions,
@@ -589,6 +590,16 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
   }
 
   /**
+   * يسجّل فشل النسخة كاملاً (code/message/detail/hint/severity/routine + المدة)
+   * ويعيد نسخة آمنة للمالك. لا يُخفى السبب ولا يُحوّل إلى «خطأ داخلي» عام.
+   */
+  function backupFailureDiagnostics(value: any, durationMs: number) {
+    const diagnostics = describeStorageError(value, { routine: 'backup', durationMs, operation: 'dr_backup' });
+    try { console.error(formatStorageErrorLog(diagnostics, { routine: 'backup', durationMs, operation: 'dr_backup' })); } catch { /* السجل لا يُفشل الاستجابة */ }
+    return publicStorageDiagnostics(diagnostics);
+  }
+
+  /**
    * ينفّذ **النسخة الكاملة** (Recovery Point) عبر المسار الرسمي الوحيد: نفس ما كان
    * يجري في المسار اليدوي (source bundle → فحص الأسرار → DB مشفّرة → secrets.enc
    * → مرآة CURRENT → خزنة المفاتيح → رفع → تحقق). يُعاد استخدامه من المسار اليدوي
@@ -725,6 +736,16 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       recordBackupResult(result, trigger);
       // فشل تفويض Drive ليس عطلاً داخلياً (500): سببه معروف وإصلاحه بيد المالك. يُرد 409
       // بكود صريح ورابط جاهز، ويُرفع للمالك مرة واحدة حتى يعيد الربط — لا 500 ولا تكرار.
+      const failureDiagnostics = result.state === 'failed'
+        ? backupFailureDiagnostics({
+            code: result.errorDetails?.code || result.reason,
+            message: result.errorDetails?.message || result.message,
+            detail: result.errorDetails?.detail || null,
+            hint: result.errorDetails?.hint || null,
+            severity: result.errorDetails?.severity || null,
+            routine: result.errorDetails?.routine || null,
+          }, Math.max(0, Date.now() - Date.parse(startedAt)))
+        : null;
       const ownerAction = result.state === 'failed' ? backupOwnerAction(result.reason) : null;
       if (ownerAction) {
         notifyOwnerOnce('backup_failed', ownerAction.title, ownerAction.message, 'critical', `backup_failed:${ownerAction.code}`, { persistent: true });
@@ -741,6 +762,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
             linkLabel: ownerAction.linkLabel,
             message: ownerAction.message,
             errorDetails: result.errorDetails ?? null,
+            diagnostics: failureDiagnostics,
             at: startedAt,
           },
         };
@@ -772,6 +794,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
           reason: result.reason ?? null,
           message: result.message ?? null,
           errorDetails: result.errorDetails ?? null,
+          diagnostics: failureDiagnostics,
           problems: result.problems ?? null,
           secretScan: result.secretScan ?? { ok: true, findings: 0 },
           stageMs,
@@ -780,6 +803,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       };
     } catch (err: any) {
       const code = String(err?.code || err?.message || 'backup_failed').slice(0, 80);
+      const failureDiagnostics = backupFailureDiagnostics(err, Math.max(0, Date.now() - Date.parse(startedAt)));
       // فشل تجديد رمز Google: سبب حقيقي (لا عطل عام) + إجراء صريح = إعادة تفويض.
       const ownerAction = backupOwnerAction(code);
       const tokenRefreshFailure = ['invalid_grant', 'invalid_client', 'invalid_request', 'token_refresh_unauthorized', 'token_refresh_other_error'].includes(code) || Boolean(ownerAction);
@@ -795,12 +819,13 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
           nextAction: action.nextAction,
           link: action.link,
           linkLabel: action.linkLabel,
+          diagnostics: failureDiagnostics,
         };
         recordBackupResult({ state: 'failed', reason: code }, trigger);
         notifyOwnerOnce('backup_failed', action.title, action.message, 'critical', `backup_failed:${action.code}`, { persistent: true });
         return { status: 409, body: { success: false, ...failure } };
       }
-      const failure = { state: 'failed', reason: code, message: 'فشل غير متوقّع أثناء النسخة.' };
+      const failure = { state: 'failed', reason: code, message: 'فشل غير متوقّع أثناء النسخة.', diagnostics: failureDiagnostics };
       recordBackupResult(failure, trigger);
       notifyOwnerOnce('backup_failed', 'فشل النسخة الاحتياطية', `تعذّر إنشاء نسخة احتياطية (${code.slice(0, 80)}). راجع /api/dr/health.`, 'critical', `backup_failed:${code.slice(0, 60)}`);
       return { status: 500, body: { success: false, ...failure } };

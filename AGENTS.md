@@ -23,7 +23,18 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 215 مجموعة · `final-audit` = 1962 فحصاً.
+**الأعداد الحالية:** `npm test` = 216 مجموعة · `final-audit` = 1967 فحصاً.
+
+**المرحلة 0-ب — إيقاف الضرر (2026-12-19):** (أ) تشخيص تخزين كامل في
+`engine/storage/errorDiagnostics.ts` (code/message/detail/hint/severity/routine + المفتاح/الحجم/المدة، بلا أسرار)
+ومسار المالك `GET /api/owner/storage-diagnostics` + `docs/diagnostics/neon-measurement.sql`. (ب) `beginExternalOperation`
+fail-closed: لا تنفيذ خارجي إن لم يكن الخزن جاهزاً/سليماً أو فشل الحفظ أو تعذّر حجز idempotency (`backend_unavailable`
+ليس إذناً). (ج) آلة حالات نشر دائمة `engine/social/publishStateMachine.ts` و`publishAttempts`:
+ready→claimed→publishing→published|failed|unknown_needs_reconciliation؛ تُكتب publishing قبل نداء المزود، وعند
+الإقلاع يُحوَّل المنقطع إلى unknown فلا نشر ثانٍ أعمى. مسارا المالك `GET /api/owner/publish/attempts` و
+`POST /api/owner/publish/resolve`. (د) `/api/health` = 503 عند فشل الكتابة مع failStreak/lastSuccessfulPersistAt
+وattempted/succeeded/failed. (هـ) ثوابت Neon الحالية 1GB/مشروع + 20GB/حساب + 100 CU-ساعة/شهر (2026-12-14).
+الاختبار الحاسم: `test:publish-state` (نشر نجح ثم فشل الحفظ ثم restart ⇒ لا نشر ثانٍ).
 
 **تسجيل قرارات المتابعة بالتغيّر لا بالتكرار + صدق لوحات الغرفة الحية (2026-10-29):** دورة العقل التجاري كانت
 تكتب `commercial_followup_not_eligible`/`commercial_followup_blocked_meta_window` لكل زبون في كل دورة بالسبب نفسه،
@@ -239,7 +250,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1962 فحصاً)
+npm run final-audit    # node final-audit.mjs (1967 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

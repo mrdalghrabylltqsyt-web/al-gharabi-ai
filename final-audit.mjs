@@ -4891,7 +4891,7 @@ add('watcher-advisory-not-authority',
     !/platform === "youtube"[\s\S]{0,1600}code: "PLATFORM_USE_DEDICATED_PUBLISH"/.test(server),
     'YouTube يُنفَّذ داخل المنفّذ الموحّد عبر الدالة الداخلية (حجز واحد فقط — لا 409 حجز مزدوج)');
   add('unified-youtube-single-reservation',
-    /async function executePlatformPublish\([\s\S]{0,600}beginExternalOperation\(\{ platform, operation: "publish", targetId: publishTargetId \}\)/.test(server) &&
+    /async function executePlatformPublish\([\s\S]{0,2200}beginExternalOperation\(\{ platform, operation: "publish", targetId: publishTargetId \}\)/.test(server) &&
     (() => {
       const i = server.indexOf('async function executePlatformPublishInner');
       const j = server.indexOf('async function executePlatformPublish(', i);
@@ -4991,13 +4991,51 @@ add('watcher-advisory-not-authority',
   add('free-tier-quotas-documented',
     freeTierUsageSrc.includes('neonMonthlyComputeCuHours: 100') &&
     freeTierUsageSrc.includes('driveApiDailyQuotaUnits: 400_000_000') &&
-    freeTierUsageSrc.includes('neonStorageBytes: 512 * 1024 * 1024'),
+    freeTierUsageSrc.includes('neonStorageBytes: 1024 * 1024 * 1024'),
     'الحدود المجانية موثّقة من وثائق المزوّدين (Neon compute/storage، Drive API)');
   add('free-tier-hardening-test',
     fs.existsSync(path.join(root, 'engine/tests/free.tier.hardening.test.ts')) &&
     JSON.parse(read('package.json')).scripts['test:free-tier-hardening'] === 'tsx engine/tests/free.tier.hardening.test.ts' &&
     JSON.parse(read('package.json')).scripts.test.includes('npm run test:free-tier-hardening'),
     'اختبار تحصين الحصص المجانية مسجَّل في npm test');
+
+  // 11ب-1ج) المرحلة 0-ب: آلة حالات النشر الدائمة + fail-closed للحفظ/الحجز.
+  add('publish-state-machine-durable',
+    fs.existsSync(path.join(root, 'engine/social/publishStateMachine.ts')) &&
+    server.includes('publishAttempts') &&
+    server.includes('canStartPublish') &&
+    server.includes('PUBLISH_STATE_NOT_PERSISTED') &&
+    server.includes('reconcilePublishAttemptsOnStartup') &&
+    read('engine/social/publishStateMachine.ts').includes('UNKNOWN_EXTERNAL_STATE_NEEDS_RECONCILIATION'),
+    'آلة حالات النشر الدائمة (ready→claimed→publishing→published|failed|unknown) ومنع النشر الثاني');
+  add('publish-state-machine-test',
+    fs.existsSync(path.join(root, 'engine/tests/publish.state.machine.test.ts')) &&
+    JSON.parse(read('package.json')).scripts['test:publish-state'] === 'tsx engine/tests/publish.state.machine.test.ts' &&
+    JSON.parse(read('package.json')).scripts.test.includes('npm run test:publish-state'),
+    'اختبار آلة حالات النشر مسجَّل في npm test');
+  add('external-execution-fail-closed',
+    server.includes('persistStats.failStreak > 0') &&
+    server.includes('IDEMPOTENCY_BACKEND_UNAVAILABLE') &&
+    server.includes('result.reason === "backend_unavailable"') &&
+    read('engine/social/idempotencyStore.ts').includes('backend_unavailable') &&
+    !/backend_unavailable[\s\S]{0,200}return true/.test(read('engine/social/idempotencyStore.ts')),
+    'أي تنفيذ خارجي يتوقف عند فشل الحفظ أو تعذّر حجز idempotency (لا fail-open)');
+  add('health-fail-closed-persist',
+    server.includes('res.status(storageHealthy ? 200 : 503)') &&
+    server.includes('persistStats.failStreak === 0') &&
+    server.includes('lastSuccessfulPersistAt') &&
+    server.includes('attempted: persistStats.attempted') &&
+    server.includes('succeeded: persistStats.succeeded') &&
+    server.includes('failed: persistStats.failed'),
+    '/api/health يعيد 503 عند فشل الكتابة ويعرض failStreak وlastSuccessfulPersistAt وattempted/succeeded/failed');
+  add('owner-storage-diagnostics-route',
+    server.includes('app.get("/api/owner/storage-diagnostics"') &&
+    server.includes('diagnosticsReport') &&
+    fs.existsSync(path.join(root, 'docs/diagnostics/neon-measurement.sql')) &&
+    read('docs/diagnostics/neon-measurement.sql').includes('pg_database_size') &&
+    read('docs/diagnostics/neon-measurement.sql').includes('pg_column_size') &&
+    read('docs/diagnostics/neon-measurement.sql').includes('pg_total_relation_size'),
+    'مسار المالك يعيد أحجام gharabi_state (pg_column_size) + حجم القاعدة/الجدول + استعلامات Neon');
 
   // 11ب-2) إصلاح حارس الضغط (2026-10-20): قياس النقل الحقيقي + فصل الاستقبال
   // الخفيف عن العمل الثقيل + تتبّع التأجيل صراحةً بدل التخطّي الصامت.
