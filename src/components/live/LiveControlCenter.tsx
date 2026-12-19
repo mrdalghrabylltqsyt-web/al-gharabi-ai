@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { apiService } from '../../services/api';
 import { useApp } from '../../context/AppContext';
 import { focusFeature } from '../common/featureSearch';
+import { alertDestination, goToDestination } from '../common/destinations';
 
 /**
  * مركز السيطرة داخل غرفة العقل الحية (2026-10-26).
@@ -25,6 +26,9 @@ const sevOf = (s: any): Sev => (s === 'critical' ? 'critical' : s === 'warning' 
 
 interface Confirm { title: string; body: string; danger: boolean; run: () => Promise<any> }
 
+export type ControlIntentKind = 'alerts' | 'notes' | 'notes-critical' | 'esc';
+export interface ControlIntent { kind: ControlIntentKind; nonce: number }
+
 const CSS = `
 .lcc-strip{position:relative;overflow:hidden;border-radius:16px;padding:12px 16px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;justify-content:space-between}
 .lcc-crit{box-shadow:0 0 0 1px #F87171,0 0 24px rgba(248,113,113,.35)}
@@ -35,9 +39,11 @@ const CSS = `
 .lcc-ok{box-shadow:0 0 0 1px #34D399,0 0 22px rgba(52,211,153,.25)}
 .lcc-sweep:after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.08),transparent);transform:translateX(-100%);animation:lcc-sweep 3s linear infinite;pointer-events:none}
 @keyframes lcc-sweep{to{transform:translateX(100%)}}
-.lcc-btn{min-height:36px;padding:7px 14px;border-radius:12px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid;transition:transform .15s, box-shadow .2s, opacity .2s}
+.lcc-btn{min-height:44px;padding:7px 14px;border-radius:12px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid;transition:transform .15s, box-shadow .2s, opacity .2s}
 .lcc-btn:hover{transform:translateY(-1px)}
 .lcc-btn:disabled{opacity:.5;cursor:wait}
+.lcc-linkbtn{display:inline-flex;align-items:center;background:none;border:0;padding:0;margin:0;color:inherit;font:inherit;text-align:right;cursor:pointer;text-decoration:underline;text-underline-offset:3px;min-height:44px}
+.lcc-linkbtn:focus-visible{outline:2px solid #34D399;outline-offset:3px;border-radius:6px}
 .lcc-danger{background:linear-gradient(135deg,#7F1D1D,#450A0A);border-color:#F87171;color:#FEE2E2;box-shadow:0 0 18px rgba(248,113,113,.35)}
 .lcc-safe{background:linear-gradient(135deg,#064E3B,#022C22);border-color:#34D399;color:#D1FAE5}
 .lcc-neutral{background:#0F1630;border-color:#2B3A66;color:#E7ECF8}
@@ -45,7 +51,10 @@ const CSS = `
 .lcc-big::before{content:"";position:absolute;inset:-2px;border-radius:inherit;box-shadow:0 0 0 2px #FCA5A5,0 0 40px rgba(248,113,113,.7);opacity:0;animation:lcc-pulse 2.2s ease-in-out infinite;pointer-events:none;will-change:opacity}
 .lcc-card{border:1px solid rgba(99,102,241,.25);border-radius:16px;padding:12px;background:rgba(6,9,24,.75);display:flex;flex-direction:column;gap:8px;min-width:0}
 .lcc-pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;padding:3px 10px;border-radius:999px;border:1px solid}
-.lcc-tab{padding:6px 12px;border-radius:10px;font-size:12px;cursor:pointer;border:1px solid #1E2A5E;background:#0B1028;color:#C9D3EA}
+.lcc-pill-btn{min-height:44px;padding:6px 12px;border-radius:999px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid;background:rgba(0,0,0,.18);transition:filter .15s}
+.lcc-pill-btn:hover{filter:brightness(1.2)}
+.lcc-pill-btn:focus-visible{outline:2px solid #34D399;outline-offset:3px}
+.lcc-tab{min-height:44px;padding:6px 12px;border-radius:10px;font-size:12px;cursor:pointer;border:1px solid #1E2A5E;background:#0B1028;color:#C9D3EA}
 .lcc-tab.on{background:#2A0F45;border-color:#E879F9;color:#fff;box-shadow:0 0 14px rgba(232,121,249,.35)}
 .lcc-new{animation:lcc-new 2s ease-out}
 @keyframes lcc-new{from{background:rgba(248,113,113,.3)}to{background:transparent}}
@@ -94,12 +103,13 @@ function ago(iso: string | null | undefined, now: number): string {
 }
 
 /** شريط الإنذار العلوي — يعكس أخطر حالة قائمة الآن. */
-export const LiveAlertStrip: React.FC<{ data: any; onJump: () => void; hideJump?: boolean }> = ({ data, onJump, hideJump }) => {
+export const LiveAlertStrip: React.FC<{ data: any; onJump: () => void; hideJump?: boolean; onOpenControl?: (kind: ControlIntentKind) => void }> = ({ data, onJump, hideJump, onOpenControl }) => {
   const alerts: any[] = Array.isArray(data?.alerts) ? data.alerts : [];
   const notes = data?.notifications || {};
   const esc = data?.escalations || {};
   // «تنبيهات حرجة غير مقروءة» تنبيه نظام يلخّص الإشعارات نفسها — لا يُعدّ مرتين.
   const crit = alerts.filter((a) => a.severity === 'critical' && a.id !== 'notifications-critical').length + Number(notes.critical || 0);
+  const critAlerts = alerts.filter((a) => a.severity === 'critical' && a.id !== 'notifications-critical').length;
   const warn = alerts.filter((a) => a.severity === 'warning').length;
   const [idx, setIdx] = useState(0);
   const top = [...alerts.filter((a) => a.severity === 'critical'), ...alerts.filter((a) => a.severity === 'warning')];
@@ -116,7 +126,17 @@ export const LiveAlertStrip: React.FC<{ data: any; onJump: () => void; hideJump?
         <span className="lbr-blink" style={{ width: 14, height: 14, flex: 'none', borderRadius: '50%', background: color, boxShadow: `0 0 16px ${color}` }} />
         <div style={{ minWidth: 0 }}>
           <div style={{ fontSize: 15, fontWeight: 800, color }}>
-            {level === 'ok' ? 'كل الأنظمة تحت السيطرة' : level === 'critical' ? `${crit} ${crit === 1 ? 'تنبيه حرج يحتاجك' : 'تنبيهات حرجة تحتاجك'} الآن` : `${warn} ${warn === 1 ? 'تنبيه يحتاج' : 'تنبيهات تحتاج'} انتباهك`}
+            {level === 'ok' ? 'كل الأنظمة تحت السيطرة' : level === 'critical' ? (
+              <button type="button" className="lcc-linkbtn" onClick={() => onOpenControl?.(critAlerts > 0 ? 'alerts' : 'notes-critical')}
+                aria-label={critAlerts > 0 ? `اعرض ${critAlerts} تنبيه نظام حرج الآن` : `اعرض ${Number(notes.critical || 0)} تنبيه حرج غير مقروء الآن`}>
+                {`${crit} ${crit === 1 ? 'تنبيه حرج يحتاجك' : 'تنبيهات حرجة تحتاجك'} الآن`}
+              </button>
+            ) : (
+              <button type="button" className="lcc-linkbtn" onClick={() => onOpenControl?.('alerts')}
+                aria-label={`اعرض ${warn} تنبيه يحتاج انتباهك`}>
+                {`${warn} ${warn === 1 ? 'تنبيه يحتاج' : 'تنبيهات تحتاج'} انتباهك`}
+              </button>
+            )}
           </div>
           <div style={hideJump ? { fontSize: 12, color: '#C9D3EA', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', lineHeight: 1.6 } : { fontSize: 12, color: '#C9D3EA', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
             {cur ? `${cur.title} — ${cur.detail || ''}` : 'لا تنبيه حرج ولا تحذير قائم — المراقبة مستمرة.'}
@@ -124,8 +144,14 @@ export const LiveAlertStrip: React.FC<{ data: any; onJump: () => void; hideJump?
         </div>
       </div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, fontSize: 12 }}>
-        <span className="lcc-pill" style={{ borderColor: '#F87171', color: '#FCA5A5' }}>إشعارات غير مقروءة {Number(notes.unread || 0)}</span>
-        <span className="lcc-pill" style={{ borderColor: '#F472B6', color: '#F9A8D4' }}>تصعيدات مفتوحة {Number(esc.open || 0)}</span>
+        <button type="button" className="lcc-pill lcc-pill-btn" style={{ borderColor: '#F87171', color: '#FCA5A5' }}
+          onClick={() => onOpenControl?.('notes')} aria-label={`اعرض ${Number(notes.unread || 0)} إشعار غير مقروء`}>
+          إشعارات غير مقروءة {Number(notes.unread || 0)}
+        </button>
+        <button type="button" className="lcc-pill lcc-pill-btn" style={{ borderColor: '#F472B6', color: '#F9A8D4' }}
+          onClick={() => onOpenControl?.('esc')} aria-label={`اعرض ${Number(esc.open || 0)} تصعيد مفتوح`}>
+          تصعيدات مفتوحة {Number(esc.open || 0)}
+        </button>
         {!hideJump && <button type="button" className="lcc-btn lcc-neutral" onClick={onJump}>مركز السيطرة ↓</button>}
       </div>
     </section>
@@ -133,7 +159,7 @@ export const LiveAlertStrip: React.FC<{ data: any; onJump: () => void; hideJump?
 };
 
 /** compact = عرض الشاشة الحية: بطاقات مضغوطة وقائمة تنبيهات تملأ ما تبقّى من العمود. onLeave يُغلق الشاشة عند الانتقال لصفحة أخرى. */
-export const LiveControlCenter: React.FC<{ data: any; refresh: () => void; now: number; anchorRef: React.RefObject<HTMLDivElement>; compact?: boolean; onLeave?: () => void }> = ({ data, refresh, now, anchorRef, compact, onLeave }) => {
+export const LiveControlCenter: React.FC<{ data: any; refresh: () => void; now: number; anchorRef: React.RefObject<HTMLDivElement>; compact?: boolean; onLeave?: () => void; openIntent?: ControlIntent | null }> = ({ data, refresh, now, anchorRef, compact, onLeave, openIntent }) => {
   const { setActiveTab, showToast } = useApp();
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Confirm | null>(null);
@@ -161,6 +187,16 @@ export const LiveControlCenter: React.FC<{ data: any; refresh: () => void; now: 
   };
   const openCritical = () => { setTab('notes'); setNoteFilter('critical'); void loadNotes('critical'); reveal(); };
   const openEscalations = () => { setTab('esc'); void loadEsc(); reveal(); };
+  const openNotesAll = () => { setTab('notes'); setNoteFilter('all'); void loadNotes('all'); reveal(); };
+  // شريط الإنذار (أعلى الغرفة) يطلب فتح قائمة محددة داخل المركز نفسه: نفس الشاشة، بلا تنقّل بعيد.
+  useEffect(() => {
+    if (!openIntent) return;
+    if (openIntent.kind === 'notes-critical') openCritical();
+    else if (openIntent.kind === 'notes') openNotesAll();
+    else if (openIntent.kind === 'esc') openEscalations();
+    else setTab('alerts');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openIntent?.nonce]);
   const [sound, setSound] = useState(() => readPref('gharabi.live.sound'));
   const seenCrit = useRef<Set<string> | null>(null);
   const [freshIds, setFreshIds] = useState<Set<string>>(new Set());
@@ -254,6 +290,7 @@ export const LiveControlCenter: React.FC<{ data: any; refresh: () => void; now: 
 
   const go = (tab: string) => { setActiveTab(tab); onLeave?.(); };
   const openLink = (link: string | null | undefined) => { if (link && /^[a-z_]+$/.test(link) && link !== 'live_room') go(link); };
+  const goTo = (dest: ReturnType<typeof alertDestination>) => { if (goToDestination(dest, setActiveTab)) onLeave?.(); };
 
   return (
     <section ref={anchorRef} data-mod="gate auth owner" aria-label="مركز السيطرة والأمان" className={'lbr-panel' + (compact ? ' lcc-compact' : '')} style={{ display: 'flex', flexDirection: 'column', gap: compact ? 10 : 14, ...(compact ? { flex: '1 1 0', minHeight: 0 } : {}) }}>
@@ -276,7 +313,7 @@ export const LiveControlCenter: React.FC<{ data: any; refresh: () => void; now: 
           const healthy = r.on === r.goodWhenOn;
           const col = healthy ? '#34D399' : r.goodWhenOn ? '#F87171' : '#FBBF24';
           return (
-            <div key={r.key} className="lcc-card" data-station={ccStation(r.key)} data-st-name={r.title} title={compact ? r.desc : undefined} style={{ boxShadow: `inset 0 0 22px ${col}14, 0 0 14px ${col}22`, ...(compact ? { padding: 9, gap: 6 } : {}) }}>
+            <div key={r.key} className="lcc-card" data-station={ccStation(r.key)} data-st-name={r.title} aria-label={r.title} title={compact ? r.desc : undefined} style={{ boxShadow: `inset 0 0 22px ${col}14, 0 0 14px ${col}22`, ...(compact ? { padding: 9, gap: 6 } : {}) }}>
               <div style={{ display: 'flex', flexWrap: compact ? 'wrap' : undefined, justifyContent: 'space-between', alignItems: 'center', gap: compact ? 4 : 8 }}>
                 <span style={{ fontSize: 13, fontWeight: 700 }}>{r.title}</span>
                 <span className="lcc-pill" style={{ borderColor: col, color: col }}>
@@ -324,7 +361,12 @@ export const LiveControlCenter: React.FC<{ data: any; refresh: () => void; now: 
                   ? <button type="button" className="lcc-btn lcc-danger" onClick={openCritical}>اعرضها الآن</button>
                   : a.id === 'escalations-open'
                     ? <button type="button" className="lcc-btn lcc-neutral" onClick={openEscalations}>اعرض الحالات</button>
-                    : a.link && a.link !== 'live_room' && <button type="button" className="lcc-btn lcc-neutral" onClick={() => openLink(a.link)}>افتح</button>}
+                    : (() => {
+                        const dest = alertDestination(a.id, a.link);
+                        return dest.disabledReason
+                          ? <button type="button" className="lcc-btn lcc-neutral" disabled aria-label={`${a.title}: ${dest.disabledReason}`} title={dest.disabledReason}>{dest.label}</button>
+                          : <button type="button" className="lcc-btn lcc-neutral" aria-label={`${a.title} — ${dest.label}`} onClick={() => goTo(dest)}>{dest.label}</button>;
+                      })()}
               </div>
             );
           }))}

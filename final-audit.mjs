@@ -4600,13 +4600,14 @@ add('watcher-advisory-not-authority',
     'كل هدف تنقّل (setActiveTab/go) في الواجهة يقابل حالة عرض حقيقية في App.tsx (لا هدف يسقط للافتراضي)');
   add('ui-command-center-section-links',
     ccSrc.includes("go('section_publish')") && ccSrc.includes("go('section_products')") &&
-    ccSrc.includes("go('platform_connections')") && !ccSrc.includes("go('publish')") &&
+    ccSrc.includes('platformDestination(p.platform)') && !ccSrc.includes("go('publish')") &&
     !ccSrc.includes("go('products')") && !ccSrc.includes("go('settings')"),
     'مركز القيادة ينقل إلى الأقسام الهرمية الصحيحة (كان go(publish/products/settings) يسقط للافتراضي)');
   add('ui-command-center-action-rows-clickable',
-    ccSrc.includes('role="button"') && ccSrc.includes('tabIndex={0}') &&
-    ccSrc.includes('onKeyDown') && ccSrc.includes("aria-label={`ربط منصة"),
-    'صفوف «يحتاج إجراءً» قابلة للضغط كاملةً + لوحة المفاتيح (Enter/المسافة) + aria-label');
+    ccSrc.includes('<button') && ccSrc.includes('type="button"') && !ccSrc.includes('role="button"') &&
+    ccSrc.includes('onClick={() => goto(platformDestination(p.platform))}') && ccSrc.includes('min-h-[44px]') &&
+    ccSrc.includes('aria-label={`ربط منصة'),
+    'صفوف «يحتاج إجراءً» أزرار حقيقية (button) بهدف لمس ≥44px وaria-label ووجهة المنصة نفسها');
   add('ui-dashboard-kpi-cards-navigate',
     dashSrc.includes("setActiveTab('social')") && dashSrc.includes("setActiveTab('customers')") &&
     dashSrc.includes("setActiveTab('database')") && dashSrc.includes("setActiveTab('calendar')") &&

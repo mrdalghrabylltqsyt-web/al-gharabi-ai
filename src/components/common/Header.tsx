@@ -281,12 +281,14 @@ export const Header: React.FC<HeaderProps> = ({ onOpenMobileMenu, onOpenLiveWall
                 </div>
                 <div className="space-y-2 py-2 max-h-64 overflow-y-auto">
                   {notificationBadge.pendingReviews > 0 && (
-                    <div
+                    <button
+                      type="button"
                       onClick={() => {
                         setActiveTab('approval');
                         setNotificationsOpen(false);
                       }}
-                      className="p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/30 text-amber-200 text-xs cursor-pointer hover:bg-amber-900/40 transition flex items-start gap-2"
+                      aria-label={`${notificationBadge.pendingReviews} منشورات تحتاج مراجعة وموافقة — افتح الاعتماد`}
+                      className="w-full text-right min-h-[44px] p-2.5 rounded-xl bg-amber-950/40 border border-amber-500/30 text-amber-200 text-xs cursor-pointer hover:bg-amber-900/40 transition flex items-start gap-2"
                     >
                       <ShieldCheck className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                       <div>
@@ -295,16 +297,18 @@ export const Header: React.FC<HeaderProps> = ({ onOpenMobileMenu, onOpenLiveWall
                         </p>
                         <p className="text-[11px] text-amber-200/80">انقر للاعتماد أو التعديل قبل النشر</p>
                       </div>
-                    </div>
+                    </button>
                   )}
 
                   {notificationBadge.unreadMessages > 0 && (
-                    <div
+                    <button
+                      type="button"
                       onClick={() => {
                         setActiveTab('customers');
                         setNotificationsOpen(false);
                       }}
-                      className="p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 text-emerald-200 text-xs cursor-pointer hover:bg-emerald-900/40 transition flex items-start gap-2"
+                      aria-label={`${notificationBadge.unreadMessages} استفسارات عملاء جديدة — افتح الزبائن`}
+                      className="w-full text-right min-h-[44px] p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 text-emerald-200 text-xs cursor-pointer hover:bg-emerald-900/40 transition flex items-start gap-2"
                     >
                       <Building2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                       <div>
@@ -315,7 +319,7 @@ export const Header: React.FC<HeaderProps> = ({ onOpenMobileMenu, onOpenLiveWall
                           استفسارات واردة عبر قنوات التواصل المربوطة
                         </p>
                       </div>
-                    </div>
+                    </button>
                   )}
 
                   {unreadNotes.map((n) => {
