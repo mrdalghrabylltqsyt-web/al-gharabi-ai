@@ -10,6 +10,7 @@
 | `failStreak>0` (فشل حفظ) | مسموح | **محجوب 503** فوراً بلا محاولة إضافية | يُحاول أولاً `persistCriticalNowStrict()`؛ إن نجح يُسمح، وإن فشل **محجوب 503** `manual_persist_failed` |
 | الحفظ سليم | مسموح | مسموح بعد حجز idempotency | مسموح بعد حجز idempotency |
 | تعذّر حجز idempotency (`backend_unavailable`) | مسموح | **محجوب 503** `IDEMPOTENCY_BACKEND_UNAVAILABLE` | **محجوب 503** نفسه |
+| تثبيت الحالة اليدوي تجاوز 50 ث | مسموح | — | **محجوب 503** `manual_persist_timeout` |
 
 القراءة لا تمر ببوابة `beginExternalOperation` إطلاقاً؛ لذلك تبقى `/healthz` و`/api/health` (قراءة) ولوحات التشخيص متاحة أثناء عطل الكتابة.
 
