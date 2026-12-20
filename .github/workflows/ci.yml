@@ -110,6 +110,11 @@ jobs:
           detail=$(grep -E 'FAILED|✗|Error|AssertionError' test.log | tail -12 | cut -c1-300 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
           echo "::error title=فشل ${suite:-npm test}::${detail}"
           exit 1
+      # استعادة القاعدة داخل نفس العملية على Postgres حقيقي (صيانة → غياب حالة
+      # fail-closed → استعادة تلقائية → حالة تالفة محمية). لا يُشغَّل في npm test
+      # لأنه يحتاج قاعدة؛ خدمة Postgres هنا متاحة.
+      - name: safe boot recovery (real Postgres)
+        run: npm run test:safe-boot-recovery-db
 
   # 3) اختبارات التعافي (DR) — تشغيل مستقل صريح كما طُلب.
   dr:
