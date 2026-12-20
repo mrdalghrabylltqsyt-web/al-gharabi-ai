@@ -702,6 +702,15 @@ import {
   type StorageStatus,
 } from "./engine/storage/adapter";
 import { STATE_EXPORT_MAX_BYTES, estimateStateExportBytes, streamStateExport } from "./engine/storage/stateExport";
+import {
+  SafeBootRecovery,
+  bootFailureReport,
+  describeDatabaseTarget,
+  isMaintenanceAllowedRequest,
+  validateStateSnapshotForBoot,
+  type BootFailureReport,
+  type MaintenanceSnapshot,
+} from "./engine/storage/bootRecovery";
 import { evaluateExternalOperationGate, type ExternalOperationMode } from "./engine/ops/failClosedPolicy";
 import {
   accrueRenderUptime,
@@ -994,6 +1003,47 @@ app.use((req, res, next) => {
   (req as any).requestId = requestId;
   res.setHeader("X-Request-ID", requestId);
   next();
+});
+
+// ═══ وضع الصيانة الآمن (2026-12-20) ═══
+// عند تعذّر قراءة الحالة من Postgres لا تنهَر العملية: نبقى أحياء (/healthz)
+// ونعلن عدم الجاهزية (/api/health=503) ونمنع **كل** كتابة/تنفيذ خارجي/مؤقّت قبل
+// تسجيل أي مسار. المنطق الصافي في engine/storage/bootRecovery.ts ومُختبَر هناك.
+let safeBootRecovery: SafeBootRecovery | null = null;
+let backgroundServicesStarted = false;
+
+function isMaintenanceActive(): boolean {
+  return safeBootRecovery?.snapshot().active === true;
+}
+
+function maintenanceSnapshot(): MaintenanceSnapshot {
+  if (safeBootRecovery) return safeBootRecovery.snapshot();
+  return {
+    mode: "ready",
+    active: false,
+    since: null,
+    reason: "none",
+    attempts: 0,
+    lastAttemptAt: null,
+    nextRetryAt: null,
+    recoveredAt: null,
+    lastFailure: null,
+  };
+}
+
+app.use((req, res, next) => {
+  if (!isMaintenanceActive()) return next();
+  if (isMaintenanceAllowedRequest(req.method, req.path)) return next();
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Retry-After", "60");
+  return res.status(503).json({
+    success: false,
+    code: "MAINTENANCE_MODE",
+    mode: "maintenance",
+    error: "الخدمة في وضع صيانة آمن: قاعدة البيانات غير متاحة، وأُوقفت كل الكتابات والتنفيذ الخارجي. لا يُحفظ أي تغيير الآن.",
+    database: maintenanceSnapshot().reason,
+    requestId: (req as any).requestId,
+  });
 });
 
 // المهندس يرى كل طلب /api ينتهي بـ5xx أو يستغرق أكثر من 15 ث — مع رسالة الخطأ الحقيقية
@@ -19365,24 +19415,47 @@ function applyStateSnapshot(snapshot: any): void {
 /** لا يُسمح بأي كتابة قبل نجاح التهيئة إن كان المخزن خارجياً، حتى لا نطمس حالة قائمة بلقطة فارغة. */
 let storageReady = storageAdapter.backend === "file";
 let storageInitError: string | null = null;
+/** تشخيص آخر فشل إقلاع (منقّى) — يُغذّي وضع الصيانة و`/api/health` بلا أسرار. */
+let bootFailure: BootFailureReport | null = null;
+let storageInitDurationMs = 0;
+
+function bootFailureFromError(error: unknown, routine: "storage_init" | "state_read", startedAtMs: number, connectAttempts = 0): BootFailureReport {
+  return bootFailureReport({
+    error,
+    routine,
+    connectionString: process.env.DATABASE_URL,
+    connectAttempts,
+    attemptAt: new Date(startedAtMs).toISOString(),
+    durationMs: Date.now() - startedAtMs,
+  });
+}
+
+function snapshotValidationFailure(validation: { reason?: string; detail?: string }, startedAtMs: number): BootFailureReport {
+  return {
+    attemptAt: new Date(startedAtMs).toISOString(),
+    durationMs: Date.now() - startedAtMs,
+    connectAttempts: 0,
+    code: validation.reason || "state_corrupt",
+    message: validation.detail || "الحالة المحفوظة غير صالحة.",
+    detail: validation.detail || null,
+    hint: "الحالة المحفوظة غير صالحة أو مفقودة. لا نستبدلها ولا نكتب فوقها؛ راجع النسخة الاحتياطية أو القاعدة الصحيحة.",
+    severity: "critical",
+    routine: "state_read",
+    retryable: false,
+    target: describeDatabaseTarget(process.env.DATABASE_URL),
+  };
+}
 
 /**
- * تهيئة المخزن ثم تحميل الحالة منه. للملف المحلي التحميل حصل عند الإقلاع
- * (متزامن)، ولPostgres ننتظر الاتصال ونقرأ الحالة الفعلية قبل بدء الاستماع.
+ * قراءة الحالة الفعلية من Postgres وتطبيقها **فقط بعد** التحقق من سلامتها.
+ * لا تكتب شيئاً هنا. تُستخدم في الإقلاع الأول وفي محاولات الاستعادة.
  */
-async function bootstrapStorage(): Promise<void> {
-  await storageAdapter.init();
-  if (!storageAdapter.status().healthy) {
-    storageInitError = storageAdapter.status().detail || "storage_unavailable";
-    // F-17: الملف المحلي يُهيّأ storageReady=true ابتداءً، فيجب إسقاطه صراحةً عند
-    // تلف ملف الحالة (detail يبدأ بـstate_corrupt) كي يسري حارس الإقلاع fail-closed
-    // ولا يُبنى فوق ملف معطوب. أي سبب آخر (مجلد غير قابل للكتابة) يبقى غير قاتل.
-    if (String(storageInitError).startsWith("state_corrupt")) storageReady = false;
-    return;
-  }
-  if (storageAdapter.backend === "postgres") {
-    try {
+async function loadPostgresState(options: { requireExisting: boolean }): Promise<{ ok: boolean; failure?: BootFailureReport }> {
+  const startedAtMs = Date.now();
+  try {
       const snapshot = await storageAdapter.read<any>(STORAGE_KEY_STATE);
+      const validation = validateStateSnapshotForBoot(snapshot, { requireExisting: options.requireExisting });
+      if (!validation.ok) return { ok: false, failure: snapshotValidationFailure(validation, startedAtMs) };
       if (snapshot) applyStateSnapshot(snapshot);
       const usage = await storageAdapter.read<any>(STORAGE_KEY_USAGE);
       if (usage?.day === geminiUsageDay && Number.isFinite(usage?.count)) geminiUsageCount = Math.max(0, Number(usage.count));
@@ -19440,8 +19513,49 @@ async function bootstrapStorage(): Promise<void> {
       await loadEngineerState();
       await loadDefectLedger();
       await loadGuardianState();
-    } catch (error: any) {
-      storageInitError = String(error?.code || error?.name || "state_read_failed").slice(0, 60);
+      return { ok: true };
+  } catch (error: any) {
+      return { ok: false, failure: bootFailureFromError(error, "state_read", startedAtMs) };
+  }
+}
+
+/** إنهاء الإقلاع بعد تحميل الحالة بنجاح — نفس المسار للبدء والاستعادة. */
+async function finishBootAfterStateLoad(origin: "bootstrap" | "recovery"): Promise<void> {
+  // الجهوزية تُعلن قبل مزامنة البصمة كي تُحفظ حالة التحكّم فعلاً عند أول إقلاع.
+  storageReady = true;
+  bootFailure = null;
+  // بعد تحميل الحالة: أي publishing انقطع يُعلَن unknown — لا نشر ثانٍ أعمى.
+  await reconcilePublishAttemptsOnStartup(origin);
+  reconcilePreviewTokenEpoch();
+  // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
+  hydrateAiLiveVerificationFromDurable();
+}
+
+/**
+ * تهيئة المخزن ثم تحميل الحالة منه. للملف المحلي التحميل حصل عند الإقلاع
+ * (متزامن)، ولPostgres ننتظر الاتصال ونقرأ الحالة الفعلية قبل بدء الاستماع.
+ * لا يرمي عند تعذّر Postgres: يُعلن `storageReady=false` و`bootFailure` ليقلع
+ * الخادم في وضع صيانة آمن بدل الانهيار وحلقة إعادة التشغيل.
+ */
+async function bootstrapStorage(): Promise<void> {
+  const startedAtMs = Date.now();
+  await storageAdapter.init();
+  storageInitDurationMs = Date.now() - startedAtMs;
+  if (!storageAdapter.status().healthy) {
+    storageInitError = storageAdapter.status().detail || "storage_unavailable";
+    bootFailure = storageAdapter.initFailure?.() || bootFailureFromError(new Error(storageInitError), "storage_init", startedAtMs);
+    // F-17: الملف المحلي يُهيّأ storageReady=true ابتداءً، فيجب إسقاطه صراحةً عند
+    // تلف ملف الحالة (detail يبدأ بـstate_corrupt) كي يسري حارس الإقلاع fail-closed
+    // ولا يُبنى فوق ملف معطوب. أي سبب آخر (مجلد غير قابل للكتابة) يبقى غير قاتل.
+    if (String(storageInitError).startsWith("state_corrupt")) storageReady = false;
+    return;
+  }
+  if (storageAdapter.backend === "postgres") {
+    const loaded = await loadPostgresState({ requireExisting: false });
+    if (!loaded.ok) {
+      storageInitError = loaded.failure.code;
+      bootFailure = loaded.failure;
+      storageReady = false;
       return;
     }
   } else {
@@ -19482,13 +19596,7 @@ async function bootstrapStorage(): Promise<void> {
     if (media) applyContentMediaState(media);
     applyFreeTierUsageSnapshot(storageAdapter.readSync<any>(STORAGE_KEY_USAGE_INDICATORS));
   }
-  // الجهوزية تُعلن قبل مزامنة البصمة كي تُحفظ حالة التحكّم فعلاً عند أول إقلاع.
-  storageReady = true;
-  // بعد تحميل الحالة: أي publishing انقطع يُعلَن unknown — لا نشر ثانٍ أعمى.
-  await reconcilePublishAttemptsOnStartup("bootstrap");
-  reconcilePreviewTokenEpoch();
-  // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
-  hydrateAiLiveVerificationFromDurable();
+  await finishBootAfterStateLoad("bootstrap");
 }
 
 /**
@@ -22877,7 +22985,41 @@ app.get("/healthz", (_req, res) => {
   res.setHeader("Pragma", "no-cache");
   res.status(200).json({
     status: "alive",
+    // liveness يبقى 200 في الصيانة: Render/keep-alive لا يجب أن يعيد التشغيل
+    // بينما السبب في قاعدة البيانات لا في العملية.
+    mode: isMaintenanceActive() ? "maintenance" : "ready",
     service: "Al-Gharabi AI Backend",
+    version: PROJECT_VERSION,
+    commit: DEFECT_VERSION,
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
+/**
+ * حالة الصيانة العامة (بلا مصادقة): تشخيص منقّى فقط — لا رابط اتصال ولا سرّ
+ * ولا أي بيانات عملاء. المالك يقرأها من الجوال بلا تسجيل دخول، لأن جلسات
+ * المالك نفسها محفوظة في الحالة غير المتاحة.
+ */
+app.get("/api/maintenance/status", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  const snap = maintenanceSnapshot();
+  res.status(200).json({
+    success: true,
+    mode: snap.mode,
+    active: snap.active,
+    reason: snap.reason,
+    since: snap.since,
+    attempts: snap.attempts,
+    lastAttemptAt: snap.lastAttemptAt,
+    nextRetryAt: snap.nextRetryAt,
+    recoveredAt: snap.recoveredAt,
+    storage: { backend: storageAdapter.backend, ready: Boolean(storageReady), initError: storageInitError, initDurationMs: storageInitDurationMs || null },
+    failure: snap.lastFailure,
+    note: snap.active
+      ? "قاعدة البيانات غير متاحة. كل الكتابات والردود والنشر والمؤقتات موقوفة. أعد المحاولة تلقائياً؛ لا تغيّر أي سر قبل قراءة الدليل."
+      : "الخدمة تعمل بالحالة الكاملة.",
     version: PROJECT_VERSION,
     commit: DEFECT_VERSION,
     timestamp: new Date().toISOString(),
@@ -22887,6 +23029,33 @@ app.get("/healthz", (_req, res) => {
 
 app.get("/api/health", (_req, res) => {
   installPublicHealthGuard(res);
+  // في الصيانة لا نلمس التخزين إطلاقاً: نعلن 503 مع السبب المنقّى فقط.
+  if (isMaintenanceActive()) {
+    const snap = maintenanceSnapshot();
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    return res.status(503).json({
+      status: "maintenance",
+      mode: "maintenance",
+      service: "Al-Gharabi AI Backend",
+      version: PROJECT_VERSION,
+      commit: DEFECT_VERSION,
+      timestamp: new Date().toISOString(),
+      uptimeSeconds: Math.round(process.uptime()),
+      aiEnabled: false,
+      database: {
+        available: false,
+        backend: storageAdapter.backend,
+        reason: snap.reason,
+        attempts: snap.attempts,
+        lastAttemptAt: snap.lastAttemptAt,
+        nextRetryAt: snap.nextRetryAt,
+        failure: snap.lastFailure,
+      },
+      maintenance: { active: true, since: snap.since },
+      error: "قاعدة البيانات غير متاحة: الخدمة في وضع صيانة آمن بلا أي كتابة أو تنفيذ خارجي.",
+    });
+  }
   const hasKey = Boolean(process.env.GEMINI_API_KEY);
   const tokenKey = tokenKeyInspection();
   // لا تخزين إطلاقاً: نقطة فحص حيّة تحمل commit النشر ووقتاً حيّاً، فأي كاش
@@ -25444,25 +25613,8 @@ function warmStorage(): Promise<void> {
   return storageWarmup;
 }
 
-async function startServer() {
-  // تهيئة المخزن قبل الاستماع: Postgres يحتاج قراءة الحالة الفعلية أولاً،
-  // وإلا بدأ الخادم بلقطة فارغة (طمس للإبطال واتصالات المنصات ومساحة العمل).
-  await warmStorage();
-  if (!storageReady) {
-    // عند ضبط DATABASE_URL يكون المخزن الخارجي جزءاً من عقد الدوام: لا يجوز
-    // الإقلاع بلا قراءة الحالة، ولا الرجوع لملف محلي، ولا الكتابة فوق حالة
-    // قائمة. الفشل هنا صريح وسريع بدل خدمة تطبيق لا يحفظ شيئاً.
-    if (storageAdapter.backend === "postgres") {
-      throw new Error(`فشل الإقلاع: تعذّر تحميل الحالة من Postgres (${storageInitError || "storage_unavailable"}). لا رجوع لملف محلي ولا كتابة فوق حالة قائمة.`);
-    }
-    // F-17: ملف حالة محلي معطوب (موجود لكن لا يُقرأ/يُحلَّل) فشل قاتل صريح —
-    // لا نبني فوقه حالة فارغة تطمس بيانات قائمة، بنفس صرامة مسار Postgres.
-    if (String(storageInitError || "").startsWith("state_corrupt")) {
-      throw new Error(`فشل الإقلاع: ملف الحالة المحلي معطوب (${storageInitError}). لا إعادة بناء فوق بيانات قائمة — أصلح الملف أو استعده من النسخة الاحتياطية.`);
-    }
-    console.warn(`[الغرابي AI] storage not ready: ${storageInitError || "unknown"} — state writes are disabled until it recovers.`);
-  }
-
+/** الواجهة نفسها في الوضعين: الصيانة تعرض index.html مع لافتة تقرأ /api/health. */
+async function serveFrontend(): Promise<void> {
   if (process.env.NODE_ENV !== "production") {
     // يُستورد Vite ديناميكياً عبر مُعرّف متغيّر ليبقى خارج حزمة Netlify Function:
     // المُجمّع لا يستطيع حلّه ثابتاً، وهو لا يُنفَّذ أصلاً داخل الدالة.
@@ -25473,42 +25625,37 @@ async function startServer() {
       appType: "spa",
     });
     app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    // ملف شاشة مفقود (بصمة نسخة سابقة بعد النشر) يجب أن يفشل 404 صريحاً. قبل هذا
-    // كان SPA fallback يرد index.html بحالة 200 وContent-Type: text/html، فيرى
-    // المتصفح HTML مكان JavaScript ويرفع TypeError غامضاً بدل خطأ تحميل مفهوم.
-    app.use("/assets", (_req, res) => {
-      res.status(404).type("text/plain; charset=utf-8").send("asset_not_found");
-    });
-    // مسارات الـAPI غير المعروفة تُعالَج في الشبكة أعلاه بـJSON 404، وليست هنا.
-    // أي مسار يشبه ملف تحقق TikTok (ولو بمسار فرعي أو شرطة مائلة زائدة) لا
-    // يُخدَم كواجهة React: HTML بحالة 200 يجعل TikTok يقرأ صفحة بدل التوقيع.
-    app.get(/^\/(?!api\/).*/, (req, res) => {
-      if (isVerificationFileRequest(req.path)) {
-        return res.status(404).type(VERIFICATION_CONTENT_TYPE).send(
-          `ملف تحقق TikTok غير موجود في هذا المسار: ${String(req.path || "")}\n` +
-          `الملف الصحيح على الجذر: /${effectiveVerificationFile().filename}\n`,
-        );
-      }
-      res.sendFile(path.join(distPath, "index.html"));
-    });
+    return;
   }
+  const distPath = path.join(process.cwd(), "dist");
+  app.use(express.static(distPath));
+  // ملف شاشة مفقود (بصمة نسخة سابقة بعد النشر) يجب أن يفشل 404 صريحاً. قبل هذا
+  // كان SPA fallback يرد index.html بحالة 200 وContent-Type: text/html، فيرى
+  // المتصفح HTML مكان JavaScript ويرفع TypeError غامضاً بدل خطأ تحميل مفهوم.
+  app.use("/assets", (_req, res) => {
+    res.status(404).type("text/plain; charset=utf-8").send("asset_not_found");
+  });
+  // مسارات الـAPI غير المعروفة تُعالَج في الشبكة أعلاه بـJSON 404، وليست هنا.
+  // أي مسار يشبه ملف تحقق TikTok (ولو بمسار فرعي أو شرطة مائلة زائدة) لا
+  // يُخدَم كواجهة React: HTML بحالة 200 يجعل TikTok يقرأ صفحة بدل التوقيع.
+  app.get(/^\/(?!api\/).*/, (req, res) => {
+    if (isVerificationFileRequest(req.path)) {
+      return res.status(404).type(VERIFICATION_CONTENT_TYPE).send(
+        `ملف تحقق TikTok غير موجود في هذا المسار: ${String(req.path || "")}\n` +
+        `الملف الصحيح على الجذر: /${effectiveVerificationFile().filename}\n`,
+      );
+    }
+    res.sendFile(path.join(distPath, "index.html"));
+  });
+}
 
-  const httpServer = app.listen(PORT, "0.0.0.0", () => {
-    console.log(`[الغرابي AI Server] running on http://0.0.0.0:${PORT}`);
-  });
-  // فشل ربط المنفذ (مثل EADDRINUSE) كان يُسقط العملية بانهيار غير مفسَّر. الآن
-  // يُسجَّل السبب صراحةً ثم تُنهى العملية برمز فشل صحيح (لا استمرار بلا استماع).
-  httpServer.on("error", (err: NodeJS.ErrnoException) => {
-    const code = err?.code || "UNKNOWN";
-    const hint = code === "EADDRINUSE"
-      ? `المنفذ ${PORT} مستخدم بالفعل — أوقف العملية الأخرى أو اضبط PORT مختلفاً.`
-      : "تعذّر ربط المنفذ؛ راجع صلاحيات الشبكة/المنفذ.";
-    console.error(`[الغرابي AI Server] فشل الاستماع على المنفذ ${PORT} (${code}): ${hint}`);
-    process.exit(1);
-  });
+/**
+ * كل المؤقتات والمراقبين والأتمتة. لا تُستدعى في وضع الصيانة إطلاقاً، وتُستدعى
+ * مرة واحدة فقط عند الإقلاع السليم أو بعد استعادة القاعدة (حارس idempotent).
+ */
+function startBackgroundServices(): void {
+  if (backgroundServicesStarted) return;
+  backgroundServicesStarted = true;
 
   // مدير تشغيل YouTube 24/7: يبدأ حلقة المراقبة الداخلية بعد جهوزية المخزن
   // والاستماع. مستقلة عن المتصفح تماماً، وتصمد بعد restart/deploy بحفظ حالتها.
@@ -25600,11 +25747,69 @@ async function startServer() {
   } catch (e: any) {
     console.error("[الغرابي AI] failed to start owner alert dispatcher:", String(e?.message || e).slice(0, 120));
   }
+}
 
-  // إغلاق نظيف: ينتظر تفريغ طابور الكتابة (مع مهلة صارمة ≤ 10 ثوانٍ) ثم يُنهي
-  // اتصال قاعدة البيانات ويخرج. المهلة تمنع تعليق العملية إن تجمّد المخزن.
-  // نُفرّغ الطابور في حلقة لأن كتابة جديدة قد تُسلسَل أثناء الإغلاق، فنلتقط
-  // أحدث وعد حتى يستقر الطابور فعلاً (أو تنتهي المهلة).
+/**
+ * دخول الصيانة: لا مؤقتات ولا مراقبين ولا كتابة — فقط liveness/readiness وواجهة
+ * بلافتة، ومحاولة اتصال دورية بالتراجع الأسّي. عند النجاح وسلامة الحالة فقط
+ * ننتقل للتشغيل الكامل في نفس العملية (بلا restart يدوي).
+ */
+function enterMaintenanceMode(): void {
+  const failure = bootFailure;
+  // سطر واحد كامل التشخيص في سجل Render: code/message/detail/hint/severity/
+  // routine/host (بلا كلمة مرور) والزمن وعدد المحاولات.
+  console.error(`[boot] maintenance_mode reason=database_unavailable ${JSON.stringify({ ...failure, storageInitError, storageInitDurationMs })}`);
+  safeBootRecovery = new SafeBootRecovery(
+    {
+      initStorage: async () => {
+        const startedAt = Date.now();
+        await storageAdapter.init();
+        if (!storageAdapter.status().healthy) {
+          const report = storageAdapter.initFailure?.()
+            || bootFailureFromError(new Error(storageAdapter.status().detail || "storage_unavailable"), "storage_init", startedAt);
+          console.error(`[boot] recovery_init_failed ${JSON.stringify(report)}`);
+          return { ok: false, failure: report };
+        }
+        return { ok: true };
+      },
+      loadState: async () => {
+        const loaded = await loadPostgresState({ requireExisting: true });
+        if (!loaded.ok) {
+          console.error(`[boot] recovery_state_failed ${JSON.stringify(loaded.failure)}`);
+          return { ok: false, failure: loaded.failure };
+        }
+        await finishBootAfterStateLoad("recovery");
+        // قراءة ناجحة لا تكفي إن فشل تثبيت الحالة فوراً: نبقى في الصيانة.
+        const writeHealth = storageAdapter.writeHealth?.();
+        if (writeHealth && writeHealth.failStreak > 0) {
+          storageReady = false;
+          const failure = bootFailureFromError(new Error("persist_after_recovery_failed"), "storage_init", Date.now());
+          bootFailure = failure;
+          return { ok: false, failure };
+        }
+        return { ok: true };
+      },
+      onRecovered: () => {
+        console.log(`[boot] full_operation_restored at=${new Date().toISOString()} — background services starting, no restart needed`);
+        startBackgroundServices();
+      },
+      log: (line) => console.log(line),
+      baseDelayMs: Number(process.env.GHARABI_BOOT_RETRY_BASE_MS) || 15_000,
+      capDelayMs: Number(process.env.GHARABI_BOOT_RETRY_CAP_MS) || 300_000,
+      // بلا حد افتراضي: قاعدة Neon قد تُستعاد بعد دقائق أو بعد تدخّل المالك؛
+      // السقف الزمني بين المحاولات يمنع أي استنزاف، والبوابة تمنع أي كتابة.
+      maxAttempts: Number(process.env.GHARABI_BOOT_RETRY_MAX) || 0,
+    },
+    { reason: "database_unavailable", failure },
+  );
+  safeBootRecovery.start();
+}
+
+/** إغلاق نظيف: ينتظر تفريغ طابور الكتابة (مع مهلة صارمة ≤ 10 ثوانٍ) ثم يُنهي
+ *  اتصال قاعدة البيانات ويخرج. المهلة تمنع تعليق العملية إن تجمّد المخزن.
+ *  نُفرّغ الطابور في حلقة لأن كتابة جديدة قد تُسلسَل أثناء الإغلاق، فنلتقط
+ *  أحدث وعد حتى يستقر الطابور فعلاً (أو تنتهي المهلة). */
+function registerShutdown(httpServer: any): void {
   let shuttingDown = false;
   const drainQueue = async (): Promise<void> => {
     const startedAt = Date.now();
@@ -25642,6 +25847,7 @@ async function startServer() {
       t.unref?.();
     });
     const drainAndExit = async (): Promise<void> => {
+      try { safeBootRecovery?.stop(); } catch { /* تجاهل */ }
       try { watcherScheduler?.stop(); } catch { /* تجاهل */ }
       try { metaPollingScheduler?.stop(); } catch { /* تجاهل */ }
       try { telegramPollingScheduler?.stop(); } catch { /* تجاهل */ }
@@ -25657,21 +25863,24 @@ async function startServer() {
       try { stopOwnerAlertDispatcher(); } catch { /* تجاهل */ }
       // كشف الانهيار: إغلاق نظيف يُسجَّل؛ غيابه عند الإقلاع التالي = انهيار (نفاد ذاكرة/خطأ قاتل).
       try { markCleanShutdown(); } catch { /* تجاهل */ }
-      // تحرير أقفال الدوام صراحةً (تُبطل فوراً عند إقلاع العملية الجديدة بدل
-      // انتظار انتهاء مهلتها) — **ويُكتب التحرير في المخزن الدائم** قبل التفريغ،
-      // وإلا بقي القفل القديم محفوظاً فيبدو محتجزاً لعملية أخرى حتى انتهاء مهلته.
-      try {
-        watcherLease = releaseLease(watcherLease, WATCHER_LEASE_OWNER).lease;
-        metaPollingLease = releaseLease(metaPollingLease, META_POLLING_LEASE_OWNER).lease;
-        telegramPollingLease = releaseLease(telegramPollingLease, TELEGRAM_POLLING_LEASE_OWNER).lease;
-        commercialLease = releaseLease(commercialLease, COMMERCIAL_LEASE_OWNER).lease;
-        // الكتابة الصريحة (الطابور يضمن الترتيب؛ تُنتظر ضمن مهلة التفريغ أدناه).
-        // force: الإغلاق يكتب الحالة كاملة دائماً (يتجاوز دمج «مسك الدفاتر»).
-        persistWatcherState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-        persistMetaPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-        persistTelegramPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-        persistCommercialLeads().catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-      } catch { /* تجاهل */ }
+      // في وضع الصيانة لا مؤقتات ولا أقفال ولا كتابة إطلاقاً — لا نُفرّغ شيئاً.
+      if (backgroundServicesStarted) {
+        // تحرير أقفال الدوام صراحةً (تُبطل فوراً عند إقلاع العملية الجديدة بدل
+        // انتظار انتهاء مهلتها) — **ويُكتب التحرير في المخزن الدائم** قبل التفريغ،
+        // وإلا بقي القفل القديم محفوظاً فيبدو محتجزاً لعملية أخرى حتى انتهاء مهلته.
+        try {
+          watcherLease = releaseLease(watcherLease, WATCHER_LEASE_OWNER).lease;
+          metaPollingLease = releaseLease(metaPollingLease, META_POLLING_LEASE_OWNER).lease;
+          telegramPollingLease = releaseLease(telegramPollingLease, TELEGRAM_POLLING_LEASE_OWNER).lease;
+          commercialLease = releaseLease(commercialLease, COMMERCIAL_LEASE_OWNER).lease;
+          // الكتابة الصريحة (الطابور يضمن الترتيب؛ تُنتظر ضمن مهلة التفريغ أدناه).
+          // force: الإغلاق يكتب الحالة كاملة دائماً (يتجاوز دمج «مسك الدفاتر»).
+          persistWatcherState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+          persistMetaPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+          persistTelegramPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+          persistCommercialLeads().catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+        } catch { /* تجاهل */ }
+      }
       const deadline = new Promise<void>((resolve) => setTimeout(resolve, 10_000));
       await Promise.race([drainQueue(), deadline]);
       try { await storageAdapter.close(); } catch { /* تجاهل */ }
@@ -25681,6 +25890,48 @@ async function startServer() {
   };
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
+}
+
+async function startServer(): Promise<void> {
+  // تهيئة المخزن قبل الاستماع: Postgres يحتاج قراءة الحالة الفعلية أولاً،
+  // وإلا بدأ الخادم بلقطة فارغة (طمس للإبطال واتصالات المنصات ومساحة العمل).
+  await warmStorage();
+  const postgresUnavailable = storageAdapter.backend === "postgres" && !storageReady;
+  if (!storageReady && !postgresUnavailable) {
+    // F-17: ملف حالة محلي معطوب (موجود لكن لا يُقرأ/يُحلَّل) فشل قاتل صريح —
+    // لا نبني فوقه حالة فارغة تطمس بيانات قائمة، بنفس صرامة مسار Postgres.
+    if (String(storageInitError || "").startsWith("state_corrupt")) {
+      throw new Error(`فشل الإقلاع: ملف الحالة المحلي معطوب (${storageInitError}). لا إعادة بناء فوق بيانات قائمة — أصلح الملف أو استعده من النسخة الاحتياطية.`);
+    }
+    console.warn(`[الغرابي AI] storage not ready: ${storageInitError || "unknown"} — state writes are disabled until it recovers.`);
+  }
+
+  // نُفعّل بوابة الصيانة **قبل** الاستماع فلا تصل أي طلب في نافذة بلا حارس.
+  if (postgresUnavailable) enterMaintenanceMode();
+
+  await serveFrontend();
+
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
+    if (postgresUnavailable) {
+      console.log(`[الغرابي AI Server] running in SAFE MAINTENANCE MODE on http://0.0.0.0:${PORT} — database unavailable, no writes/timers`);
+    } else {
+      console.log(`[الغرابي AI Server] running on http://0.0.0.0:${PORT}`);
+    }
+  });
+  // فشل ربط المنفذ (مثل EADDRINUSE) كان يُسقط العملية بانهيار غير مفسَّر. الآن
+  // يُسجَّل السبب صراحةً ثم تُنهى العملية برمز فشل صحيح (لا استمرار بلا استماع).
+  httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    const code = err?.code || "UNKNOWN";
+    const hint = code === "EADDRINUSE"
+      ? `المنفذ ${PORT} مستخدم بالفعل — أوقف العملية الأخرى أو اضبط PORT مختلفاً.`
+      : "تعذّر ربط المنفذ؛ راجع صلاحيات الشبكة/المنفذ.";
+    console.error(`[الغرابي AI Server] فشل الاستماع على المنفذ ${PORT} (${code}): ${hint}`);
+    process.exit(1);
+  });
+
+  if (!postgresUnavailable) startBackgroundServices();
+
+  registerShutdown(httpServer);
 }
 
 // داخل Netlify Functions لا يوجد خادم دائم: يلتقط الطلب handler المُصدَّر من

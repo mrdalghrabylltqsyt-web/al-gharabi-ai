@@ -24,6 +24,7 @@ import {
   type IdempotencyRecord,
 } from "../social/idempotencyStore";
 import { describeStorageError, formatStorageErrorLog, publicStorageDiagnostics, type StorageErrorDiagnostics } from "./errorDiagnostics";
+import { bootFailureReport, type BootFailureReport } from "./bootRecovery";
 
 export type StorageBackendKind = "file" | "postgres";
 
@@ -222,6 +223,12 @@ export interface StorageAdapter {
   idempotencyUpgradeStatus?(): { ok: boolean; applied: boolean; skippedDuplicate: boolean; error: string | null };
   /** إغلاق الموارد (اتصال قاعدة البيانات) عند الإيقاف. */
   close(): Promise<void>;
+  /**
+   * تشخيص آخر فشل تهيئة (Postgres) بلا أي سرّ: code/message/detail/hint/
+   * severity/routine وعدد محاولات الاتصال ومدتها والمضيف بلا كلمة مرور.
+   * يُستدعى عند الإقلاع لبناء وضع الصيانة وسجل `[boot]`.
+   */
+  initFailure?(): BootFailureReport | null;
 }
 
 /** مفاتيح منطقية بدل أسماء ملفات، ليبقى العقد واحداً بين الخلفيتين. */
@@ -790,6 +797,8 @@ class PostgresStorageAdapter implements StorageAdapter {
   private healthy = false;
   private detail: string | null = null;
   private pool: any = null;
+  /** تشخيص آخر فشل تهيئة (منقّى) — يُعرض في وضع الصيانة ويُسجَّل مرة واحدة. */
+  private lastInitFailure: BootFailureReport | null = null;
   private readonly writeHealthTracker = new WriteHealthTracker();
   /** F-07: نتيجة ترقية قيد جدول منع التكرار (لا تُسقط الإقلاع عند الفشل). */
   private idemUpgrade: { ok: boolean; applied: boolean; skippedDuplicate: boolean; error: string | null } = { ok: true, applied: false, skippedDuplicate: false, error: null };
@@ -813,6 +822,8 @@ class PostgresStorageAdapter implements StorageAdapter {
   async init(): Promise<void> {
     // pool جديد لكل محاولة: بعد خطأ اتصال (خصوصاً استيقاظ Neon من النوم) قد
     // يبقى الـpool السابق في حالة "مسمّمة"، فنعيد البناء بدل إعادة استخدامه.
+    const initStartedAt = Date.now();
+    let connectAttemptsTotal = 0;
     const mode = pgTlsVerifyMode();
     let verifyTls = mode !== 'off';
     const connectOnce = async (): Promise<void> => {
@@ -851,6 +862,7 @@ class PostgresStorageAdapter implements StorageAdapter {
     };
 
     let result = await runPgStartupWithRetry(connectOnce);
+    connectAttemptsTotal += result.attempts;
     const usesSsl = !/sslmode=disable/i.test(this.connectionString);
     if (!result.ok && mode === 'auto' && verifyTls && isTlsCertError(result.error)) {
       const code = String((result.error as any)?.code || 'TLS_CERT_ERROR').slice(0, 60);
@@ -858,6 +870,7 @@ class PostgresStorageAdapter implements StorageAdapter {
       this.tlsStatus = { mode, result: 'fallback_unverified', errorCode: code };
       verifyTls = false;
       result = await runPgStartupWithRetry(connectOnce);
+      connectAttemptsTotal += result.attempts;
     } else if (result.ok && usesSsl) {
       this.tlsStatus = { mode, result: verifyTls ? 'verified' : 'off', errorCode: null };
       console.log(`[storage] tls verify=${verifyTls ? 'ok' : 'off'} mode=${mode}`);
@@ -866,7 +879,22 @@ class PostgresStorageAdapter implements StorageAdapter {
       this.healthy = false;
       const error: any = result.error;
       this.detail = `database_unavailable:${String(error?.code || error?.name || "error").slice(0, 40)}`;
+      // تشخيص كامل منقّى: الرمز وحده (53000) لا يقول إن كان السبب حصة/تخزيناً/شبكة.
+      this.lastInitFailure = bootFailureReport({
+        error,
+        routine: "storage_init",
+        connectionString: this.connectionString,
+        connectAttempts: connectAttemptsTotal,
+        attemptAt: new Date(initStartedAt).toISOString(),
+        durationMs: Date.now() - initStartedAt,
+      });
+    } else {
+      this.lastInitFailure = null;
     }
+  }
+
+  initFailure(): BootFailureReport | null {
+    return this.lastInitFailure;
   }
 
   readSync<T>(_key: string): T | null {

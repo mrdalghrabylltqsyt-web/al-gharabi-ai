@@ -23,7 +23,21 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 222 مجموعة · `final-audit` = 1974 فحصاً.
+**الأعداد الحالية:** `npm test` = 224 مجموعة · `final-audit` = 1978 فحصاً.
+
+**الإقلاع الآمن عند تعذّر القاعدة (2026-12-20، `engine/storage/bootRecovery.ts`):** لم يعد تعذّر تحميل
+الحالة من Postgres يُسقط العملية. الخادم يقلع في **وضع صيانة آمن**: `/healthz`=200 مع `mode=maintenance`
+(Render لا يعيد تشغيله)، `/api/health`=503 بالسبب المنقّى، `/api/maintenance/status` للمالك بلا مصادقة،
+والواجهة بلافتة «قاعدة البيانات غير متاحة». البوابة (`isMaintenanceAllowedRequest`) ترفض كل `/api/*` آخر
+بـ503 `MAINTENANCE_MODE` قبل أي معالجة: **لا كتابة، لا مؤقتات، لا مراقبين، لا أتمتة، لا نشر، ولا تنفيذ
+خارجي**. يعيد الاتصال دورياً بتراجع أسّي (15ث→5د، `GHARABI_BOOT_RETRY_*`) وينتقل للتشغيل الكامل في نفس
+العملية فقط بعد نجاح الاتصال **وسلامة حالة موجودة** (`requireExisting:true`)، ثم يشغّل الخدمات مرة واحدة.
+**ممنوع** تحميل حالة فارغة/افتراضية والكتابة بها فوق حالة قائمة؛ غياب الحالة أو تلفها بعد العودة يُبقي
+الصيانة. الملف المحلي المعطوب ما زال فشلاً قاتلاً (لم يُضعف). التشخيص الكامل (code/message/detail/hint/
+severity/routine/host بلا كلمة مرور/المدة/المحاولات) يُكتب سطراً واحداً `[boot] maintenance_mode` بلا رابط
+اتصال. أداة المالك `tools/db-probe.mjs` (قراءة فقط، لا تطبع الرابط) والدليل `docs/ops/RECOVERY_RUNBOOK.md`.
+اختبارات: `test:boot-recovery` (منطق)، `test:safe-boot` (dist بقاعدة غير متاحة)، و`test:safe-boot-recovery-db`
+(Postgres حقيقي عبر `tools/local-verification/verify-recovery.mjs`؛ يتخطى بلا `GHARABI_TEST_DATABASE_URL`).
 
 **مراجعة المرحلة 0/0-ب (2026-12-19، فرع `phase-0-diagnostics-and-damage-stop`):**
 - **فصل الحياة عن الجاهزية:** `/healthz` = liveness (200 دائماً بلا قراءة تخزين)، و`/api/health` = readiness (503 عند فشل الحفظ/الخزن مع `failStreak` و`lastSuccessfulPersistAt` و`attempted/succeeded/failed`). Render `healthCheckPath` وDocker HEALTHCHECK وkeep-alive وdeploy-drift كلها على `/healthz`. اختبار `test:health-liveness` يشغّل خادماً بمجلد حالة غير قابل للكتابة ويثبت أن `/healthz` بقي 200 بينما `/api/health` صار 503.
@@ -257,7 +271,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1974 فحصاً)
+npm run final-audit    # node final-audit.mjs (1978 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
