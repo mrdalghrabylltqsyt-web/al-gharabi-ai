@@ -701,7 +701,7 @@ import {
   type StorageAdapter,
   type StorageStatus,
 } from "./engine/storage/adapter";
-import { buildStateExportSnapshot } from "./engine/storage/stateExport";
+import { STATE_EXPORT_MAX_BYTES, estimateStateExportBytes, streamStateExport } from "./engine/storage/stateExport";
 import { evaluateExternalOperationGate, type ExternalOperationMode } from "./engine/ops/failClosedPolicy";
 import {
   accrueRenderUptime,
@@ -15054,7 +15054,7 @@ app.get("/api/system/backups", requireOwner, (_req, res) => {
  * مضغوطة gzip، بعد تنقية كل سرّ/توكن/كلمة مرور/معرّف جلسة. لا تُكتب أي حالة
  * ولا تُستدعى أي قراءة من القاعدة؛ المصدر هو الذاكرة وحدها.
  */
-app.get("/api/owner/state-export", requireOwner, (_req, res) => {
+app.get("/api/owner/state-export", requireOwner, async (_req, res) => {
   try {
     const state = buildPersistedState();
     const storage = storageStatus();
@@ -15072,7 +15072,7 @@ app.get("/api/owner/state-export", requireOwner, (_req, res) => {
       publishRecords: Array.isArray(w.publishRecords) ? w.publishRecords.length : 0,
       publishAttempts: Array.isArray(w.publishAttempts) ? w.publishAttempts.length : 0,
     };
-    const payload = buildStateExportSnapshot(state, {
+    const meta = {
       generatedAt: new Date().toISOString(),
       persist: {
         requested: persistStats.requested,
@@ -15094,16 +15094,33 @@ app.get("/api/owner/state-export", requireOwner, (_req, res) => {
         write,
       },
       counts,
-    });
-    const body = zlib.gzipSync(Buffer.from(JSON.stringify(payload), "utf8"), { level: 9 });
+    };
+    // سقف قبل البثّ: لا نبني نصاً كاملاً ولا نستهلك ذاكرة غير محدودة.
+    const estimatedBytes = estimateStateExportBytes(state, meta);
+    if (estimatedBytes > STATE_EXPORT_MAX_BYTES) {
+      return res.status(413).json({
+        success: false,
+        code: "STATE_EXPORT_TOO_LARGE",
+        error: "حجم الحالة أكبر من سقف التصدير الآمن؛ لم يُبنَ أي نص كامل في الذاكرة.",
+        guidance: "استخدم /api/system/export أو نسخة DR، أو صدّر بعد ضغط/تقليم السجلات. السقف الحالي 32MB غير مضغوط.",
+        estimatedBytes,
+        limitBytes: STATE_EXPORT_MAX_BYTES,
+        counts,
+      });
+    }
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     res.setHeader("Content-Type", "application/gzip");
     res.setHeader("Content-Disposition", `attachment; filename="gharabi-state-${stamp}.json.gz"`);
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Gharabi-Export-Redacted", "true");
-    res.status(200).send(body);
+    res.setHeader("X-Gharabi-Export-Estimated-Bytes", String(estimatedBytes));
+    await streamStateExport(res, state, meta);
   } catch (error: any) {
+    if (res.headersSent) {
+      try { res.destroy(); } catch { /* العميل انقطع */ }
+      return;
+    }
     res.status(500).json({
       success: false,
       code: "STATE_EXPORT_FAILED",

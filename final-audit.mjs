@@ -5040,11 +5040,13 @@ add('watcher-advisory-not-authority',
     '/healthz liveness منفصل: 200 دائماً بلا قراءة تخزين، ويعتمده Render/Docker/keep-alive');
   add('state-export-route',
     server.includes('app.get("/api/owner/state-export"') &&
-    server.includes('buildStateExportSnapshot') &&
+    server.includes('streamStateExport') &&
+    server.includes('STATE_EXPORT_TOO_LARGE') &&
+    read('engine/storage/stateExport.ts').includes('STATE_EXPORT_MAX_BYTES') &&
     read('engine/storage/stateExport.ts').includes('EXPORT_REDACTED') &&
     read('engine/storage/stateExport.ts').includes('revokedSessions') &&
     fs.existsSync(path.join(root, 'engine/tests/state.export.test.ts')),
-    'تصدير الحالة الطارئ للمالك فقط مع تنقية الأسرار/التوكنات/الجلسات واختبار');
+    'تصدير الحالة الطارئ للمالك فقط: بثّ gzip + سقف 413 + تنقية الأسرار/التوكنات/الجلسات واختبار');
   add('fail-closed-policy-module',
     fs.existsSync(path.join(root, 'engine/ops/failClosedPolicy.ts')) &&
     read('engine/ops/failClosedPolicy.ts').includes('automatic_persist_failing') &&

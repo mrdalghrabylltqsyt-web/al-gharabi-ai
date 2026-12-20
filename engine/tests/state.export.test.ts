@@ -3,7 +3,9 @@
  * جلسة صالح. الحقول التقنية (الحالة/العدّادات/البريد/الدور) تبقى للتشخيص.
  */
 
-import { EXPORT_REDACTED, buildStateExportSnapshot, sanitizeStateForExport } from '../storage/stateExport';
+import { Writable } from 'node:stream';
+import { gunzipSync } from 'node:zlib';
+import { EXPORT_REDACTED, STATE_EXPORT_MAX_BYTES, buildStateExportSnapshot, estimateStateExportBytes, sanitizeStateForExport, streamStateExport } from '../storage/stateExport';
 
 let passed = 0;
 const failures: string[] = [];
@@ -63,16 +65,34 @@ check('منصة الاتصال تبقى', clean.platformConnections[0].platform 
 check('انتهاء الجلسة يبقى', typeof clean.revokedSessions[0].exp === 'number');
 
 console.log('\n▸ 3) لقطة التصدير تحمل بيانات وصفية');
-const snapshot = buildStateExportSnapshot(state, {
+const meta = {
   generatedAt: '2026-12-19T00:00:00.000Z',
   persist: { failStreak: 0 },
   storage: { backend: 'postgres', healthy: true },
   counts: { users: 1 },
-});
+};
+const snapshot = buildStateExportSnapshot(state, meta);
 check('المصدر in-memory', snapshot.source === 'in-memory');
 check('الطابع الزمني محفوظ', snapshot.generatedAt === '2026-12-19T00:00:00.000Z');
 check('حالة الحفظ محفوظة', (snapshot.persist as any).failStreak === 0);
 check('لا canary في اللقطة', !contains(snapshot, 'CANARY'));
+
+console.log('\n▸ 4) البثّ وسقف الحجم');
+check('السقف 32MB', STATE_EXPORT_MAX_BYTES === 32 * 1024 * 1024, String(STATE_EXPORT_MAX_BYTES));
+const estimated = estimateStateExportBytes(state, meta);
+check('تقدير الحجم موجب', estimated > 0, String(estimated));
+check('تقدير الحالة الصغيرة تحت السقف', estimated < STATE_EXPORT_MAX_BYTES, String(estimated));
+const tooLarge = estimateStateExportBytes({ payload: 'x'.repeat(STATE_EXPORT_MAX_BYTES + 1) }, meta);
+check('الحالة الأكبر من السقف تُقدَّر فوقه', tooLarge > STATE_EXPORT_MAX_BYTES, String(tooLarge));
+const chunks: Buffer[] = [];
+const sink = new Writable({
+  write(chunk, _encoding, callback) { chunks.push(Buffer.from(chunk)); callback(); },
+});
+await streamStateExport(sink, state, meta);
+const streamed = JSON.parse(gunzipSync(Buffer.concat(chunks)).toString('utf8'));
+check('البثّ ينتج JSON صالحاً', streamed?.source === 'in-memory' && streamed?.state?.workspace?.products?.[0]?.name === 'منتج آمن');
+check('البثّ لا يحمل canary', !contains(streamed, 'CANARY'));
+check('البثّ يحمل [REDACTED]', contains(streamed, EXPORT_REDACTED));
 
 console.log(`\n=== state export redaction: ${passed} passed, ${failures.length} failed ===`);
 if (failures.length) {
