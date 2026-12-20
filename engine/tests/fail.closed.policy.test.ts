@@ -7,6 +7,7 @@
  */
 
 import { evaluateExternalOperationGate } from '../ops/failClosedPolicy';
+import { withTimeout } from '../ops/siteEngineer';
 
 let passed = 0;
 const failures: string[] = [];
@@ -38,6 +39,21 @@ check('تلقائي + حفظ سليم => allow',
   evaluateExternalOperationGate({ storageReady: true, storageHealthy: true, failStreak: 0, mode: 'automatic' }).decision === 'allow');
 check('يدوي + حفظ سليم => allow',
   evaluateExternalOperationGate({ storageReady: true, storageHealthy: true, failStreak: 0, mode: 'owner_manual' }).decision === 'allow');
+
+console.log('\n▸ 5) مهلة تثبيت الحالة اليدوية');
+const t0 = Date.now();
+let timedOut = false;
+const keepAlive = setTimeout(() => {}, 300);
+try {
+  await withTimeout(new Promise<never>(() => {}), 40, 'manual_persist');
+} catch {
+  timedOut = true;
+} finally {
+  clearTimeout(keepAlive);
+}
+check('withTimeout يرمي بعد المهلة', timedOut && Date.now() - t0 >= 30, `${Date.now() - t0}ms`);
+const resolved = await withTimeout(Promise.resolve(7), 1000, 'manual_persist');
+check('withTimeout لا يقطع النجاح السريع', resolved === 7);
 
 console.log(`\n=== fail-closed policy: ${passed} passed, ${failures.length} failed ===`);
 if (failures.length) {

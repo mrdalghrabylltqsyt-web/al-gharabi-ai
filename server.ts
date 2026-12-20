@@ -1348,6 +1348,9 @@ const idempotencyGuard: IdempotencyGuard = createIdempotencyGuard({
  * تثبيت الحجز، يُمنع التنفيذ (503) ولا يُرسَل أي نداء. الحظر 409 فقط عند حجز
  * قائم/مكتمل. لا يُفسَّر `backend_unavailable` كإذن بالتنفيذ أبداً.
  */
+/** سقف انتظار تثبيت الحالة قبل الإجراء اليدوي. يمنع طلباً معلّقاً بلا نهاية. */
+const MANUAL_PERSIST_TIMEOUT_MS = 50_000;
+
 async function beginExternalOperation(input: {
   platform: string;
   operation: IdempotencyOperation;
@@ -1394,8 +1397,9 @@ async function beginExternalOperation(input: {
   // فاشل بلا إثبات كتابة، لأن سجل الموافقة/الرد قد يضيع بعد restart.
   if (gate.decision === "retry_persist_then_allow") {
     try {
-      await persistCriticalNowStrict();
+      await withTimeout(persistCriticalNowStrict(), MANUAL_PERSIST_TIMEOUT_MS, "manual_persist");
     } catch (error: any) {
+      const timedOut = String(error?.message || "").includes("انتهت مهلة");
       return {
         key,
         blocked: {
@@ -1403,9 +1407,12 @@ async function beginExternalOperation(input: {
           body: {
             success: false,
             code: "STORAGE_WRITE_UNAVAILABLE",
-            reason: "manual_persist_failed",
-            error: "تعذّر تثبيت الحالة كتابةً قبل الإجراء اليدوي؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.",
+            reason: timedOut ? "manual_persist_timeout" : "manual_persist_failed",
+            error: timedOut
+              ? `تجاوز تثبيت الحالة ${Math.round(MANUAL_PERSIST_TIMEOUT_MS / 1000)} ثانية؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.`
+              : "تعذّر تثبيت الحالة كتابةً قبل الإجراء اليدوي؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.",
             mode,
+            timeoutMs: MANUAL_PERSIST_TIMEOUT_MS,
             failStreak: persistStats.failStreak,
             lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
             lastPersistError: String(error?.code || error?.message || lastPersistError || "persist_failed").slice(0, 120),
