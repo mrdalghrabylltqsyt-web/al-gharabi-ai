@@ -702,6 +702,7 @@ import {
   type StorageStatus,
 } from "./engine/storage/adapter";
 import { STATE_EXPORT_MAX_BYTES, estimateStateExportBytes, streamStateExport } from "./engine/storage/stateExport";
+import { sanitizeDiagnosticText } from "./engine/storage/errorDiagnostics";
 import {
   SafeBootRecovery,
   bootFailureReport,
@@ -23024,6 +23025,55 @@ app.get("/api/maintenance/status", (_req, res) => {
     commit: DEFECT_VERSION,
     timestamp: new Date().toISOString(),
     uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
+/**
+ * تشخيص المالك في الصيانة — قراءة فقط، بلا أي لمس للحالة أو القاعدة.
+ * السبب: مسارات المالك العادية تعتمد على الحالة المحمّلة (المستخدمون/الإبطال)
+ * وقد تكتب، فلا تُفتح أثناء تعذّر القاعدة. هذا المسار يعيد حقائق العملية
+ * والاتصال المنقّاة فقط، بمصادقة جلسة المالك الموقّعة.
+ */
+app.get("/api/maintenance/diagnostics", requireOwner, (_req, res) => {
+  const snap = maintenanceSnapshot();
+  const memory = process.memoryUsage();
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.status(200).json({
+    success: true,
+    readOnly: true,
+    mode: snap.mode,
+    active: snap.active,
+    note: "تشخيص للقراءة فقط: لا يقرأ الحالة ولا يكتب في أي مخزن ولا يشغّل أي تنفيذ خارجي.",
+    storage: {
+      backend: storageAdapter.backend,
+      ready: Boolean(storageReady),
+      initError: sanitizeDiagnosticText(storageInitError, 200),
+      initDurationMs: storageInitDurationMs || null,
+    },
+    target: snap.lastFailure?.target || describeDatabaseTarget(process.env.DATABASE_URL),
+    retry: {
+      attempts: snap.attempts,
+      lastAttemptAt: snap.lastAttemptAt,
+      nextRetryAt: snap.nextRetryAt,
+      recoveredAt: snap.recoveredAt,
+    },
+    failure: snap.lastFailure,
+    runtime: {
+      node: process.version,
+      version: PROJECT_VERSION,
+      commit: DEFECT_VERSION,
+      uptimeSeconds: Math.round(process.uptime()),
+      rssBytes: memory.rss,
+      heapUsedBytes: memory.heapUsed,
+    },
+    config: {
+      databaseConfigured: Boolean(process.env.DATABASE_URL),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      ownerEmailConfigured: Boolean(OWNER_EMAIL),
+      sessionSecretSource: SESSION_SECRET_SOURCE,
+    },
+    timestamp: new Date().toISOString(),
   });
 });
 

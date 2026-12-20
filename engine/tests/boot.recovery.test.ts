@@ -65,6 +65,8 @@ const SECRET_URL = ['postgres', 'ql://', 'gharabi_user', ':', 'SuperSecretPassw0
   check('healthz مسموح', isMaintenanceAllowedRequest('GET', '/healthz'));
   check('api/health مسموح', isMaintenanceAllowedRequest('GET', '/api/health'));
   check('maintenance/status مسموح', isMaintenanceAllowedRequest('GET', '/api/maintenance/status'));
+  check('maintenance/diagnostics مسموح (تشخيص مالك للقراءة)', isMaintenanceAllowedRequest('GET', '/api/maintenance/diagnostics'));
+  check('maintenance/diagnostics كتابة ممنوعة', !isMaintenanceAllowedRequest('POST', '/api/maintenance/diagnostics'));
   check('healthz بشرطة زائدة مسموح', isMaintenanceAllowedRequest('GET', '/api/health/'));
   check('الواجهة GET مسموحة', isMaintenanceAllowedRequest('GET', '/'));
   check('ملفات الواجهة GET مسموحة', isMaintenanceAllowedRequest('GET', '/assets/index-abc.js'));

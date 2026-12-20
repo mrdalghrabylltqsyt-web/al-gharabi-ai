@@ -15,6 +15,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import crypto from 'node:crypto';
+import { signSession } from '../auth/sessions';
 import { buildServerTestEnv } from './helpers/serverTestEnv';
 import { reserveFreePort } from './helpers/freePort';
 
@@ -125,7 +127,22 @@ async function main(): Promise<void> {
     check('(ب) GET /api مرفوض 503 (لا قراءة حالة فارغة)', getApi.status === 503, String(getApi.status));
 
     const ownerRead = await fetch(`${base}/api/owner/storage-diagnostics`);
-    check('(ب) مسار المالك مرفوض 503 في الصيانة', ownerRead.status === 503, String(ownerRead.status));
+    check('(ب) مسار المالك العادي مرفوض 503 في الصيانة', ownerRead.status === 503, String(ownerRead.status));
+
+    // ── تشخيص المالك للقراءة فقط: يحتاج جلسة مالك موقّعة، ولا يكتب شيئاً ──
+    const diagNoAuth = await fetch(`${base}/api/maintenance/diagnostics`);
+    check('تشخيص المالك بلا جلسة = 401', diagNoAuth.status === 401, String(diagNoAuth.status));
+    const secret = crypto.createHash('sha256').update(`gharabi-session:${SECRET}`).digest();
+    const ownerToken = signSession({ uid: 'owner', iat: Date.now(), exp: Date.now() + 3_600_000, sid: crypto.randomUUID() }, secret);
+    const diagRes = await fetch(`${base}/api/maintenance/diagnostics`, { headers: { authorization: `Bearer ${ownerToken}` } });
+    const diagText = await diagRes.text();
+    let diag: any = null;
+    try { diag = JSON.parse(diagText); } catch { /* يُفحص أدناه */ }
+    check('تشخيص المالك بجلسة صالحة = 200', diagRes.status === 200, `${diagRes.status} ${diagText.slice(0, 200)}`);
+    check('تشخيص المالك readOnly=true', diag?.readOnly === true, String(diag?.readOnly));
+    check('تشخيص المالك mode=maintenance', diag?.mode === 'maintenance', String(diag?.mode));
+    check('تشخيص المالك يعرض المضيف بلا كلمة مرور', diag?.target?.host === '127.0.0.1' && !JSON.stringify(diag).includes(FAKE_DB_PASSWORD), JSON.stringify(diag?.target));
+    check('تشخيص المالك بلا رابط اتصال', !/postgres(ql)?:\/\//i.test(diagText), diagText.slice(0, 200));
 
     // ── الواجهة تبقى متاحة مع اللافتة ──
     const ui = await fetch(`${base}/`);

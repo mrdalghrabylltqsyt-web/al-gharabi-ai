@@ -149,14 +149,16 @@ export function nextRetryDelayMs(attempt: number, options: BackoffOptions = {}):
 
 /**
  * ما المسموح في وضع الصيانة؟ liveness، الجاهزية (503)، حالة الصيانة العامة
- * المنقّاة، وملفات الواجهة (GET). كل ما عدا ذلك — خصوصاً كل POST/PUT/PATCH/DELETE
- * وتحت /api — مرفوض قبل أي معالجة.
+ * المنقّاة، تشخيص المالك للقراءة فقط (بمصادقة المالك)، وملفات الواجهة (GET).
+ * كل ما عدا ذلك — خصوصاً كل POST/PUT/PATCH/DELETE وتحت /api — مرفوض قبل أي معالجة.
  */
 export function isMaintenanceAllowedRequest(method: string, requestPath: string): boolean {
   const m = String(method || "GET").toUpperCase();
   if (m === "OPTIONS") return true;
   const path = String(requestPath || "").split("?")[0].replace(/\/+$/, "") || "/";
-  if (path === "/healthz" || path === "/api/health" || path === "/api/maintenance/status") return true;
+  if (path === "/healthz" || path === "/api/health" || path === "/api/maintenance/status" || path === "/api/maintenance/diagnostics") {
+    return m === "GET" || m === "HEAD";
+  }
   const underApi = path === "/api" || path.startsWith("/api/");
   if (!underApi) return m === "GET" || m === "HEAD";
   return false;
