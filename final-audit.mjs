@@ -4608,6 +4608,14 @@ add('watcher-advisory-not-authority',
     ccSrc.includes('onClick={() => goto(platformDestination(p.platform))}') && ccSrc.includes('min-h-[44px]') &&
     ccSrc.includes('aria-label={`ربط منصة'),
     'صفوف «يحتاج إجراءً» أزرار حقيقية (button) بهدف لمس ≥44px وaria-label ووجهة المنصة نفسها');
+  const focusSrc = read('src/components/common/featureSearch.ts');
+  add('ui-focus-feature-rescrolls-after-reflow',
+    focusSrc.includes('export function targetNeedsScroll') &&
+    focusSrc.includes('export function scheduleReflowRescroll') &&
+    focusSrc.includes('new ResizeObserver') &&
+    focusSrc.includes('activeReflowStop?.()') &&
+    focusSrc.includes('windowMs: 3000'),
+    'هدف البحث يعيد التمرير بعد استقرار تخطيط البطاقات (ResizeObserver) مع سقف زمني — لا حلقة');
   add('ui-dashboard-kpi-cards-navigate',
     dashSrc.includes("setActiveTab('social')") && dashSrc.includes("setActiveTab('customers')") &&
     dashSrc.includes("setActiveTab('database')") && dashSrc.includes("setActiveTab('calendar')") &&
