@@ -1,7 +1,7 @@
 /**
  * اختبار انضباط الدوام والتحكّم (regression) لأربعة شروط ملزمة:
  *  - إبطال جلسات المعاينة عند تغيير GHARABI_PREVIEW_TOKEN (بلا تدوير SESSION_SECRET).
- *  - فشل الإقلاع بوضوح عند تعذّر تحميل الحالة من Postgres (لا رجوع لملف ولا خدمة).
+ *  - عند تعذّر Postgres: إقلاع في وضع صيانة آمن (لا انهيار، لا خدمة جاهزة، لا رجوع لملف).
  *  - تفريغ طابور الكتابة عند SIGTERM خلال مهلة ≤ 10 ثوانٍ وبخروج نظيف.
  *  - منع إعادة استخدام رمز OTP داخل نافذته، ويبقى المنع بعد إعادة التشغيل.
  *
@@ -29,7 +29,7 @@ const serverEntry = join(REPO_ROOT, 'server.ts');
 
 interface AppHandle { proc: ChildProcess; log: () => string }
 
-function startApp(port: number, cwd: string, extra: Record<string, string | undefined>): AppHandle {
+function startApp(port: number, cwd: string, extra: Record<string, string | undefined>, options: { detached?: boolean } = {}): AppHandle {
   let log = '';
   const env: Record<string, string> = { ...(process.env as Record<string, string>) };
   delete env.DATABASE_URL;
@@ -45,7 +45,7 @@ function startApp(port: number, cwd: string, extra: Record<string, string | unde
     if (v === undefined) delete env[k];
     else env[k] = v;
   }
-  const proc = spawn(process.execPath, [tsxCli, serverEntry], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const proc = spawn(process.execPath, [tsxCli, serverEntry], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: options.detached === true });
   proc.stdout?.on('data', (d) => (log += String(d)));
   proc.stderr?.on('data', (d) => (log += String(d)));
   return { proc, log: () => log };
@@ -75,6 +75,17 @@ function waitForExit(proc: ChildProcess, timeoutMs = 15_000): Promise<{ code: nu
 async function shutdown(handle: AppHandle): Promise<{ code: number | null; ms: number }> {
   handle.proc.kill('SIGTERM');
   return waitForExit(handle.proc, 12_000);
+}
+
+/** يقتل شجرة العملية كاملة (tsx قد يُنشئ عملية ابن للخادم) فلا يبقى مقبض مفتوح. */
+function killTree(handle: AppHandle): void {
+  const pid = handle.proc.pid;
+  try {
+    if (pid) process.kill(-pid, 'SIGKILL');
+    else handle.proc.kill('SIGKILL');
+  } catch {
+    try { handle.proc.kill('SIGKILL'); } catch { /* تجاهل */ }
+  }
 }
 
 const OWNER_EMAIL = 'owner-control-test@example.invalid';
@@ -215,7 +226,7 @@ async function run(): Promise<void> {
     app = null;
   }
 
-  // ============ 4) DATABASE_URL غير متاح => فشل إقلاع صريح بلا خدمة ولا رجوع ============
+  // ============ 4) DATABASE_URL غير متاح => صيانة آمنة بلا خدمة جاهزة ولا رجوع لملف ============
   try {
     // منفذ مغلق على المضيف المحلي: الرفض فوري (ECONNREFUSED) بعد محاولات محدودة.
     const badDbDir = mkdtempSync(join(tmpdir(), 'gharabi-baddb-'));
@@ -225,20 +236,34 @@ async function run(): Promise<void> {
       OWNER_EMAIL,
       SESSION_SECRET: SECRET,
       DATABASE_URL: 'postgresql://u:p@127.0.0.1:1/gharabi?sslmode=disable',
-    });
-    const badExit = await waitForExit(badApp.proc, 60_000);
-    check('★ تعذّر Postgres يُفشل الإقلاع برمز غير صفري', badExit.code !== 0 && badExit.code !== null, `code=${badExit.code}`);
-    let servedHealth = false;
-    try { servedHealth = (await fetch(`${badBase}/api/health`)).ok; } catch { servedHealth = false; }
-    check('★ الخادم لم يخدم أي طلب بصحة زائفة', servedHealth === false);
+      GHARABI_BOOT_RETRY_BASE_MS: '600000',
+      GHARABI_BOOT_RETRY_CAP_MS: '600000',
+    }, { detached: true });
+    // القاعدة غير متاحة ⇒ العملية تبقى حيّة في وضع الصيانة (لا انهيار ولا حلقة إعادة تشغيل).
+    let hz: any = null;
+    const up = await (async () => {
+      const deadline = Date.now() + 60_000;
+      while (Date.now() < deadline) {
+        try {
+          const res = await fetch(`${badBase}/healthz`);
+          if (res.status === 200) { hz = await res.json(); return true; }
+        } catch { /* لم يقلع بعد */ }
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      return false;
+    })();
+    check('★ تعذّر Postgres لا يُسقط الإقلاع', up && badApp.proc.exitCode === null, `exit=${badApp.proc.exitCode}`);
+    check('★ /healthz=200 mode=maintenance', hz?.mode === 'maintenance', String(hz?.mode));
+    const badHealth = await fetch(`${badBase}/api/health`);
+    check('★ /api/health=503 (لا صحة زائفة)', badHealth.status === 503, String(badHealth.status));
     let badFileCreated = false;
     try { badFileCreated = existsSync(join(badDbDir, '.gharabi-state.json')); } catch { badFileCreated = false; }
     check('★ لا رجوع لملف حالة محلي بديل', badFileCreated === false);
-    check('رسالة الفشل صريحة ولا تسرّب نص الاتصال', /Postgres/.test(badApp.log()) && !badApp.log().includes('postgresql://'));
-    badApp.proc.kill('SIGKILL');
+    check('رسالة الصيانة صريحة ولا تسرّب نص الاتصال', /maintenance_mode/.test(badApp.log()) && !badApp.log().includes('postgresql://'));
+    killTree(badApp);
     rmSync(badDbDir, { recursive: true, force: true });
   } catch (error: any) {
-    check('اختبار فشل الإقلاع لم ينهار', false, String(error?.message || error).slice(0, 200));
+    check('اختبار صيانة تعذّر الإقلاع لم ينهار', false, String(error?.message || error).slice(0, 200));
   }
 
   rmSync(dir, { recursive: true, force: true });
