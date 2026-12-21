@@ -8483,10 +8483,11 @@ let lastStateWriteAt = 0;
 async function writeWatcherStateCoalesced(key: string, value: unknown, force = false, volatilePaths?: readonly string[]): Promise<void> {
   const d = decideCoalescedWrite(watcherWriteMemos.get(key), value, Date.now(), { force, volatilePaths });
   if (!d.write) { watcherWriteStats.coalesced += 1; return; }
-  // غير الحرِج: حالات المراقبين الثلاث تُؤجَّل إلى flush المركزي (كل 15 د) بدل كل
-  // دورة (5 د) فلا تكسر خمول Neon. force (الإغلاق) يتجاوز التأجيل ويكتب فوراً.
+  // التأجيل للدفترية فقط (`max_delay`): التغيّر الحقيقي (تعليق/رسالة مُعالَجة ⇒
+  // سجل منع التكرار) يُكتب فوراً فلا تُفقد الذاكرة عند إعادة تشغيل مفاجئة قبل flush.
+  // force (الإغلاق) يتجاوز التأجيل أيضاً.
   const isWatcherState = key === WATCHER_STATE_KEY || key === META_POLLING_STATE_KEY || key === TELEGRAM_POLLING_STATE_KEY;
-  if (!force && periodicFlushStarted && isWatcherState) {
+  if (!force && periodicFlushStarted && isWatcherState && d.reason === 'max_delay') {
     watcherStateFlushQueue.enqueue(key, value);
     watcherWriteMemos.set(key, d.memo);
     watcherWriteStats.deferred += 1;

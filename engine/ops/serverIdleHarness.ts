@@ -209,7 +209,9 @@ export function runIdleSimulation(opts: IdleSimOptions): IdleSimResult {
     const d = decideCoalescedWrite(w.memo, w.state, now, { volatilePaths: WATCHER_VOLATILE_PATHS });
     if (!d.write) return;
     w.memo = d.memo;
-    if (mode === 'legacy') store.write(w.key, w.state, w.id + '.state');
+    // الإصلاح: التغيّر الحقيقي (`changed`/`first` = سجل منع التكرار) فوري؛
+    // الدفترية (`max_delay`) فقط تُؤجَّل إلى flush المركزي.
+    if (mode === 'legacy' || d.reason === 'changed' || d.reason === 'first') store.write(w.key, w.state, w.id + '.state');
     else { pendingStates.set(w.key, w.state); opts.flush?.markDirty('states'); }
   };
 
