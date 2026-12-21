@@ -8,9 +8,11 @@ import { join } from 'node:path';
 import {
   evaluateNeonBudget,
   neonBudgetLimitCuHours,
+  applyNeonBudgetToPressure,
   NEON_BUDGET_DEFAULTS,
   NEON_BUDGET_THRESHOLDS,
 } from '../ops/neonBudget';
+import { resolveUsagePressure } from '../ops/usagePressure';
 import { OWNER_ALERT_KIND_LABELS_AR, defaultOwnerAlertState, enqueueOwnerAlert, ownerAlertKey, buildOwnerAlertDigest } from '../notifications/ownerAlerts';
 
 const ROOT = process.cwd();
@@ -74,10 +76,53 @@ function main(): void {
   const srv = read('server.ts');
   check('★ checkNeonBudgetAlerts موجود ويُستدعى بعد قراءة Neon', srv.includes('function checkNeonBudgetAlerts') && srv.includes('checkNeonBudgetAlerts();'));
   check('★ القرار يقرأ الحوسبة الفعلية فقط', srv.includes('computeCuHours(neonActualUsage.computeSeconds)') && srv.includes('evaluateNeonBudget('));
-  check('★ 90% يرفع deferNonCritical في currentUsagePressure', /budget\.measured && budget\.reduceNonCritical[\s\S]{0,200}deferNonCritical: true/.test(srv));
+  check(
+    '★ 90% يرفع deferNonCritical في currentUsagePressure',
+    srv.includes('applyNeonBudgetToPressure(base, neonBudgetDecision())')
+      && read('engine/ops/neonBudget.ts').includes('deferNonCritical: true'),
+  );
   check('★ مسار المالك لعرض الميزانية', srv.includes('"/api/owner/neon-budget"') && srv.includes('credentialConfigured: neonUsageApiConfig().configured'));
   check('★ الحارس يعرض «غير مقاس» صراحةً', srv.includes('الحوسبة غير مقاسة') && srv.includes('unmeasured: true'));
   check('★ لم يُلمس رمز /api/health', srv.includes('freeTierUsage: freeTierUsageHealthBlock()'));
+
+  group('7) الميزانية الحقيقية 66 CU-ساعة مع 110.58 مستهلكة');
+  const over = evaluateNeonBudget({ computeCuHours: 110.58, limitCuHours: LIMIT });
+  check('★ 110.58/66 = 167.5%', over.usedPercent === 167.5 && over.measured === true, String(over.usedPercent));
+  check('★ المستوى reduce', over.level === 'reduce' && over.reduceNonCritical === true, over.level);
+  check('★ تنبيهات 60 و80 و90 كلها مستحقة', over.alertsToFire.join(',') === '60,80,90', over.alertsToFire.join(','));
+
+  const baseNormal = resolveUsagePressure(
+    [{ usedPercent: 12, provider: 'gemini', period: 'day_utc' }],
+    { nowMs: Date.UTC(2026, 11, 21, 12) },
+  );
+  const applied = applyNeonBudgetToPressure(baseNormal, over);
+  check('★ ما يتوقف: deferNonCritical=true (الأعمال الثقيلة)', applied.deferNonCritical === true);
+  check('★ ما يستمر: deferIngest=false (الاستقبال/الردود)', applied.deferIngest === false);
+  check('★ لا يرفع level (لا يبطئ دورات الاستقبال)', applied.level === baseNormal.level, `${baseNormal.level}→${applied.level}`);
+  check('النص يشرح النسبة والحد', applied.note.includes('167.5%') && applied.note.includes('66 CU-ساعة'), applied.note);
+
+  const baseCritical = resolveUsagePressure([{ usedPercent: 99, provider: 'x' }], { nowMs: Date.UTC(2026, 11, 21, 12) });
+  const appliedCritical = applyNeonBudgetToPressure(baseCritical, over);
+  check('★ حتى فوق الحرِج: الاستقبال لا يُؤجَّل', appliedCritical.deferIngest === false && appliedCritical.deferNonCritical === true);
+
+  const below = evaluateNeonBudget({ computeCuHours: 20, limitCuHours: LIMIT });
+  check('تحت 90%: القرار الأساسي لا يتغيّر', applyNeonBudgetToPressure(baseNormal, below) === baseNormal);
+  check('غير مقاس: القرار الأساسي لا يتغيّر', applyNeonBudgetToPressure(baseNormal, evaluateNeonBudget({ computeCuHours: null })) === baseNormal);
+
+  group('8) رد الزبائن لا يمر بحارس ميزانية Neon');
+  const routeBody = (marker: string): string => {
+    const start = srv.indexOf(marker);
+    if (start < 0) return '';
+    const end = srv.indexOf('\napp.', start + marker.length);
+    return srv.slice(start, end > 0 ? end : start + 2500);
+  };
+  const decisionRoute = routeBody('app.post("/api/commercial/approvals/:id/decision"');
+  const bulkRoute = routeBody('app.post("/api/commercial/approvals/bulk"');
+  const webhookRoute = routeBody('app.post("/api/webhooks/:platform"');
+  check('★ قرار المالك لا يفحص ضغط الاستهلاك', decisionRoute.length > 0 && !decisionRoute.includes('currentUsagePressure'));
+  check('★ «أرسل كل الجاهز» لا يفحص ضغط الاستهلاك', bulkRoute.length > 0 && !bulkRoute.includes('currentUsagePressure'));
+  check('★ webhook الوارد لا يفحص ضغط الاستهلاك', webhookRoute.length > 0 && !webhookRoute.includes('currentUsagePressure'));
+  check('★ currentUsagePressure يستخدم الدالة الصرفة', /function currentUsagePressure\(\): UsagePressureDecision \{[\s\S]{0,400}applyNeonBudgetToPressure\(base, neonBudgetDecision\(\)\)/.test(srv));
 
   console.log('\n' + '='.repeat(60));
   if (failures.length) {

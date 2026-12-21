@@ -744,7 +744,7 @@ import {
 import { driveApiAccountingSnapshot, recordDriveApiCall, type DriveApiCallKind } from "./engine/dr/driveApiAccounting";
 import { neonUsageApiConfig, fetchNeonActualUsage, NEON_USAGE_POLL_MIN_INTERVAL_MS, computeCuHours } from "./engine/ops/neonUsage";
 import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, activeWindowSnapshot, baghdadClock, describeActiveWindow, type ActiveWindowConfig } from "./engine/ops/activeWindow";
-import { evaluateNeonBudget, neonBudgetLimitCuHours, type NeonBudgetDecision } from "./engine/ops/neonBudget";
+import { evaluateNeonBudget, neonBudgetLimitCuHours, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
 import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult } from "./engine/dr/autoBackup";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
@@ -1881,17 +1881,8 @@ function currentUsagePressure(): UsagePressureDecision {
   // حارس ميزانية Neon (90%): تقليل المهام غير الحرجة دون إيقاف الاستقبال الخفيف.
   // لا يغيّر المستوى (كي لا تُضاعف دورات الاستقبال)؛ يرفع deferNonCritical فقط.
   try {
-    const budget = neonBudgetDecision();
-    if (budget.measured && budget.reduceNonCritical) {
-      return {
-        ...base,
-        slowDown: true,
-        deferNonCritical: true,
-        note: `${base.note} · حارس ميزانية Neon: ${budget.usedPercent}% من ${budget.limitCuHours} CU-ساعة ⇒ تُقلَّص المهام غير الحرجة والاستقبال مستمر.`,
-      };
-    }
-  } catch { /* القرار الأساسي يبقى */ }
-  return base;
+    return applyNeonBudgetToPressure(base, neonBudgetDecision());
+  } catch { return base; }
 }
 
 /** مضاعف الفاصل الفعلي للدورات غير الحرجة (1 عادي، 2 عند الضغط). */

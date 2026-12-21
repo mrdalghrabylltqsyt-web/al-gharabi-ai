@@ -12,6 +12,8 @@
  * لا يمسّ أي سرّ ولا يرمي: غياب القياس أو رقم غير صالح = unmeasured.
  */
 
+import type { UsagePressureDecision } from './usagePressure';
+
 /** السعر المرجعي: 7$ شهرياً ≈ 66 CU-ساعة. قابل للضبط من البيئة. */
 export const NEON_BUDGET_DEFAULTS = Object.freeze({
   budgetUsd: 7,
@@ -117,5 +119,20 @@ export function evaluateNeonBudget(input: {
     reduceNonCritical,
     alertsToFire,
     note,
+  };
+}
+
+/**
+ * يدمج حارس ميزانية Neon في قرار ضغط الاستهلاك: عند 90%+ يرفع `deferNonCritical`
+ * (الأعمال الثقيلة) ويُبقي `deferIngest` كما هو (false دائماً) — فلا تتوقف قراءة
+ * التعليقات/الرسائل ولا ردود الزبائن. لا يغيّر `level` كي لا تُضاعف دورات الاستقبال.
+ */
+export function applyNeonBudgetToPressure(base: UsagePressureDecision, budget: NeonBudgetDecision): UsagePressureDecision {
+  if (!budget.measured || !budget.reduceNonCritical) return base;
+  return {
+    ...base,
+    slowDown: true,
+    deferNonCritical: true,
+    note: `${base.note} · حارس ميزانية Neon: ${budget.usedPercent}% من ${budget.limitCuHours} CU-ساعة ⇒ تُقلَّص المهام غير الحرجة والاستقبال مستمر.`,
   };
 }
