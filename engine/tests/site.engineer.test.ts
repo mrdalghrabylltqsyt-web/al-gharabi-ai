@@ -124,7 +124,7 @@ check('★ التصعيد يصل المالك + سجل تدقيق', engBlock.inc
 check('★ تقاريره تصمد بعد restart (مفتاح تخزين مستقل، بلا تغيير مخطط)', server.includes('await loadEngineerState();') && engBlock.includes('storageAdapter.write(STORAGE_KEY_ENGINEER'));
 check('★ للمالك فقط', server.includes('app.get("/api/engineer", requireOwner') && server.includes('app.post("/api/engineer/check", requireOwner') && server.includes('app.post("/api/engineer/toggle", requireOwner'));
 check('★ مهمة واحدة في كل مرة', engBlock.includes('if (engineerBusy) return;'));
-check('يبدأ بعد الإقلاع ويعمل كل دقيقة بلا منع الإغلاق', engBlock.includes('setInterval(() => { void engineerTick(); }, 60000)') && engBlock.includes('unref'));
+check('يبدأ بعد الإقلاع ويعمل كل دقيقة بلا منع الإغلاق', engBlock.includes('setInterval(() => { if (!periodicWorkAllowed()) return; void engineerTick(); }, 60000)') && engBlock.includes('unref'));
 check('★ الغرفة الحية تعرض المهندس', server.includes('engineer: (() => { try { return engineerView(!lite); }'));
 
 // 5) الواجهة: العنكبوت يتحرك إلى القسم المعطّل

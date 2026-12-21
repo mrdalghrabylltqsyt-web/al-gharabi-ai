@@ -2920,7 +2920,7 @@ add('env-vars-documented', (() => {
 const safeTimer = read('engine/social/safeTimer.ts');
 const safeTimerTest = read('engine/tests/safe.timer.test.ts');
 add('phase6-timers-safe-wrapped',
-  server.includes('safeTimerCallback(runSafeJobPreflight') &&
+  server.includes('safeTimerCallback(() => { if (!periodicWorkAllowed()) return; runSafeJobPreflight(); }') &&
   server.includes('safeTimerCallback(cleanupRuntimeState') &&
   server.includes('safeTimerCallback(() => {') &&
   server.includes('recordAuxiliaryDeferral("tiktokReconcile"') &&
@@ -3594,7 +3594,7 @@ add('watcher-advisory-not-authority',
     const wf = read(wfPath);
     const crons = [...wf.matchAll(/cron:\s*["']?([^"'\n]+)["']?/g)].map((m) => m[1].trim());
     if (crons.length === 0) return false;
-    const allExpected = crons.every((c) => c === '*/10 3-20 * * *');
+    const allExpected = crons.every((c) => c === '*/10 5-20 * * *');
     const hitsHealth = wf.includes('https://al-gharabi-ai.onrender.com/healthz');
     // منع أي جدول يغطّي كل الساعات: حقل الساعة (الثاني) = * أو 0-23.
     const anyFullDay = crons.some((c) => {
@@ -3602,7 +3602,7 @@ add('watcher-advisory-not-authority',
       return hour === '*' || hour === '0-23';
     });
     return allExpected && hitsHealth && !anyFullDay;
-  })(), 'نبضة الإيقاظ محصورة بنافذة 18 ساعة (كل جدول cron = "*/10 3-20 * * *") وتستهدف /healthz فقط، بلا أي جدول يغطّي 24 ساعة');
+  })(), 'نبضة الإيقاظ محصورة بنافذة العمل 08:00–24:00 بغداد = 05:00–21:00 UTC (كل جدول cron = "*/10 5-20 * * *") وتستهدف /healthz فقط، بلا أي جدول يغطّي 24 ساعة');
 
   // حارس انحراف النشر: خطوة إنشاء التذكرة تستخدم gh CLI بلا actions/checkout، فيجب
   // ضبط GH_REPO وإلا يفشل gh ("not a git repository") ويفشل الحارس صامتاً بلا إشعار —

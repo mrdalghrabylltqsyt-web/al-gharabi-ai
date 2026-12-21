@@ -53,6 +53,8 @@ export function buildServerTestEnv(options: BuildServerTestEnvOptions = {}): Rec
   delete env.DYNO;
   delete env.AWS_LAMBDA_FUNCTION_NAME;
   delete env.NETLIFY;
+  // الاختبارات تعمل 24/7 حتى تكون حتمية في أي ساعة UTC (نافذة العمل إنتاجية فقط).
+  if (!env.GHARABI_ACTIVE_WINDOW_ENABLED) env.GHARABI_ACTIVE_WINDOW_ENABLED = 'false';
   if (options.overrides) {
     for (const [k, v] of Object.entries(options.overrides)) {
       if (v === undefined) delete env[k];

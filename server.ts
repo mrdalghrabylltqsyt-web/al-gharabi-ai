@@ -743,6 +743,8 @@ import {
 } from "./engine/ops/cycleDeferral";
 import { driveApiAccountingSnapshot, recordDriveApiCall, type DriveApiCallKind } from "./engine/dr/driveApiAccounting";
 import { neonUsageApiConfig, fetchNeonActualUsage, NEON_USAGE_POLL_MIN_INTERVAL_MS, computeCuHours } from "./engine/ops/neonUsage";
+import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, activeWindowSnapshot, baghdadClock, describeActiveWindow, type ActiveWindowConfig } from "./engine/ops/activeWindow";
+import { evaluateNeonBudget, neonBudgetLimitCuHours, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
 import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult } from "./engine/dr/autoBackup";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
@@ -1614,6 +1616,47 @@ let usagePersistQueued = false;
 let neonActualUsage: { transferBytes: number; computeSeconds: number; fetchedAt: string; source: 'neon_api' } | null = null;
 
 // ---------------------------------------------------------------------------
+// نافذة العمل اليومية (2026-12-21): 08:00–24:00 بغداد = 05:00–21:00 UTC.
+// خارجها لا مؤقّت يلمس القاعدة أو المنصات؛ الوارد (webhooks) يُعالج ويُحفظ فوراً،
+// والكتابات المعلّقة تُفرَّغ قبل السكون. المنطق الصافي في engine/ops/activeWindow.ts.
+// ---------------------------------------------------------------------------
+const ACTIVE_WINDOW: ActiveWindowConfig = activeWindowConfig(process.env);
+let activeWindowOpen = isWithinActiveWindow(Date.now(), ACTIVE_WINDOW);
+let activeWindowBoundaryTimer: ReturnType<typeof setTimeout> | null = null;
+let activeWindowTransitionAt: string | null = null;
+/** هل يُسمح بالعمل الدوري الآن (قاعدة/منصات)؟ الوارد اليدوي لا يمرّ بهذا الحارس. */
+function periodicWorkAllowed(): boolean { return activeWindowOpen; }
+
+// حارس ميزانية Neon (7$ ≈ 66 CU-ساعة/شهر): 60%/80% تنبيه، 90% تقليل غير الحرجة.
+let neonBudgetNotified: number[] = [];
+function neonBudgetDecision(): NeonBudgetDecision {
+  const cu = neonActualUsage ? computeCuHours(neonActualUsage.computeSeconds) : null;
+  return evaluateNeonBudget({ computeCuHours: cu, limitCuHours: neonBudgetLimitCuHours(process.env), notified: neonBudgetNotified });
+}
+/** يُنبّه المالك مرة واحدة لكل عتبة (60/80/90) في الشهر عند تجاوزها فعلياً. */
+function checkNeonBudgetAlerts(): void {
+  // خارج النافذة لا تنبيه (يكتب القاعدة/يرسل). يُعاد التقييم عند الفتح من الذاكرة.
+  if (!periodicWorkAllowed()) return;
+  let decision: NeonBudgetDecision;
+  try { decision = neonBudgetDecision(); } catch { return; }
+  if (!decision.measured || !decision.alertsToFire.length) return;
+  const month = monthKeyOf(new Date().toISOString()) || '';
+  for (const threshold of decision.alertsToFire) {
+    neonBudgetNotified = [...neonBudgetNotified, threshold];
+    recordOwnerAlert({
+      key: ownerAlertKey('quota_pressure', 'neon', `cu${threshold}:${month}`),
+      kind: 'quota_pressure',
+      platform: 'neon',
+      title: threshold >= 90
+        ? `ميزانية Neon: ${decision.usedPercent}% — تقليل المهام غير الحرجة`
+        : `ميزانية Neon: ${decision.usedPercent}% من ${decision.limitCuHours} CU-ساعة`,
+      snippet: `${decision.note} (${decision.computeCuHours}/${decision.limitCuHours} CU-ساعة، ${month}).`,
+      at: new Date().toISOString(),
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // flush مركزي واحد (2026-12-21): مؤقّت واحد كل 15 دقيقة لكل الكتابات/القراءات
 // الدورية. الكتابات الحرجة (نشر/رد/قرار المالك/العتبة/تبدّل اليوم/الإغلاق) فورية.
 // الهدف: ألا تلمس القاعدة Neon أكثر من كل 15 دقيقة ⇒ تنام بعد 5 دقائق خمول.
@@ -1635,8 +1678,72 @@ function startPeriodicFlush(): void {
   periodicFlushScheduler.register({ id: "states", flush: () => { void watcherStateFlushQueue.flush(Date.now()); } });
   // حالة العقل المركزي المؤجّلة: تُكتب مع نفس flush (لا كتابة عند 90 ثانية).
   periodicFlushScheduler.register({ id: "control", flush: () => { void brainControlFlushQueue.flush(Date.now()); } });
-  periodicFlushScheduler.start();
-  console.log(`[الغرابي AI] periodic flush: one timer every ${Math.round(PERIODIC_FLUSH_INTERVAL_MS / 60000)} min (quota/life/probes/watcher-states/brain-control); critical writes stay immediate`);
+  // خارج نافذة العمل لا يبدأ المؤقّت إطلاقاً؛ تُسجَّل المصارف فقط، ويبدأ عند الفتح.
+  if (periodicWorkAllowed()) periodicFlushScheduler.start();
+  console.log(`[الغرابي AI] periodic flush: one timer every ${Math.round(PERIODIC_FLUSH_INTERVAL_MS / 60000)} min (quota/life/probes/watcher-states/brain-control); critical writes stay immediate${periodicWorkAllowed() ? '' : ' — paused outside active window'}`);
+}
+
+// ---------------------------------------------------------------------------
+// مشغّل حدود نافذة العمل: يفتح/يُغلق عند 05:00 و21:00 UTC. عند الإغلاق يجدّد
+// الرموز القريبة من الانتهاء (حتى لا ينتهي رمز قصير العمر أثناء النوم)، ثم يفرّغ
+// كل الكتابات المعلّقة، ثم يوقف المؤقّتات والمراقبين. الوارد يُعالج دائماً.
+// ---------------------------------------------------------------------------
+async function applyActiveWindowState(open: boolean, reason: string): Promise<void> {
+  const changed = open !== activeWindowOpen;
+  activeWindowOpen = open;
+  if (changed) activeWindowTransitionAt = new Date().toISOString();
+  if (open) {
+    if (changed) console.log(`[window] OPEN at ${baghdadClock(Date.now(), ACTIVE_WINDOW)} Baghdad (${reason}) — resuming periodic work`);
+    try { if (periodicFlushStarted) periodicFlushScheduler.start(); } catch { /* */ }
+    try { (app as any).drAutoBackup?.start?.(); } catch { /* */ }
+    try { (app as any).drReconciliation?.start?.(); } catch { /* */ }
+    try { startYouTubeWatcher(); } catch { /* */ }
+    try { startYouTubeQuotaRetryTimer(); } catch { /* */ }
+    try { startMetaPollingWatcher(); } catch { /* */ }
+    try { startTelegramPollingWatcher(); } catch { /* */ }
+    try { if (commercialKillSwitchEnabled()) startCommercialBrain(); } catch { /* */ }
+    try { startOwnerAlertDispatcher(); } catch { /* */ }
+    try { startBrainRuntime(); } catch { /* */ }
+    try { void refreshNeonActualUsage(); } catch { /* */ }
+    // إعادة تقييم الميزانية عند الفتح من الرقم المحفوظ (لا تنتظر دورة القراءة التالية).
+    try { checkNeonBudgetAlerts(); } catch { /* */ }
+    return;
+  }
+  if (changed) console.log(`[window] CLOSED at ${baghdadClock(Date.now(), ACTIVE_WINDOW)} Baghdad (${reason}) — renewing near-expiry tokens, flushing pending writes, then pausing periodic work`);
+  // (1) آخر جدّد للرموز قبل السكون (منصة + كتابة) — يمنع انتهاء رمز أثناء الإغلاق.
+  // عند إقلاع ليلي (reason=boot) لا نعيد الجدّد: سبق أن وقع عند الإغلاق السابق.
+  if (reason !== 'boot') { try { await runTokenKeeper('window_close'); } catch { /* */ } }
+  // (2) تفريغ كل الكتابات المعلّقة قبل السكون (حرجة كانت أو مجمّعة).
+  try { periodicFlushScheduler.flushNow('window_close'); } catch { /* */ }
+  // (3) إيقاف كل مؤقّت دوري يلمس القاعدة/المنصات.
+  try { periodicFlushScheduler.stop(); } catch { /* */ }
+  try { (app as any).drAutoBackup?.stop?.(); } catch { /* */ }
+  try { (app as any).drReconciliation?.stop?.(); } catch { /* */ }
+  try { watcherScheduler?.stop?.(); } catch { /* */ }
+  try { stopYouTubeQuotaRetryTimer(); } catch { /* */ }
+  try { metaPollingScheduler?.stop?.(); } catch { /* */ }
+  try { telegramPollingScheduler?.stop?.(); } catch { /* */ }
+  try { commercialScheduler?.stop?.(); } catch { /* */ }
+  try { stopOwnerAlertDispatcher(); } catch { /* */ }
+  try { stopBrainRuntime(); } catch { /* */ }
+}
+
+/** يسلّح مؤقّتاً واحداً للحد التالي (فتح أو إغلاق) ثم يعيد التسليح. */
+function startActiveWindowScheduler(): void {
+  if (activeWindowBoundaryTimer) return;
+  const arm = (): void => {
+    const b = nextActiveWindowBoundary(Date.now(), ACTIVE_WINDOW);
+    if (!b) return;
+    const delay = Math.max(1000, b.atMs - Date.now() + 500);
+    activeWindowBoundaryTimer = setTimeout(() => {
+      activeWindowBoundaryTimer = null;
+      void applyActiveWindowState(isWithinActiveWindow(Date.now(), ACTIVE_WINDOW), 'boundary').catch(() => { /* */ });
+      arm();
+    }, delay);
+    (activeWindowBoundaryTimer as any).unref?.();
+  };
+  arm();
+  console.log(`[window] active window ${describeActiveWindow(ACTIVE_WINDOW)} — scheduler armed (currently ${activeWindowOpen ? 'OPEN' : 'CLOSED'})`);
 }
 
 /** يقرأ تراكم الاستهلاك المحفوظ (يصمد بعد restart) — قيمة عرض لا حكم. */
@@ -1666,6 +1773,8 @@ function applyFreeTierUsageSnapshot(raw: any): void {
   if (na && typeof na === "object" && Number.isFinite(Number(na.transferBytes)) && typeof na.fetchedAt === "string") {
     neonActualUsage = { transferBytes: Math.max(0, Number(na.transferBytes)), computeSeconds: Math.max(0, Number(na.computeSeconds) || 0), fetchedAt: na.fetchedAt, source: 'neon_api' };
   }
+  // بعد استعادة القياس المحفوظ: تحقّق من عتبات الميزانية (لا كتابة، فقط تنبيه عند التجاوز).
+  checkNeonBudgetAlerts();
 }
 
 /**
@@ -1719,6 +1828,8 @@ async function refreshNeonActualUsage(): Promise<void> {
   const usage = await fetchNeonActualUsage(cfg, { fromIso, toIso });
   if (!usage) return; // fail-safe: يبقى التقدير
   neonActualUsage = { transferBytes: usage.transferBytes, computeSeconds: usage.computeSeconds, fetchedAt: toIso, source: 'neon_api' };
+  // حارس الميزانية: 60%/80% تنبيه و90% تقليل غير الحرجة — من الرقم الفعلي فقط.
+  checkNeonBudgetAlerts();
   // حفظ مؤجّل (نفس نمط مؤشرات الحصص) فلا يضيف كتابةً لكل قراءة.
   if (storageReady) {
     void storageAdapter.write(STORAGE_KEY_USAGE_INDICATORS, { ...freeTierUsageState, renderUptime: { ...renderUptimeState }, neonActual: neonActualUsage }).catch(() => { /* مؤشر عرض */ });
@@ -1766,7 +1877,21 @@ function usagePressureSignals(): { usedPercent: number | null; provider?: string
 
 /** قرار الحارس الحالي (يُحسب عند الطلب، بلا آثار جانبية). */
 function currentUsagePressure(): UsagePressureDecision {
-  return resolveUsagePressure(usagePressureSignals(), { nowMs: Date.now() });
+  const base = resolveUsagePressure(usagePressureSignals(), { nowMs: Date.now() });
+  // حارس ميزانية Neon (90%): تقليل المهام غير الحرجة دون إيقاف الاستقبال الخفيف.
+  // لا يغيّر المستوى (كي لا تُضاعف دورات الاستقبال)؛ يرفع deferNonCritical فقط.
+  try {
+    const budget = neonBudgetDecision();
+    if (budget.measured && budget.reduceNonCritical) {
+      return {
+        ...base,
+        slowDown: true,
+        deferNonCritical: true,
+        note: `${base.note} · حارس ميزانية Neon: ${budget.usedPercent}% من ${budget.limitCuHours} CU-ساعة ⇒ تُقلَّص المهام غير الحرجة والاستقبال مستمر.`,
+      };
+    }
+  } catch { /* القرار الأساسي يبقى */ }
+  return base;
 }
 
 /** مضاعف الفاصل الفعلي للدورات غير الحرجة (1 عادي، 2 عند الضغط). */
@@ -12254,6 +12379,8 @@ function startYouTubeQuotaRetryTimer(): void {
   if (youtubeQuotaRetryTimer) return;
   const ms = youtubeQuotaRetryIntervalMs() * usagePressureMultiplier();
   youtubeQuotaRetryTimer = setInterval(safeTimerCallback(() => {
+    // خارج النافذة: لا إعادة محاولة نشر (منصة + كتابة) — تعود عند الفتح.
+    if (!periodicWorkAllowed()) return;
     // إصلاح 2026-10-20: عمل ثقيل — يُؤجَّل عند critical لكن يُسجَّل صراحةً (لا تخطٍّ صامت).
     if (currentUsagePressure().deferNonCritical) { recordAuxiliaryDeferral("youtubeQuotaRetry", "تأجيل إعادة محاولة نشر YouTube المعلّق بسبب ضغط الاستهلاك."); return; }
     clearAuxiliaryDeferral("youtubeQuotaRetry");
@@ -12306,6 +12433,7 @@ function startYouTubeWatcher(): void {
     // (`deferIngest` دائماً false) — كانت تُؤجَّل عند critical فتتوقف القراءة ~32 ساعة.
     // (الشرط يبقى دفاعياً: إن أُجِّلت لاحقاً يُسجَّل السبب صراحةً، لا تخطٍّ صامت.)
     runCycle: () => {
+      if (!periodicWorkAllowed()) { recordYouTubeWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordYouTubeWatcherDeferral("تأجيل دورة استقبال YouTube بسبب ضغط الاستهلاك."); return; }
       runYouTubeWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -12350,6 +12478,7 @@ function startMetaPollingWatcher(): void {
     isDue: () => metaPollingDue(),
     // إصلاح 2026-10-20: دورة استقبال Meta الخفيفة **لا تُؤجَّل** بسبب ضغط الاستهلاك.
     runCycle: () => {
+      if (!periodicWorkAllowed()) { recordMetaWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordMetaWatcherDeferral("تأجيل دورة استقبال Meta بسبب ضغط الاستهلاك."); return; }
       runMetaWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -12378,6 +12507,7 @@ function startTelegramPollingWatcher(): void {
     isDue: () => telegramPollingDue(),
     // إصلاح 2026-10-20: دورة استقبال Telegram الخفيفة **لا تُؤجَّل** بسبب ضغط الاستهلاك.
     runCycle: () => {
+      if (!periodicWorkAllowed()) { recordTelegramWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordTelegramWatcherDeferral("تأجيل دورة استقبال Telegram بسبب ضغط الاستهلاك."); return; }
       runTelegramWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -12400,6 +12530,8 @@ function startCommercialBrain(): void {
     getCadenceMs: () => 10 * 60 * 1000 * usagePressureMultiplier(),
     isDue: () => true,
     runCycle: () => {
+      // خارج نافذة العمل: لا دورة تجارية (قاعدة/منصات) — تعود عند الفتح.
+      if (!periodicWorkAllowed()) return;
       // Kill Switch: الافتراضي معطَّل (fail-closed)، ولا يعمل العقل التجاري إلا بتفعيل المالك.
       if (!commercialKillSwitchEnabled()) return;
       // إصلاح 2026-10-20: هذا «عمل ثقيل» فيُؤجَّل عند critical — لكن **يُسجَّل صراحةً**
@@ -15696,7 +15828,7 @@ function runSafeJobPreflight() {
   }
   return changed;
 }
-const safeJobWorkerTimer = setInterval(safeTimerCallback(runSafeJobPreflight, "safe-job-preflight"), 60 * 1000);
+const safeJobWorkerTimer = setInterval(safeTimerCallback(() => { if (!periodicWorkAllowed()) return; runSafeJobPreflight(); }, "safe-job-preflight"), 60 * 1000);
 (safeJobWorkerTimer as any).unref?.();
 
 /**
@@ -15745,7 +15877,7 @@ async function runJobAutoExecuteCycle(trigger: string): Promise<{ attempted: num
   audit("system", "job_auto_execute_cycle", `${trigger}:executed=${executed}:failed=${failed}`);
   return { attempted: candidates.length, executed, failed, skipped: "none" };
 }
-const jobAutoExecuteTimer = setInterval(safeTimerCallback(() => { void runJobAutoExecuteCycle("tick"); }, "job-auto-execute"), 60 * 1000);
+const jobAutoExecuteTimer = setInterval(safeTimerCallback(() => { if (!periodicWorkAllowed()) return; void runJobAutoExecuteCycle("tick"); }, "job-auto-execute"), 60 * 1000);
 (jobAutoExecuteTimer as any).unref?.();
 
 /**
@@ -15760,6 +15892,8 @@ function tiktokReconcileIntervalMs(): number {
   return 60 * 1000;
 }
 const tiktokReconcileTimer = setInterval(safeTimerCallback(() => {
+  // خارج نافذة العمل: لا لمسة منصة/قاعدة (الوارد يُعالج، والمصالحة تعود عند الفتح).
+  if (!periodicWorkAllowed()) return;
   // إصلاح 2026-10-20: يُؤجَّل عند critical لكن يُسجَّل صراحةً (لا تخطٍّ صامت).
   if (currentUsagePressure().deferNonCritical) { recordAuxiliaryDeferral("tiktokReconcile", "تأجيل مصالحة تسليم TikTok بسبب ضغط الاستهلاك."); return; }
   clearAuxiliaryDeferral("tiktokReconcile");
@@ -16967,6 +17101,8 @@ function patrolFacts(module: string | null = null): PatrolFacts {
 
 /** وقفة واحدة: يفحص القسم التالي، يسجّل النتيجة، ويُبلّغ عن التحوّلات المهمة. */
 function patrolStep(): void {
+  // خارج نافذة العمل: لا جولة دورية (تكتب حالة المهندس) — تعود عند الفتح.
+  if (!periodicWorkAllowed()) return;
   try {
     patrolCursor = (patrolCursor + 1) % PATROL_ORDER.length;
     if (patrolCursor === 0) patrolRound += 1;
@@ -17276,13 +17412,18 @@ function guardianView(full = true) {
     pacing: quotaPacingView(),
     selfCost: { edgeSkippedIdle, lastExternalTrafficAt: lastExternalTrafficAt ? new Date(lastExternalTrafficAt).toISOString() : null, storageSizePending, persistEveryHours: GUARDIAN_POLICY.persistMinMs / 3600000 },
     storage: storageSizeLast ? { ...storageSizeLast, verdict: storageVerdictNow() } : null,
+    // حارس ميزانية Neon (60/80 تنبيه، 90 تقليل) + نافذة العمل الحالية.
+    budget: (() => { try { return { ...neonBudgetDecision(), notified: [...neonBudgetNotified] }; } catch { return null; } })(),
+    activeWindow: activeWindowSnapshot(Date.now(), ACTIVE_WINDOW),
+    lastWindowTransitionAt: activeWindowTransitionAt,
     dependencies: depAudit,
   };
 }
 function startGuardian(): void {
   if (guardianTimers.length) return;
-  const once = (fn: () => unknown, ms: number) => { const t = setTimeout(() => { try { void fn(); } catch { /* */ } }, ms); (t as any).unref?.(); };
-  const every = (fn: () => unknown, ms: number) => { const t = setInterval(() => { try { void Promise.resolve(fn()).catch(() => undefined); } catch { /* */ } }, ms); (t as any).unref?.(); guardianTimers.push(t); };
+  // الحارس يقرأ/يكتب القاعدة ويفحص الحافة: خارج النافذة لا يعمل (يعود عند الفتح).
+  const once = (fn: () => unknown, ms: number) => { const t = setTimeout(() => { if (!periodicWorkAllowed()) return; try { void fn(); } catch { /* */ } }, ms); (t as any).unref?.(); };
+  const every = (fn: () => unknown, ms: number) => { const t = setInterval(() => { if (!periodicWorkAllowed()) return; try { void Promise.resolve(fn()).catch(() => undefined); } catch { /* */ } }, ms); (t as any).unref?.(); guardianTimers.push(t); };
   once(() => runGuardRound(), GUARDIAN_POLICY.firstCanaryMs);
   every(() => runGuardRound(), GUARDIAN_POLICY.canaryMs);
   once(() => runEdgeRound().catch(() => undefined), GUARDIAN_POLICY.firstEdgeMs);
@@ -17295,6 +17436,16 @@ function startGuardian(): void {
 
 app.get("/api/engineer/guardian", requireOwner, (_req, res) => {
   res.json({ success: true, guardian: guardianView(true) });
+});
+/** حارس ميزانية Neon (للمالك): الرقم الفعلي أو «غير مقاس» بصراحة، ونافذة العمل الحالية. */
+app.get("/api/owner/neon-budget", requireOwner, (_req, res) => {
+  const decision = neonBudgetDecision();
+  res.json({
+    success: true,
+    budget: { ...decision, notified: [...neonBudgetNotified], credentialConfigured: neonUsageApiConfig().configured },
+    window: activeWindowSnapshot(Date.now(), ACTIVE_WINDOW),
+    lastWindowTransitionAt: activeWindowTransitionAt,
+  });
 });
 /** «افحص الآن»: كناري الحرّاس + الحافة + حجم الخزن فوراً (قراءة فقط). */
 app.post("/api/engineer/guardian/run", requireOwner, async (req, res) => {
@@ -17316,8 +17467,8 @@ app.post("/api/engineer/guardian/unblock", requireOwner, (req, res) => {
 function startSiteEngineer(): void {
   if (engineerTimer) return;
   // يبدأ بعد 3 دقائق من الإقلاع (تستقر الدورات أولاً)، ثم فحص كل دقيقة. `.unref()`.
-  const boot = setTimeout(() => { void engineerTick(); }, 3 * 60000); (boot as any).unref?.();
-  engineerTimer = setInterval(() => { void engineerTick(); }, 60000); (engineerTimer as any).unref?.();
+  const boot = setTimeout(() => { if (!periodicWorkAllowed()) return; void engineerTick(); }, 3 * 60000); (boot as any).unref?.();
+  engineerTimer = setInterval(() => { if (!periodicWorkAllowed()) return; void engineerTick(); }, 60000); (engineerTimer as any).unref?.();
   console.log("[الغرابي AI] Site engineer scheduled every 1 min (repair-only, owner decisions respected)");
   startEngineerPatrol();
   startProactiveEngineer();
@@ -17623,6 +17774,7 @@ function releaseStuckFlags(): void {
 
 let proactiveTicks = 0;
 function proactiveTick(): void {
+  if (!periodicWorkAllowed()) return;
   proactiveTicks += 1;
   releaseStuckFlags();
   if (proactiveTicks % 5 === 1) refreshForecasts();
@@ -17751,7 +17903,7 @@ async function renewPlatformToken(id: string): Promise<{ ok: boolean; code?: str
 }
 
 /** دورة الحارس: كل 15 دقيقة يقرر لكل منصة ويجدّد ما اقترب انتهاؤه. */
-async function runTokenKeeper(trigger: "boot" | "schedule" | "manual" = "schedule"): Promise<KeeperRun[]> {
+async function runTokenKeeper(trigger: "boot" | "schedule" | "manual" | "window_close" = "schedule"): Promise<KeeperRun[]> {
   if (keeperRunning) return [];
   keeperRunning = true;
   const done: KeeperRun[] = [];
@@ -17824,8 +17976,9 @@ function tokenKeeperView() {
 
 function startTokenKeeper(): void {
   if (keeperTimer) return;
-  const boot = setTimeout(() => { void runTokenKeeper("boot"); }, TOKEN_KEEPER_POLICY.firstRunAfterBootMs); (boot as any).unref?.();
-  keeperTimer = setInterval(() => { void runTokenKeeper("schedule"); }, TOKEN_KEEPER_POLICY.intervalMs); (keeperTimer as any).unref?.();
+  // خارج النافذة لا تجديد دوري (منصة + كتابة)؛ التجديد الأخير يقع عند الإغلاق.
+  const boot = setTimeout(() => { if (!periodicWorkAllowed()) return; void runTokenKeeper("boot"); }, TOKEN_KEEPER_POLICY.firstRunAfterBootMs); (boot as any).unref?.();
+  keeperTimer = setInterval(() => { if (!periodicWorkAllowed()) return; void runTokenKeeper("schedule"); }, TOKEN_KEEPER_POLICY.intervalMs); (keeperTimer as any).unref?.();
   console.log(`[الغرابي AI] Token keeper: renews platform tokens before expiry every ${TOKEN_KEEPER_POLICY.intervalMs / 60000} min`);
 }
 
@@ -17835,9 +17988,10 @@ function startProactiveEngineer(): void {
   startTokenKeeper();
   void (async () => { try { probePrevVersionRound = (await storageAdapter.read<any>(STORAGE_KEY_PROBES)) || null; } catch { /* */ } })();
   // فحص ما بعد النشر بعد 3 دقائق من الإقلاع (تستقر الدورات)، ثم جولة كل 10 دقائق.
-  const boot = setTimeout(() => { void runProbeRound("deploy"); }, PROACTIVE_POLICY.firstProbeAfterBootMs); (boot as any).unref?.();
+  // خارج نافذة العمل لا فحص (يقرأ مسارات الشاشات من القاعدة) — يعود عند الفتح.
+  const boot = setTimeout(() => { if (!periodicWorkAllowed()) return; void runProbeRound("deploy"); }, PROACTIVE_POLICY.firstProbeAfterBootMs); (boot as any).unref?.();
   probeNextAt = Date.now() + PROACTIVE_POLICY.firstProbeAfterBootMs;
-  probeTimer = setInterval(() => { probeNextAt = Date.now() + PROACTIVE_POLICY.probeIntervalMs; void runProbeRound("schedule"); }, PROACTIVE_POLICY.probeIntervalMs); (probeTimer as any).unref?.();
+  probeTimer = setInterval(() => { if (!periodicWorkAllowed()) return; probeNextAt = Date.now() + PROACTIVE_POLICY.probeIntervalMs; void runProbeRound("schedule"); }, PROACTIVE_POLICY.probeIntervalMs); (probeTimer as any).unref?.();
   const t = setInterval(proactiveTick, 60000); (t as any).unref?.();
   console.log(`[الغرابي AI] Engineer proactive: ${PROBE_ROUTES.length} screen probes every ${PROACTIVE_POLICY.probeIntervalMs / 60000} min + forecasts + hygiene`);
 }
@@ -19096,9 +19250,11 @@ app.post("/api/analytics/sync", requireOwner, async (_req, res) => {
 });
 
 (() => {
-  const boot = setTimeout(() => { void runMetricsSync("boot"); }, 4 * 60 * 1000);
+  const boot = setTimeout(() => { if (!periodicWorkAllowed()) return; void runMetricsSync("boot"); }, 4 * 60 * 1000);
   (boot as any).unref?.();
   const t = setInterval(safeTimerCallback(() => {
+    // خارج نافذة العمل: لا نداء منصة ولا كتابة قاعدة (الوارد يُعالج فقط).
+    if (!periodicWorkAllowed()) return;
     // قراءة خفيفة (≤ ~60 نداء كل 6 ساعات)، تُؤجَّل فقط عند ضغط حرج — ويُسجَّل.
     if (currentUsagePressure().deferNonCritical) { console.log("[metrics] outcome=deferred reason=usage_pressure"); return; }
     void runMetricsSync("schedule");
@@ -21536,7 +21692,9 @@ function syncBackupStaleAlert(): void {
 /** يبدأ مؤقّت دورة التنبيه (كل دقيقة) — مستقل عن المتصفح، لا يستدعي Gemini. */
 function startOwnerAlertDispatcher(): void {
   if (ownerAlertTimer) return;
-  ownerAlertTimer = setInterval(() => { void runOwnerAlertCycle('tick'); }, OWNER_ALERT_TICK_MS);
+  // خارج النافذة لا دورة تنبيه (تقرأ/تكتب القاعدة وترسل بريداً). تعود عند الفتح.
+  if (!periodicWorkAllowed()) return;
+  ownerAlertTimer = setInterval(() => { if (!periodicWorkAllowed()) return; void runOwnerAlertCycle('tick'); }, OWNER_ALERT_TICK_MS);
   (ownerAlertTimer as any).unref?.();
   void runOwnerAlertCycle('boot');
 }
@@ -21671,6 +21829,8 @@ function startBrainRuntime(): void {
   const intervalMs = brainRuntimeIntervalMs();
   const tickMs = Math.max(60 * 1000, Math.min(BRAIN_RUNTIME_TICK_MS, intervalMs));
   brainRuntimeTimer = setInterval(() => {
+    // خارج نافذة العمل: لا دورة عقل (تكتب القاعدة) — تعود عند الفتح.
+    if (!periodicWorkAllowed()) return;
     const lastRunAtMs = (() => { const t = Date.parse(String(brainRuntimeState.lastCycleStartedAt || "")); return Number.isFinite(t) ? t : null; })();
     if (!isBrainRuntimeDue(lastRunAtMs, Date.now(), intervalMs)) return; // لا دورة إلا عند الاستحقاق
     // ضغط استهلاك: هذا «عمل ثقيل» (تحليل كبير) فيُؤجَّل عند critical — لكن **يُسجَّل
@@ -21688,6 +21848,7 @@ function startBrainRuntime(): void {
   // فيحترم ضغط الاستهلاك ويُسجَّل صراحةً (لا تخطٍّ صامت).
   brainRuntimeBootTimer = setTimeout(() => {
     brainRuntimeBootTimer = null;
+    if (!periodicWorkAllowed()) return;
     if (currentUsagePressure().deferNonCritical) {
       recordBrainRuntimeDeferral("تأجيل دورة إقلاع العقل بسبب ضغط الاستهلاك (العمل الثقيل مؤجَّل عند critical).");
       return;
@@ -25860,7 +26021,7 @@ function startBackgroundServices(): void {
   // نبضة داخلية كل ساعة (حدّ أدنى صريح) — لا استعلام متكرر، ولا يعتمد على المتصفح.
   try { void refreshNeonActualUsage(); } catch { /* مؤشر عرض */ }
   try {
-    const neonUsageTimer = setInterval(() => { void refreshNeonActualUsage(); }, NEON_USAGE_POLL_MIN_INTERVAL_MS);
+    const neonUsageTimer = setInterval(() => { if (!periodicWorkAllowed()) return; void refreshNeonActualUsage(); }, NEON_USAGE_POLL_MIN_INTERVAL_MS);
     (neonUsageTimer as any).unref?.();
     (app as any).neonUsageTimer = neonUsageTimer;
   } catch { /* الجدولة لا تُسقط الإقلاع */ }
@@ -25912,6 +26073,11 @@ function startBackgroundServices(): void {
   } catch (e: any) {
     console.error("[الغرابي AI] failed to start owner alert dispatcher:", String(e?.message || e).slice(0, 120));
   }
+
+  // نافذة العمل: إن أقلعنا خارجها (webhook ليلي أيقظ Render) نُطفئ ما بدأ للتوّ
+  // ونترك الوارد فقط، ثم نسلّح مؤقّت الحد التالي (فتح 05:00 / إغلاق 21:00 UTC).
+  void applyActiveWindowState(isWithinActiveWindow(Date.now(), ACTIVE_WINDOW), 'boot').catch(() => { /* */ });
+  startActiveWindowScheduler();
 }
 
 /**
