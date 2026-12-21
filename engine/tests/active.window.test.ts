@@ -55,6 +55,19 @@ async function main(): Promise<void> {
   check('النافذة 24/7 بلا حدود', nextActiveWindowBoundary(at('2026-12-21T12:00:00Z'), activeWindowConfig({ GHARABI_ACTIVE_WINDOW_ENABLED: 'false' })) === null);
 
   // -------------------------------------------------------------------------
+  group('2ب) دقة الدقيقة (للضبط الدقيق واختبار الإغلاق)');
+  const minuteCfg = activeWindowConfig({ GHARABI_ACTIVE_WINDOW_START_UTC: '05:30', GHARABI_ACTIVE_WINDOW_END_UTC: '21:45' });
+  check('HH:MM يُقرأ كساعة عشرية', minuteCfg.startUtcHour === 5.5 && minuteCfg.endUtcHour === 21.75, `${minuteCfg.startUtcHour}/${minuteCfg.endUtcHour}`);
+  check('★ 05:29 مغلقة و05:30 مفتوحة', isWithinActiveWindow(at('2026-12-21T05:29:00Z'), minuteCfg) === false && isWithinActiveWindow(at('2026-12-21T05:30:00Z'), minuteCfg) === true);
+  check('★ 21:44 مفتوحة و21:45 مغلقة', isWithinActiveWindow(at('2026-12-21T21:44:00Z'), minuteCfg) === true && isWithinActiveWindow(at('2026-12-21T21:45:00Z'), minuteCfg) === false);
+  check('الوصف يحمل الدقائق', describeActiveWindow(minuteCfg).includes('08:30–00:45') && describeActiveWindow(minuteCfg).includes('05:30–21:45 UTC'), describeActiveWindow(minuteCfg));
+  const minuteBoundary = nextActiveWindowBoundary(at('2026-12-21T12:00:00Z'), minuteCfg);
+  check('★ الحد التالي بالدقيقة (21:45 UTC)', !!minuteBoundary && minuteBoundary.opening === false && iso(minuteBoundary.atMs) === '2026-12-21T21:45:00.000Z', minuteBoundary ? iso(minuteBoundary.atMs) : 'null');
+  const endMidnight = activeWindowConfig({ GHARABI_ACTIVE_WINDOW_START_UTC: '5', GHARABI_ACTIVE_WINDOW_END_UTC: '0' });
+  check('النهاية 0 تعني 24:00', endMidnight.endUtcHour === 24 && isWithinActiveWindow(at('2026-12-21T23:59:00Z'), endMidnight) === true && isWithinActiveWindow(at('2026-12-21T04:59:00Z'), endMidnight) === false);
+  check('قيمة HH:MM غير صالحة تعود للافتراضي', activeWindowConfig({ GHARABI_ACTIVE_WINDOW_START_UTC: '05:99' }).startUtcHour === DEFAULT_ACTIVE_WINDOW.startUtcHour);
+
+  // -------------------------------------------------------------------------
   group('3) الخادم موصول فعلاً (حراسة ضد التراجع)');
   const srv = read('server.ts');
   check('★ نافذة العمل مُعرَّفة من المحرك', srv.includes('activeWindowConfig(process.env)') && srv.includes('function periodicWorkAllowed()'));
@@ -82,6 +95,15 @@ async function main(): Promise<void> {
   check('★ العقل التجاري محجوب خارج النافذة', /if \(!periodicWorkAllowed\(\)\) return;\s*\n\s*\/\/ Kill Switch/.test(srv));
   check('★ الحارس (canary/edge/storage) محجوب خارج النافذة', (srv.match(/if \(!periodicWorkAllowed\(\)\) return;/g) || []).length >= 2);
   check('★ دورة تنبيه المالك لا تبدأ خارج النافذة', /if \(!periodicWorkAllowed\(\)\) return;\s*\n\s*ownerAlertTimer = setInterval/.test(srv));
+  const closeBlock = srv.slice(srv.indexOf('async function applyActiveWindowState'), srv.indexOf('function startActiveWindowScheduler'));
+  check(
+    '★ الإغلاق يفرّغ المعلّق قبل إيقاف المؤقّتات',
+    closeBlock.indexOf("flushNow('window_close')") > 0 && closeBlock.indexOf("flushNow('window_close')") < closeBlock.indexOf('periodicFlushScheduler.stop()'),
+  );
+  check(
+    '★ SIGTERM يُفرّغ طابوري المراقبين والعقل قبل إغلاق المخزن',
+    srv.includes('await watcherStateFlushQueue.flush(Date.now())') && srv.includes('await brainControlFlushQueue.flush(Date.now())'),
+  );
 
   // -------------------------------------------------------------------------
   group('4) keep-alive يطابق النافذة');

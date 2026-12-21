@@ -38,19 +38,38 @@ export const DEFAULT_ACTIVE_WINDOW: ActiveWindowConfig = Object.freeze({
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
-function clampHour(n: number, min: number, max: number, fallback: number): number {
-  const v = Number(n);
-  if (!Number.isFinite(v)) return fallback;
-  return Math.min(max, Math.max(min, Math.floor(v)));
+/**
+ * يقرأ ساعة UTC من `HH` أو `HH:MM` (أو رقم عشري)، ويقرّبها إلى دقيقة كاملة كي
+ * يقع حدّ النافذة على دقيقة صحيحة — وإلا فقد يفوته المؤقّت بسبب فرق ثوانٍ بين
+ * حساب الحدّ وفحص الدقيقة. الحدود الافتراضية تبقى 5 و21.
+ */
+function parseUtcHour(raw: unknown, min: number, max: number, fallback: number): number {
+  if (raw == null || String(raw).trim() === '') return fallback;
+  const text = String(raw).trim();
+  let hours: number;
+  const clock = /^(\d{1,2}):(\d{2})$/.exec(text);
+  if (clock) {
+    const h = Number(clock[1]);
+    const m = Number(clock[2]);
+    if (m > 59 || h > 24) return fallback;
+    hours = h + m / 60;
+  } else {
+    hours = Number(text);
+  }
+  if (!Number.isFinite(hours)) return fallback;
+  hours = Math.round(hours * 60) / 60;
+  return Math.min(max, Math.max(min, hours));
 }
 
 /** يقرأ الإعداد من البيئة فقط، مع حدود آمنة (قيمة غائبة/خاطئة تعود للافتراضي). */
 export function activeWindowConfig(env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): ActiveWindowConfig {
   const enabledRaw = String((env as any)?.[ACTIVE_WINDOW_ENV.enabled] ?? '').trim().toLowerCase();
   const enabled = enabledRaw === 'false' || enabledRaw === '0' || enabledRaw === 'off' ? false : true;
-  const startUtcHour = clampHour(Number((env as any)?.[ACTIVE_WINDOW_ENV.start]), 0, 23, DEFAULT_ACTIVE_WINDOW.startUtcHour);
-  // 24 مسموحة كقيمة نهاية (= منتصف الليل)؛ تُخزَّن 24 ثم تُطبَّع في الحساب.
-  const endUtcHour = clampHour(Number((env as any)?.[ACTIVE_WINDOW_ENV.end]), 1, 24, DEFAULT_ACTIVE_WINDOW.endUtcHour);
+  // البداية 24 تعني منتصف الليل (0). النهاية 0 تعني منتصف الليل (24).
+  let startUtcHour = parseUtcHour((env as any)?.[ACTIVE_WINDOW_ENV.start], 0, 24, DEFAULT_ACTIVE_WINDOW.startUtcHour);
+  if (startUtcHour >= 24) startUtcHour = 0;
+  let endUtcHour = parseUtcHour((env as any)?.[ACTIVE_WINDOW_ENV.end], 0, 24, DEFAULT_ACTIVE_WINDOW.endUtcHour);
+  if (endUtcHour <= 0) endUtcHour = 24;
   return { enabled, startUtcHour, endUtcHour, baghdadOffsetHours: DEFAULT_ACTIVE_WINDOW.baghdadOffsetHours };
 }
 
@@ -136,13 +155,12 @@ export function activeWindowSnapshot(nowMs: number, cfg: ActiveWindowConfig = DE
 
 /** وصف عربي صريح للنافذة (بغداد ثم UTC). */
 export function describeActiveWindow(cfg: ActiveWindowConfig = DEFAULT_ACTIVE_WINDOW): string {
-  const fmt = (hourUtc: number) => {
-    const total = ((hourUtc + cfg.baghdadOffsetHours) % 24) * 60;
-    const h = Math.floor(total / 60);
-    const m = total % 60;
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+  const fmtClock = (totalMinutes: number) => {
+    const total = ((Math.round(totalMinutes) % 1440) + 1440) % 1440;
+    return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
   };
-  const fmtUtc = (h: number) => `${String(h % 24).padStart(2, '0')}:00`;
+  const fmt = (hourUtc: number) => fmtClock((hourUtc + cfg.baghdadOffsetHours) * 60);
+  const fmtUtc = (h: number) => fmtClock(h * 60);
   const endBaghdad = fmt(cfg.endUtcHour);
   return `${fmt(cfg.startUtcHour)}–${endBaghdad === '00:00' ? '24:00' : endBaghdad} بتوقيت بغداد (${fmtUtc(cfg.startUtcHour)}–${fmtUtc(cfg.endUtcHour)} UTC)`;
 }
