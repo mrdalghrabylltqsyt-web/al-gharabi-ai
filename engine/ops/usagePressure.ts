@@ -35,6 +35,11 @@ export interface UsagePressureSignal {
    * على الإشارة بالإيقاع (المسموح حتى الآن) لا بعتبة ثابتة. غيابها = السلوك السابق (80/95).
    */
   period?: PacePeriod;
+  /**
+   * إشارة **غير مقاسة** (مثل حوسبة Neon بلا اعتماد API): تُبقى في القائمة ليُعلن
+   * الحارس أنها غير مقاسة، ولا تُحسب «سليمة». لا تدخل في حكم المستوى (usedPercent=null).
+   */
+  unmeasured?: boolean;
 }
 
 export interface UsagePressureDecision {
@@ -62,6 +67,10 @@ export interface UsagePressureDecision {
   note: string;
   /** حكم الإيقاع لكل إشارة ذات مدة (للعرض والمهندس). */
   pace?: Array<{ provider: string | null } & PaceVerdict>;
+  /** مزوّدات دورية غير مقاسة (بلا اعتماد قياس) — لا تُعتبر سليمة. */
+  unmeasured?: string[];
+  /** هل كل الإشارات الدورية مقاسة؟ false عند غياب اعتماد Neon مثلاً. */
+  allMeasured?: boolean;
 }
 
 /** عتبة التحذير الافتراضية (تُضاعف الإيقاع) — 80%. */
@@ -145,6 +154,10 @@ function resolvePacedPressure(
   opts: { watchRatio?: number; criticalRatio?: number },
 ): UsagePressureDecision {
   const pace: Array<{ provider: string | null } & PaceVerdict> = [];
+  // مزوّدات دورية غير مقاسة (بلا اعتماد قياس): تُعلن صراحةً ولا تُعدّ سليمة.
+  const unmeasured = [...new Set(signals.filter((s) => s?.unmeasured).map((s) => String(s?.provider || 'unknown')))];
+  const allMeasured = unmeasured.length === 0;
+  const unmeasuredNote = unmeasured.length ? ` · ${unmeasured.join('، ')} غير مقاسة (لا تُعتبر سليمة).` : '';
   let worst: { level: UsagePressureLevel; provider: string | null; used: number; why: string } | null = null;
   for (const s of signals) {
     if (s?.usedPercent == null || !Number.isFinite(Number(s.usedPercent))) continue;
@@ -161,17 +174,17 @@ function resolvePacedPressure(
     if (!worst || LEVEL_RANK[level] > LEVEL_RANK[worst.level] || (LEVEL_RANK[level] === LEVEL_RANK[worst.level] && used > worst.used)) worst = { level, provider: s.provider ?? null, used, why };
   }
   if (!worst) {
-    return { level: 'normal', provider: null, usedPercent: null, slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false, note: 'لا مؤشر استهلاك مُقاس بعد — لا ضغط.', pace };
+    return { level: 'normal', provider: null, usedPercent: null, slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false, note: `لا مؤشر استهلاك مُقاس بعد — لا ضغط.${unmeasuredNote}`, pace, unmeasured, allMeasured };
   }
-  const base = { provider: worst.provider, usedPercent: worst.used, deferIngest: false, pace };
+  const base = { provider: worst.provider, usedPercent: worst.used, deferIngest: false, pace, unmeasured, allMeasured };
   if (worst.level === 'critical') {
     return { ...base, level: 'critical', slowDown: true, deferNonCritical: true, deferCriticalTick: true,
-      note: `${worst.provider ?? 'حصة'}: ${worst.why} — تُؤجَّل **الأعمال الثقيلة** حتى يلحقها الوقت، والاستقبال الخفيف مستمر بلا توقّف.` };
+      note: `${worst.provider ?? 'حصة'}: ${worst.why} — تُؤجَّل **الأعمال الثقيلة** حتى يلحقها الوقت، والاستقبال الخفيف مستمر بلا توقّف.${unmeasuredNote}` };
   }
   if (worst.level === 'watch') {
     return { ...base, level: 'watch', slowDown: true, deferNonCritical: false, deferCriticalTick: false,
-      note: `${worst.provider ?? 'حصة'}: ${worst.why} — تُضاعف فواصل الدورات حتى يعود الاستهلاك إلى خطه (لا تأجيل).` };
+      note: `${worst.provider ?? 'حصة'}: ${worst.why} — تُضاعف فواصل الدورات حتى يعود الاستهلاك إلى خطه (لا تأجيل).${unmeasuredNote}` };
   }
   return { ...base, level: 'normal', slowDown: false, deferNonCritical: false, deferCriticalTick: false,
-    note: `كل الحصص على إيقاعها أو تحته (الأعلى ${worst.provider ?? ''} ${worst.used}%) — الإيقاع الطبيعي كاملاً.` };
+    note: `كل الحصص على إيقاعها أو تحته (الأعلى ${worst.provider ?? ''} ${worst.used}%) — الإيقاع الطبيعي كاملاً.${unmeasuredNote}` };
 }
