@@ -34,6 +34,10 @@ export interface NeonCycleSimInput {
   /** مدة بقاء الحوسبة صاحية بعد آخر لمسة — افتراضياً 5 د. */
   idleSuspendMs?: number;
   cuSize?: number;
+  /**
+   * حدّ الشهر الكامل (CU-ساعة) قبل تناسب الدورة. الافتراضي 66. تُحسب ميزانية الدورة
+   * فعلياً من `evaluateNeonBudget` (23 للدورة الأولى 21 ديسمبر → 1 يناير، 66 للشهور).
+   */
   budgetCuHours?: number;
   cuHourUsd?: number;
   /** تفعيل الحارس (افتراضياً true). false = قياس التكلفة الخام بلا تقليص. */
@@ -44,12 +48,16 @@ export interface NeonCycleSimResult {
   days: number;
   budgetCuHours: number;
   budgetUsd: number;
+  /** معامل ميزانية الدورة (11/31 للدورة الأولى، 1 للشهور). */
+  budgetFactor: number;
   periodicRuns: number;
   closeFlushes: number;
   periodicSkipped: number;
   heavyRuns: number;
   heavySkipped: number;
   inboundTouches: number;
+  /** وارد الزبائن الذي عُولج **بعد** إيقاف الدوري عند 95% (إثبات أن الاستقبال لم يتوقف). */
+  inboundAfterStop: number;
   awakeHours: number;
   cuHours: number;
   spentUsd: number;
@@ -77,8 +85,18 @@ export function simulateNeonCycle(input: NeonCycleSimInput): NeonCycleSimResult 
   const heavyEveryMs = Math.max(MIN_MS, input.heavyEveryMs ?? 6 * 3_600_000);
   const idleMs = Math.max(0, input.idleSuspendMs ?? 5 * MIN_MS);
   const cuSize = input.cuSize && input.cuSize > 0 ? input.cuSize : NEON_LAUNCH_PRICING.cuSize;
-  const budgetCuHours = input.budgetCuHours && input.budgetCuHours > 0 ? input.budgetCuHours : 66;
+  const monthlyLimitCuHours = input.budgetCuHours && input.budgetCuHours > 0 ? input.budgetCuHours : 66;
   const cuHourUsd = input.cuHourUsd && input.cuHourUsd > 0 ? input.cuHourUsd : NEON_LAUNCH_PRICING.cuHourUsd;
+  // ميزانية الدورة الفعلية من الحارس نفسه (23 للدورة الأولى 21 ديسمبر → 1 يناير، 66 للشهور).
+  const initialDecision = evaluateNeonBudget({
+    computeCuHours: 0,
+    limitCuHours: monthlyLimitCuHours,
+    cuHourUsd,
+    nowMs: start,
+    windowHoursPerDay: cfg.enabled ? (cfg.endUtcHour - cfg.startUtcHour) : 24,
+  });
+  const budgetCuHours = initialDecision.limitCuHours;
+  const budgetFactor = initialDecision.budgetFactor;
   const budgetUsd = budgetCuHours * cuHourUsd;
   const gating = input.gating !== false;
 
@@ -90,6 +108,7 @@ export function simulateNeonCycle(input: NeonCycleSimInput): NeonCycleSimResult 
   let heavyRuns = 0;
   let heavySkipped = 0;
   let inboundTouches = 0;
+  let inboundAfterStop = 0;
   let exceededAtMs: number | null = null;
   let stopAtMs: number | null = null;
   let maxUsedPercent = 0;
@@ -115,7 +134,7 @@ export function simulateNeonCycle(input: NeonCycleSimInput): NeonCycleSimResult 
     const cuBefore = (awakeMinutes / 60) * cuSize;
     const decision = evaluateNeonBudget({
       computeCuHours: cuBefore,
-      limitCuHours: budgetCuHours,
+      limitCuHours: monthlyLimitCuHours,
       cuHourUsd,
       nowMs: t,
       windowHoursPerDay: cfg.enabled ? (cfg.endUtcHour - cfg.startUtcHour) : 24,
@@ -144,7 +163,11 @@ export function simulateNeonCycle(input: NeonCycleSimInput): NeonCycleSimResult 
 
     if (runPeriodic) periodicRuns += 1;
     if (runHeavy) heavyRuns += 1;
-    if (inbound) inboundTouches += 1;
+    if (inbound) {
+      inboundTouches += 1;
+      // الاستقبال لا يتوقف عند 95%؛ هذا العدّاد يثبته بالأرقام.
+      if (stopAtMs != null && t > stopAtMs) inboundAfterStop += 1;
+    }
 
     if (runPeriodic || runHeavy || inbound || closeNow) {
       awakeUntil = Math.max(awakeUntil, t + idleMs);
@@ -173,12 +196,14 @@ export function simulateNeonCycle(input: NeonCycleSimInput): NeonCycleSimResult 
     days,
     budgetCuHours,
     budgetUsd: round2(budgetUsd),
+    budgetFactor: Math.round(budgetFactor * 10000) / 10000,
     periodicRuns,
     closeFlushes,
     periodicSkipped,
     heavyRuns,
     heavySkipped,
     inboundTouches,
+    inboundAfterStop,
     awakeHours: round2(awakeHours),
     cuHours,
     spentUsd,
