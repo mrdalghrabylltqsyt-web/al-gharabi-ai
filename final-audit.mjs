@@ -210,7 +210,11 @@ add('storage-adapter-auto-select', adapter.includes('createStorageAdapter') && /
 add('pg-pool-size-bounded-for-rolling-deploy', /max:\s*3\b/.test(adapter), 'حجم pool = 3 (لا يتجاوز حد Neon أثناء تعايش عمليتي النشر)');
 add('pg-startup-retry-per-attempt-fresh-pool', adapter.includes('runPgStartupWithRetry') && adapter.includes('connectOnce') && /this\.pool\s*=\s*null/.test(adapter), 'إعادة المحاولة تبني pool جديداً لكل محاولة (لا pool مسمّم بعد خطأ اتصال)');
 add('pg-retryable-error-classifier', adapter.includes('isRetryablePgStartupError') && adapter.includes("53000") && adapter.includes("53300") && adapter.includes("57P03"), 'أخطاء ضغط الاتصالات/الاستيقاظ العابرة تُعاد المحاولة؛ أخطاء المصادقة تفشل سريعاً');
-add('pg-fail-closed-preserved', adapter.includes('this.healthy = false') && server.includes('فشل الإقلاع: تعذّر تحميل الحالة من Postgres') && !adapter.includes('catch { /* تابع بملف محلي'), 'سياسة fail-closed قائمة (لا رجوع لملف محلي ولا كتابة فوق حالة عند فشل الإقلاع)');
+add('pg-fail-closed-preserved', adapter.includes('this.healthy = false') && server.includes('const postgresUnavailable = storageAdapter.backend === "postgres" && !storageReady') && server.includes('enterMaintenanceMode()') && server.includes('loadPostgresState({ requireExisting: true })') && !adapter.includes('catch { /* تابع بملف محلي'), 'سياسة fail-closed قائمة: تعذّر Postgres ⇒ صيانة آمنة بلا رجوع لملف محلي وبلا كتابة فوق حالة قائمة');
+add('safe-boot-maintenance-mode', fs.existsSync(path.join(root, 'engine/storage/bootRecovery.ts')) && server.includes('/api/maintenance/status') && server.includes('mode: isMaintenanceActive() ? "maintenance" : "ready"') && server.includes('status: "maintenance"') && server.includes('isMaintenanceAllowedRequest'), 'تعذّر القاعدة ⇒ وضع صيانة آمن: /healthz=200 mode=maintenance و/api/health=503 وبوابة ترفض كل API آخر');
+add('safe-boot-recovery-fail-closed', /requireExisting:\s*true/.test(server) && /onRecovered/.test(server) && /backgroundServicesStarted/.test(server) && !/catch\s*\{\s*\/\*\s*تابع بملف محلي/.test(adapter), 'الاستعادة لا تُعلن التشغيل الكامل إلا بعد قراءة حالة موجودة وسليمة، وبلا كتابة فوق حالة قائمة');
+add('db-probe-readonly', (() => { const probe = read('tools/db-probe.mjs'); return fs.existsSync(path.join(root, 'tools/db-probe.mjs')) && probe.includes('SELECT 1') && probe.includes('pg_database_size') && probe.includes('gharabi_state') && !/\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE)\b/i.test(probe); })(), 'أداة فحص اتصال للمالك للقراءة فقط: SELECT 1 + الأحجام + أكبر المفاتيح، بلا أي كتابة وبلا طباعة الرابط');
+add('recovery-runbook-present', (() => { const doc = fs.existsSync(path.join(root, 'docs/ops/RECOVERY_RUNBOOK.md')) ? read('docs/ops/RECOVERY_RUNBOOK.md') : ''; return doc.includes('Neon Console') && doc.includes('Compute') && doc.includes('state-export') && doc.includes('/healthz') && doc.includes('db-probe.mjs'); })(), 'دليل استعادة عربي للمالك: Neon Console، شجرة قرار، فحوص الجوال، وتصدير الحالة قبل النشر');
 add('storage-write-change-detection', adapter.includes('sameSerializedValue') && /writeBaseline/.test(adapter) && /sameSerializedValue\(baseline, serialized\)/.test(adapter), 'كشف التغيّر في write: الكتابة المطابقة تماماً لا تُنقل إلى Neon (توفير نقل شبكة)');
 add('storage-write-dedupe-file-backend', /readFileSync\(this\.fileFor\(key\), "utf8"\) === serialized/.test(adapter), 'خلفية الملف لا تعيد كتابة قيمة مطابقة (بلا لمس القرص)');
 add('storage-dedupe-id-cap-reduced', adapter.includes('DEDUPE_ID_MAX = 2000') && /telegramUpdateIds[\s\S]{0,400}?slice\(-DEDUPE_ID_MAX\)/.test(server) && /youtubeCommentIds[\s\S]{0,400}?slice\(-DEDUPE_ID_MAX\)/.test(server), 'حدّ معرّفات منع التكرار 2000 بدل 20000 (يقلّص حجم الحالة الكاملة ~10×)');
@@ -231,7 +235,7 @@ add('render-no-secrets', (() => {
 })(), 'render.yaml بلا أي سر أو نص اتصال قاعدة');
 add('render-secrets-sync-false', (() => { const r = read('render.yaml'); return ['SESSION_SECRET','PLATFORM_TOKEN_ENCRYPTION_KEY','GEMINI_API_KEY','RESEND_API_KEY','DATABASE_URL','OWNER_EMAIL'].every((k) => new RegExp(`key:\\s*${k}\\s*\\n\\s*sync:\\s*false`).test(r)); })(), 'كل الأسرار sync: false في render.yaml');
 add('render-free-plan-docker-node22', /plan:\s*free/.test(read('render.yaml')) && /runtime:\s*docker/.test(read('render.yaml')) && /dockerfilePath:\s*\.\/Dockerfile/.test(read('render.yaml')) && /FROM node:22-slim AS runtime/.test(read('Dockerfile')) && /RUN npm run build/.test(read('Dockerfile')) && /CMD \["node", "dist\/server\.cjs"\]/.test(read('Dockerfile')), 'R6: render.yaml يطابق الخدمة الحية (Docker، خطة Free) وصورة Node 22 تبني وتشغّل dist/server.cjs');
-add('render-healthcheck', /healthCheckPath:\s*\/api\/health/.test(read('render.yaml')), 'Render healthCheckPath هو /api/health');
+add('render-healthcheck', /healthCheckPath:\s*\/healthz/.test(read('render.yaml')), 'Render healthCheckPath هو /healthz (liveness) وليس /api/health (readiness)');
 
 // قبول Batch 4: بوابة التصريح تُختبر على الخادم الفعلي (لا بحقن برمجي).
 add('authz-real-server-test', fs.existsSync(path.join(root, 'engine/tests/acceptance.authz.real.test.ts')), 'اختبار التصريح على الخادم الفعلي موجود');
@@ -1153,6 +1157,9 @@ add('public-error-sanitizer-wired-server',
 // حارس خصوصية النقطتين العامتين: اختبار حقيقي يزرع canary ويقرأ الاستجابات الفعلية.
 const healthPrivacyTest = fs.existsSync(path.join(root, 'engine/tests/health.privacy.test.ts')) ? read('engine/tests/health.privacy.test.ts') : '';
 add('health-privacy-test-registered', (pkg.scripts['test'] || '').includes('test:health-privacy') && pkg.scripts['test:health-privacy'] === 'tsx engine/tests/health.privacy.test.ts', 'اختبار خصوصية /api/health و/api/readiness مسجّل ضمن npm test');
+add('health-liveness-test-registered', (pkg.scripts['test'] || '').includes('test:health-liveness') && pkg.scripts['test:health-liveness'] === 'tsx engine/tests/health.liveness.test.ts', 'اختبار فصل /healthz عن /api/health مسجّل ضمن npm test');
+add('state-export-test-registered', (pkg.scripts['test'] || '').includes('test:state-export') && pkg.scripts['test:state-export'] === 'tsx engine/tests/state.export.test.ts', 'اختبار تنقية تصدير الحالة مسجّل ضمن npm test');
+add('storage-error-diagnostics-test-registered', (pkg.scripts['test'] || '').includes('test:storage-error-diagnostics') && pkg.scripts['test:storage-error-diagnostics'] === 'tsx engine/tests/storage.error.diagnostics.test.ts', 'اختبار تشخيص storage_error الكامل مسجّل ضمن npm test');
 add('health-privacy-canary-live', healthPrivacyTest.includes('PRIVACY_CANARY_AUTHOR_ZZZ') && healthPrivacyTest.includes('PRIVACY_CANARY_COMMENT_TEXT_ZZZ') && healthPrivacyTest.includes('PRIVACY_CANARY_REPLY_TEXT_ZZZ') && healthPrivacyTest.includes('hasLeak(health)'), 'اختبار يزرع canary (اسم/نص تعليق/نص رد) ويتحقق أن الاستجابة العامة لا تكشفه');
 add('health-privacy-field-allowlist', healthPrivacyTest.includes('ALLOWED_WATCHER_PUBLIC_KEYS') && healthPrivacyTest.includes('FORBIDDEN_CUSTOMER_FIELDS') && healthPrivacyTest.includes('watcherPublicExtra'), 'حارس allow-list صارم للكتلة العامة + قائمة حقول عميل ممنوعة (يمنع رجوع أي حقل حسّاس جديد)');
 add('health-privacy-detail-owner-only', healthPrivacyTest.includes('/api/agent/youtube/watcher') && healthPrivacyTest.includes('owner.watcher?.attentionRequired?.[0]?.text === LEAK_COMMENT') && healthPrivacyTest.includes('lastReply?.replyText === LEAK_REPLY'), 'البيانات التفصيلية تبقى متاحة للمالك عبر المسار المحمي (لا حذف من النظام)');
@@ -3588,14 +3595,14 @@ add('watcher-advisory-not-authority',
     const crons = [...wf.matchAll(/cron:\s*["']?([^"'\n]+)["']?/g)].map((m) => m[1].trim());
     if (crons.length === 0) return false;
     const allExpected = crons.every((c) => c === '*/10 3-20 * * *');
-    const hitsHealth = wf.includes('https://al-gharabi-ai.onrender.com/api/health');
+    const hitsHealth = wf.includes('https://al-gharabi-ai.onrender.com/healthz');
     // منع أي جدول يغطّي كل الساعات: حقل الساعة (الثاني) = * أو 0-23.
     const anyFullDay = crons.some((c) => {
       const hour = (c.split(/\s+/) || [])[1];
       return hour === '*' || hour === '0-23';
     });
     return allExpected && hitsHealth && !anyFullDay;
-  })(), 'نبضة الإيقاظ محصورة بنافذة 18 ساعة (كل جدول cron = "*/10 3-20 * * *") وتستهدف /api/health فقط، بلا أي جدول يغطّي 24 ساعة');
+  })(), 'نبضة الإيقاظ محصورة بنافذة 18 ساعة (كل جدول cron = "*/10 3-20 * * *") وتستهدف /healthz فقط، بلا أي جدول يغطّي 24 ساعة');
 
   // حارس انحراف النشر: خطوة إنشاء التذكرة تستخدم gh CLI بلا actions/checkout، فيجب
   // ضبط GH_REPO وإلا يفشل gh ("not a git repository") ويفشل الحارس صامتاً بلا إشعار —
@@ -4891,7 +4898,7 @@ add('watcher-advisory-not-authority',
     !/platform === "youtube"[\s\S]{0,1600}code: "PLATFORM_USE_DEDICATED_PUBLISH"/.test(server),
     'YouTube يُنفَّذ داخل المنفّذ الموحّد عبر الدالة الداخلية (حجز واحد فقط — لا 409 حجز مزدوج)');
   add('unified-youtube-single-reservation',
-    /async function executePlatformPublish\([\s\S]{0,600}beginExternalOperation\(\{ platform, operation: "publish", targetId: publishTargetId \}\)/.test(server) &&
+    /async function executePlatformPublish\([\s\S]{0,2200}beginExternalOperation\(\{ platform, operation: "publish", targetId: publishTargetId, mode \}\)/.test(server) &&
     (() => {
       const i = server.indexOf('async function executePlatformPublishInner');
       const j = server.indexOf('async function executePlatformPublish(', i);
@@ -4991,13 +4998,79 @@ add('watcher-advisory-not-authority',
   add('free-tier-quotas-documented',
     freeTierUsageSrc.includes('neonMonthlyComputeCuHours: 100') &&
     freeTierUsageSrc.includes('driveApiDailyQuotaUnits: 400_000_000') &&
-    freeTierUsageSrc.includes('neonStorageBytes: 512 * 1024 * 1024'),
+    freeTierUsageSrc.includes('neonStorageBytes: 1024 * 1024 * 1024'),
     'الحدود المجانية موثّقة من وثائق المزوّدين (Neon compute/storage، Drive API)');
   add('free-tier-hardening-test',
     fs.existsSync(path.join(root, 'engine/tests/free.tier.hardening.test.ts')) &&
     JSON.parse(read('package.json')).scripts['test:free-tier-hardening'] === 'tsx engine/tests/free.tier.hardening.test.ts' &&
     JSON.parse(read('package.json')).scripts.test.includes('npm run test:free-tier-hardening'),
     'اختبار تحصين الحصص المجانية مسجَّل في npm test');
+
+  // 11ب-1ج) المرحلة 0-ب: آلة حالات النشر الدائمة + fail-closed للحفظ/الحجز.
+  add('publish-state-machine-durable',
+    fs.existsSync(path.join(root, 'engine/social/publishStateMachine.ts')) &&
+    server.includes('publishAttempts') &&
+    server.includes('canStartPublish') &&
+    server.includes('PUBLISH_STATE_NOT_PERSISTED') &&
+    server.includes('reconcilePublishAttemptsOnStartup') &&
+    read('engine/social/publishStateMachine.ts').includes('UNKNOWN_EXTERNAL_STATE_NEEDS_RECONCILIATION'),
+    'آلة حالات النشر الدائمة (ready→claimed→publishing→published|failed|unknown) ومنع النشر الثاني');
+  add('publish-state-machine-test',
+    fs.existsSync(path.join(root, 'engine/tests/publish.state.machine.test.ts')) &&
+    JSON.parse(read('package.json')).scripts['test:publish-state'] === 'tsx engine/tests/publish.state.machine.test.ts' &&
+    JSON.parse(read('package.json')).scripts.test.includes('npm run test:publish-state'),
+    'اختبار آلة حالات النشر مسجَّل في npm test');
+  add('external-execution-fail-closed',
+    server.includes('persistStats.failStreak > 0') &&
+    server.includes('IDEMPOTENCY_BACKEND_UNAVAILABLE') &&
+    server.includes('result.reason === "backend_unavailable"') &&
+    read('engine/social/idempotencyStore.ts').includes('backend_unavailable') &&
+    !/backend_unavailable[\s\S]{0,200}return true/.test(read('engine/social/idempotencyStore.ts')),
+    'أي تنفيذ خارجي يتوقف عند فشل الحفظ أو تعذّر حجز idempotency (لا fail-open)');
+  add('health-fail-closed-persist',
+    server.includes('res.status(storageHealthy ? 200 : 503)') &&
+    server.includes('persistStats.failStreak === 0') &&
+    server.includes('lastSuccessfulPersistAt') &&
+    server.includes('attempted: persistStats.attempted') &&
+    server.includes('succeeded: persistStats.succeeded') &&
+    server.includes('failed: persistStats.failed'),
+    '/api/health يعيد 503 عند فشل الكتابة ويعرض failStreak وlastSuccessfulPersistAt وattempted/succeeded/failed');
+  add('healthz-liveness-route',
+    server.includes('app.get("/healthz"') &&
+    server.includes('status: "alive"') &&
+    /app.get\("\/healthz"[\s\S]{0,500}?status: "alive"/.test(server) &&
+    read('Dockerfile').includes('/healthz') &&
+    read('.github/workflows/keep-alive.yml').includes('/healthz'),
+    '/healthz liveness منفصل: 200 دائماً بلا قراءة تخزين، ويعتمده Render/Docker/keep-alive');
+  add('state-export-route',
+    server.includes('app.get("/api/owner/state-export"') &&
+    server.includes('streamStateExport') &&
+    server.includes('STATE_EXPORT_TOO_LARGE') &&
+    read('engine/storage/stateExport.ts').includes('STATE_EXPORT_MAX_BYTES') &&
+    read('engine/storage/stateExport.ts').includes('EXPORT_REDACTED') &&
+    read('engine/storage/stateExport.ts').includes('revokedSessions') &&
+    fs.existsSync(path.join(root, 'engine/tests/state.export.test.ts')),
+    'تصدير الحالة الطارئ للمالك فقط: بثّ gzip + سقف 413 + تنقية الأسرار/التوكنات/الجلسات واختبار');
+  add('fail-closed-policy-module',
+    fs.existsSync(path.join(root, 'engine/ops/failClosedPolicy.ts')) &&
+    read('engine/ops/failClosedPolicy.ts').includes('automatic_persist_failing') &&
+    read('engine/ops/failClosedPolicy.ts').includes('manual_persist_recovery') &&
+    server.includes('evaluateExternalOperationGate') &&
+    (pkg.scripts['test'] || '').includes('test:fail-closed-policy'),
+    'سياسة fail-closed واحدة: التلقائي يُحجب عند فشل الحفظ، واليدوي يثبت الحالة أولاً');
+  add('storage-error-memory-context',
+    read('engine/storage/errorDiagnostics.ts').includes('stateBytes') &&
+    read('engine/storage/errorDiagnostics.ts').includes('heapUsed') &&
+    read('engine/storage/errorDiagnostics.ts').includes('rss'),
+    'storage_error يسجل حجم الحالة والذاكرة (rss/heapUsed) لا الرمز وحده');
+  add('owner-storage-diagnostics-route',
+    server.includes('app.get("/api/owner/storage-diagnostics"') &&
+    server.includes('diagnosticsReport') &&
+    fs.existsSync(path.join(root, 'docs/diagnostics/neon-measurement.sql')) &&
+    read('docs/diagnostics/neon-measurement.sql').includes('pg_database_size') &&
+    read('docs/diagnostics/neon-measurement.sql').includes('pg_column_size') &&
+    read('docs/diagnostics/neon-measurement.sql').includes('pg_total_relation_size'),
+    'مسار المالك يعيد أحجام gharabi_state (pg_column_size) + حجم القاعدة/الجدول + استعلامات Neon');
 
   // 11ب-2) إصلاح حارس الضغط (2026-10-20): قياس النقل الحقيقي + فصل الاستقبال
   // الخفيف عن العمل الثقيل + تتبّع التأجيل صراحةً بدل التخطّي الصامت.

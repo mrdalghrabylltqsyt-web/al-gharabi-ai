@@ -8,6 +8,7 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { lazyView } from './utils/lazyView';
 import { AppProvider, useApp } from './context/AppContext';
 import { Header } from './components/common/Header';
+import { MaintenanceBanner } from './components/common/MaintenanceBanner';
 import { Sidebar } from './components/common/Sidebar';
 import { SectionHub } from './components/common/SectionHub';
 import { CommandCenterView } from './components/dashboard/CommandCenterView';
@@ -263,6 +264,7 @@ const AppContent: React.FC = () => {
 export default function App() {
   return (
     <AppProvider>
+      <MaintenanceBanner />
       <AppContent />
     </AppProvider>
   );

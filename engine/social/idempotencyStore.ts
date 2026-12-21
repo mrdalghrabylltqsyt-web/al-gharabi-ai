@@ -272,11 +272,11 @@ export interface IdempotencyGuard {
 }
 
 /**
- * غلاف الحجز فوق خلفية المخزن. عند تعذّر الخلفية (شبكة/قاعدة) **لا نُسقط العملية
- * بحجز كاذب**: نُعلن `backend_unavailable` ونسمح بالتنفيذ (fail-open) لأن
- * `replyInFlightLock` يبقى طبقة أولى، ولأن إسقاط كل رد بسبب تعذّر المخزن أسوأ من
- * تكرار نظري محكوم ببوابات المشروع القائمة (منع التكرار في السجل + فحص الاتصال).
- * هذا موثّق صراحةً ولا يُخفى.
+ * غلاف الحجز فوق خلفية المخزن. عند تعذّر الخلفية (شبكة/قاعدة) نُعلن
+ * `backend_unavailable` **ونمنع التنفيذ** (fail-closed): لا نداء مزود بلا حجز
+ * دائم مثبت. هذا قرار المرحلة 0-ب بعد حادثة فشل الحفظ المستمر: كان fail-open
+ * يسمح بالنشر/الرد بينما القاعدة لا تحفظ، فتضيع الحقيقة ويُكرر الإرسال بعد
+ * إعادة التشغيل. `replyInFlightLock` يبقى طبقة أولى لكنه ليس بديلاً عن الدوام.
  */
 export function createIdempotencyGuard(backend: IdempotencyBackend): IdempotencyGuard {
   return {
@@ -310,10 +310,11 @@ export function createIdempotencyGuard(backend: IdempotencyBackend): Idempotency
 }
 
 /**
- * هل يسمح الحجز بالتنفيذ؟ (`backend_unavailable` يسمح — fail-open موثّق أعلاه).
+ * هل يسمح الحجز بالتنفيذ؟ **لا** إلا عند حجز ناجح فعلي. `backend_unavailable`
+ * يُمنع (fail-closed): تعذّر تثبيت الحجز = لا تنفيذ خارجي.
  */
 export function reservationAllowsExecution(result: IdempotencyReservationResult): boolean {
-  return result.ok || result.reason === "backend_unavailable";
+  return result.ok === true;
 }
 
 /**

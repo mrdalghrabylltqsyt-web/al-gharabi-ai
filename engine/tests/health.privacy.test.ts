@@ -18,6 +18,7 @@ import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { PUBLIC_ENDPOINT_FORBIDDEN_CUSTOMER_FIELDS, PUBLIC_WATCHER_ALLOWED_KEYS, PUBLIC_ENDPOINT_FORBIDDEN_OPERATIONAL_FIELDS } from '../social/healthPrivacy';
 import { reserveFreePort } from './helpers/freePort';
 
@@ -47,6 +48,10 @@ const LEAK_REPLY = 'PRIVACY_CANARY_REPLY_TEXT_ZZZ';
 const LEAK_ERROR_ASCII = `PRIVACY_CANARY_AUTHOR_ZZZ wrote: ${'PRIVACY_CANARY_REPLY_TEXT_ZZZ'}`;
 // canary للإدراك: نص تعليق/هدف/إجراء رد — للتحقق أن الحقول النصّية لا تُعلن في الصحة/الجاهزية العامة.
 const LEAK_COGNITION = 'PRIVACY_CANARY_COGNITION_TEXT_ZZZ';
+// canaries لتصدير الحالة: توكن/كلمة مرور/جلسة/مفتاح — يجب ألا تظهر في الملف المصدر.
+const EXPORT_CANARY_TOKEN = 'EXPORT_ACCESS_TOKEN_CANARY_ZZZ';
+const EXPORT_CANARY_HASH = 'EXPORT_PASSWORD_HASH_CANARY_ZZZ';
+const EXPORT_CANARY_SID = 'EXPORT_SESSION_SID_CANARY_ZZZ';
 
 /** حالة مراقبة محفوظة: قرار تصعيد + رد مُسلَّم + خطأ بنص حر (لاختبار التنقية). */
 const seededWatcherState = {
@@ -81,6 +86,13 @@ const seededWatcherState = {
 };
 
 function seedState(): void {
+  writeFileSync(join(stateDir, '.gharabi-state.json'), JSON.stringify({
+    schemaVersion: 1,
+    users: [{ id: 'owner', name: 'مالك الاختبار', email: 'owner@example.com', role: 'owner', roleTitleArabic: 'مالك', active: true, passwordHash: EXPORT_CANARY_HASH, salt: 'EXPORT_SALT_CANARY_ZZZ' }],
+    revokedSessions: [{ sid: EXPORT_CANARY_SID, exp: Date.now() + 60_000 }],
+    platformConnections: [{ platform: 'youtube', status: 'connected', providerVerified: true, accessToken: EXPORT_CANARY_TOKEN, refreshToken: EXPORT_CANARY_TOKEN }],
+    workspace: { products: [{ id: 'p1', name: 'منتج آمن' }], providerTokens: { youtube: EXPORT_CANARY_TOKEN } },
+  }, null, 2));
   writeFileSync(join(stateDir, 'youtubeWatcher.json'), JSON.stringify(seededWatcherState, null, 2));
   // تقرير دورة إدراكية محفوظ يحمل نصاً حساساً في الحقول النصّية الحرة. الغرض: إثبات
   // أن /api/health و/api/readiness العامتين لا تُعلنان هذه الحقول (كانت lastObjective/
@@ -280,6 +292,25 @@ async function run(): Promise<void> {
     check('تقارير الإدراك محمية (401 بلا جلسة)', anonCognition.status === 401, String(anonCognition.status));
     const ownerCognition = await (await fetch(`${BASE}/api/agent/brain/cognition/reports`, { headers: auth })).json();
     check('التفاصيل النصّية للإدراك متاحة للمالك', ownerCognition.reports?.[0]?.currentGoal === LEAK_COGNITION && ownerCognition.reports?.[0]?.nextAction === LEAK_REPLY);
+
+    group('5) تصدير الحالة الطارئ: مالك فقط + تنقية كاملة');
+    const anonExport = await fetch(`${BASE}/api/owner/state-export`);
+    check('تصدير الحالة محمي (401 بلا جلسة)', anonExport.status === 401, String(anonExport.status));
+    const exportRes = await fetch(`${BASE}/api/owner/state-export`, { headers: auth });
+    check('المالك يقرأ تصدير الحالة (200)', exportRes.status === 200, String(exportRes.status));
+    check('التصدير gzip', String(exportRes.headers.get('content-type') || '').includes('application/gzip'), String(exportRes.headers.get('content-type')));
+    check('التصدير no-store', String(exportRes.headers.get('cache-control') || '').includes('no-store'));
+    check('ترويسة التنقية معلنة', exportRes.headers.get('x-gharabi-export-redacted') === 'true');
+    const rawExport = Buffer.from(await exportRes.arrayBuffer());
+    const exportText = gunzipSync(rawExport).toString('utf8');
+    check('لا توكن في ملف التصدير', !exportText.includes(EXPORT_CANARY_TOKEN));
+    check('لا كلمة مرور/بصمة في ملف التصدير', !exportText.includes(EXPORT_CANARY_HASH) && !exportText.includes('EXPORT_SALT_CANARY_ZZZ'));
+    check('لا معرّف جلسة في ملف التصدير', !exportText.includes(EXPORT_CANARY_SID));
+    const exportJson = JSON.parse(exportText);
+    check('التصدير من الذاكرة', exportJson.source === 'in-memory');
+    check('التصدير يحمل عدّادات', typeof exportJson.counts?.users === 'number' && typeof exportJson.counts?.products === 'number');
+    check('التصدير يحمل حالة الحفظ', typeof exportJson.persist?.failStreak === 'number');
+    check('المنتج الآمن يبقى في التصدير', exportJson.state?.workspace?.products?.[0]?.name === 'منتج آمن');
 
     console.log('\n' + '='.repeat(60));
     if (failures.length) {

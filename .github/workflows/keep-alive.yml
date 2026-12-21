@@ -13,7 +13,7 @@
 #     (= منتصف الليل بغداد) تقريباً.
 #   - مركز التعافي gharabi-recovery-center بلا أي تغيير (نادر الزيارة، ساعات ضئيلة).
 #
-# الطلب خفيف عمداً: GET واحد على /api/health فقط — لا يستدعي Gemini ولا أي منطق ثقيل،
+# الطلب خفيف عمداً: GET واحد على /healthz فقط — لا يستدعي Gemini ولا أي منطق ثقيل،
 # وغرضه الوحيد إبقاء عملية الخدمة صاحية.
 #
 # GitHub Actions مجانية بلا حدود هنا لأن الريبو عام — فلا تكلفة إضافية، ولا خدمة خارجية.
@@ -33,10 +33,10 @@ jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping /api/health (best-effort)
+      - name: Ping /healthz (best-effort)
         # best-effort: فشل الطلب لا يُفشل الـworkflow (قد تكون الخدمة في أول ثانية إيقاظ).
         run: |
-          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 https://al-gharabi-ai.onrender.com/api/health || echo "000")
+          code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 https://al-gharabi-ai.onrender.com/healthz || echo "000")
           echo "UTC now: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "HTTP status: ${code}"
           # ملاحظة: لا نستخدم exit 1 عند الفشل — النبضة best-effort فقط.

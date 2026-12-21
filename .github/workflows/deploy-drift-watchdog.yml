@@ -3,10 +3,10 @@
 # سبب القرار (لا يُختلق): رُصد فعلياً أن الإنتاج خدم commit قديماً (038830f من 04:58Z)
 # لساعات بينما دُفعت 6 commits إلى main (05:56Z→09:02Z) دون أي إعادة نشر — بلا تنبيه.
 # الاعتماد على auto-deploy وحده لا يكفي لأنه صامت عند الفشل/التخطّي. هذا الحارس يقارن
-# commit الإنتاج الفعلي (من /api/health الحي) بآخر commit على main، ويفتح/يحدّث تذكرة
+# commit الإنتاج الفعلي (من /healthz الحي) بآخر commit على main، ويفتح/يحدّث تذكرة
 # واحدة عند الانحراف، فيتحوّل العطل الصامت إلى إشعار مرئي.
 #
-# لا يكلف شيئاً: GitHub Actions مجاني للريبو العام، والطلب خفيف (GET واحد على /api/health).
+# لا يكلف شيئاً: GitHub Actions مجاني للريبو العام، والطلب خفيف (GET واحد على /healthz).
 # لا يلمس Render ولا أي سرّ — قراءة فقط.
 name: Deploy Drift Watchdog
 
@@ -34,8 +34,8 @@ jobs:
           HEAD=$(curl -s --max-time 30 -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/$REPO/commits/main" \
             | python3 -c "import sys,json;print(json.load(sys.stdin)['sha'])" || echo "")
-          PROD=$(curl -s --max-time 60 "https://al-gharabi-ai.onrender.com/api/health?t=$(date +%s)" \
-            | python3 -c "import sys,json;print(json.load(sys.stdin).get('deploy',{}).get('commit',''))" || echo "")
+          PROD=$(curl -s --max-time 60 "https://al-gharabi-ai.onrender.com/healthz?t=$(date +%s)" \
+            | python3 -c "import sys,json;print(json.load(sys.stdin).get('commit',''))" || echo "")
           echo "UTC: $(date -u +%FT%TZ)"
           echo "main HEAD:  $HEAD"
           echo "production: $PROD"

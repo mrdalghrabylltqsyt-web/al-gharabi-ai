@@ -3,6 +3,7 @@ import express from "express";
 import path from "path";
 import crypto from "crypto";
 import fs from "fs";
+import zlib from "zlib";
 import dotenv from "dotenv";
 import { AiEngine, type AiUsageGuard } from "./engine/ai/engine";
 import { createGeminiProvider } from "./engine/ai/provider";
@@ -110,6 +111,13 @@ import {
   jobAutomationPublicBlock,
 } from "./engine/social/jobAutomation";
 import { CONVERSATION_STATE_MAX, conversationLimitsPublicBlock } from "./engine/social/conversationLimits";
+import {
+  canStartPublish,
+  reconcileOnStartup,
+  classifyPublishResult,
+  type PublishAttempt,
+  type PublishAttemptState,
+} from "./engine/social/publishStateMachine";
 import { classifyConversation } from "./engine/brain/audience/conversationIntelligence";
 import { capabilityRow } from "./engine/brain/strategy/capabilityMatrix";
 import { registerDriveRoutes } from "./engine/dr/routes";
@@ -693,6 +701,18 @@ import {
   type StorageAdapter,
   type StorageStatus,
 } from "./engine/storage/adapter";
+import { STATE_EXPORT_MAX_BYTES, estimateStateExportBytes, streamStateExport } from "./engine/storage/stateExport";
+import { sanitizeDiagnosticText } from "./engine/storage/errorDiagnostics";
+import {
+  SafeBootRecovery,
+  bootFailureReport,
+  describeDatabaseTarget,
+  isMaintenanceAllowedRequest,
+  validateStateSnapshotForBoot,
+  type BootFailureReport,
+  type MaintenanceSnapshot,
+} from "./engine/storage/bootRecovery";
+import { evaluateExternalOperationGate, type ExternalOperationMode } from "./engine/ops/failClosedPolicy";
 import {
   accrueRenderUptime,
   accrueTransfer,
@@ -984,6 +1004,74 @@ app.use((req, res, next) => {
   (req as any).requestId = requestId;
   res.setHeader("X-Request-ID", requestId);
   next();
+});
+
+// ═══ وضع الصيانة الآمن (2026-12-20) ═══
+// عند تعذّر قراءة الحالة من Postgres لا تنهَر العملية: نبقى أحياء (/healthz)
+// ونعلن عدم الجاهزية (/api/health=503) ونمنع **كل** كتابة/تنفيذ خارجي/مؤقّت قبل
+// تسجيل أي مسار. المنطق الصافي في engine/storage/bootRecovery.ts ومُختبَر هناك.
+let safeBootRecovery: SafeBootRecovery | null = null;
+let backgroundServicesStarted = false;
+/**
+ * صيانة الإقلاع: تُفعَّل لحظة الاستماع على Postgres وقبل أول محاولة اتصال،
+ * فتُفتح النافذة و/healthz=200 خلال ثوانٍ حتى لو كان اتصال Neon بطيئاً.
+ * تُرفع عند نجاح تحميل الحالة، أو تُستبدل بحالة الفشل الحقيقية وإعادة المحاولة.
+ */
+let bootMaintenance: MaintenanceSnapshot | null = null;
+
+function isMaintenanceActive(): boolean {
+  return bootMaintenance !== null || safeBootRecovery?.snapshot().active === true;
+}
+
+function maintenanceSnapshot(): MaintenanceSnapshot {
+  if (safeBootRecovery) return safeBootRecovery.snapshot();
+  if (bootMaintenance) return { ...bootMaintenance };
+  return {
+    mode: "ready",
+    active: false,
+    since: null,
+    reason: "none",
+    attempts: 0,
+    lastAttemptAt: null,
+    nextRetryAt: null,
+    recoveredAt: null,
+    lastFailure: null,
+  };
+}
+
+/** يفتح بوابة الصيانة قبل أي محاولة اتصال — المنفذ يستجيب و/healthz=200 فوراً. */
+function beginBootMaintenance(): void {
+  bootMaintenance = {
+    mode: "maintenance",
+    active: true,
+    since: new Date().toISOString(),
+    reason: "booting",
+    attempts: 0,
+    lastAttemptAt: null,
+    nextRetryAt: null,
+    recoveredAt: null,
+    lastFailure: null,
+  };
+}
+
+/** يرفع بوابة صيانة الإقلاع فقط بعد تحميل حالة سليمة. */
+function endBootMaintenance(): void {
+  bootMaintenance = null;
+}
+
+app.use((req, res, next) => {
+  if (!isMaintenanceActive()) return next();
+  if (isMaintenanceAllowedRequest(req.method, req.path)) return next();
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Retry-After", "60");
+  return res.status(503).json({
+    success: false,
+    code: "MAINTENANCE_MODE",
+    mode: "maintenance",
+    error: "الخدمة في وضع صيانة آمن: قاعدة البيانات غير متاحة، وأُوقفت كل الكتابات والتنفيذ الخارجي. لا يُحفظ أي تغيير الآن.",
+    database: maintenanceSnapshot().reason,
+    requestId: (req as any).requestId,
+  });
 });
 
 // المهندس يرى كل طلب /api ينتهي بـ5xx أو يستغرق أكثر من 15 ث — مع رسالة الخطأ الحقيقية
@@ -1333,20 +1421,104 @@ const idempotencyGuard: IdempotencyGuard = createIdempotencyGuard({
 });
 
 /**
- * F-07: يحجز عملية خارجية في المخزن الدائم قبل أي نداء مزود. عند الرفض (محجوز
- * حيّ أو منتهٍ بنجاح) يُعيد حظراً صريحاً (409) بلا أي نداء مزود؛ وعند تعذّر
- * المخزن يسمح بالتنفيذ (fail-open موثّق — `replyInFlightLock` يبقى طبقة أولى).
+ * F-07 (مُشدَّد في المرحلة 0-ب): يحجز عملية خارجية في المخزن الدائم قبل أي نداء
+ * مزود. **fail-closed**: إن لم يكن الخزن جاهزاً/سليماً أو فشل الحفظ، أو تعذّر
+ * تثبيت الحجز، يُمنع التنفيذ (503) ولا يُرسَل أي نداء. الحظر 409 فقط عند حجز
+ * قائم/مكتمل. لا يُفسَّر `backend_unavailable` كإذن بالتنفيذ أبداً.
  */
+/** سقف انتظار تثبيت الحالة قبل الإجراء اليدوي. يمنع طلباً معلّقاً بلا نهاية. */
+const MANUAL_PERSIST_TIMEOUT_MS = 50_000;
+
 async function beginExternalOperation(input: {
   platform: string;
   operation: IdempotencyOperation;
   targetId: string;
   contentId?: string;
   idempotencyKey?: string;
+  mode?: ExternalOperationMode;
 }): Promise<{ key: string; blocked: { status: number; body: any } | null }> {
   const key = buildIdempotencyKey(input);
+  const health = storageAdapter.status();
+  const mode: ExternalOperationMode = input.mode === "owner_manual" ? "owner_manual" : "automatic";
+  const gate = evaluateExternalOperationGate({
+    storageReady,
+    storageHealthy: health.healthy === true,
+    failStreak: persistStats.failStreak,
+    mode,
+  });
+  if (gate.decision === "block") {
+    const automatic = gate.reason === "automatic_persist_failing";
+    return {
+      key,
+      blocked: {
+        status: 503,
+        body: {
+          success: false,
+          code: "STORAGE_WRITE_UNAVAILABLE",
+          reason: gate.reason,
+          error: gate.reason === "storage_unavailable"
+            ? "الخزن غير جاهز؛ أُوقف التنفيذ الخارجي (fail-closed) ولم يُرسَل أي نداء مزود. أصلح الخزن ثم أعد المحاولة."
+            : automatic
+              ? "فشل الحفظ؛ أُوقف التنفيذ التلقائي الخارجي (fail-closed) ولم يُرسَل أي نداء مزود."
+              : "تعذّر تثبيت الحالة كتابةً قبل الإجراء اليدوي؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.",
+          mode,
+          failStreak: persistStats.failStreak,
+          lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+          lastPersistError,
+          storageDetail: health.detail,
+        },
+      },
+    };
+  }
+  // الإجراء اليدوي وحده يُحاول تثبيت الحالة كتابةً حقيقية أولاً. إن نجح صار
+  // الحفظ سليماً فعلاً واستُكمل الإجراء؛ وإن فشل يُحجب. لا إرسال يدوي فوق حفظ
+  // فاشل بلا إثبات كتابة، لأن سجل الموافقة/الرد قد يضيع بعد restart.
+  if (gate.decision === "retry_persist_then_allow") {
+    try {
+      await withTimeout(persistCriticalNowStrict(), MANUAL_PERSIST_TIMEOUT_MS, "manual_persist");
+    } catch (error: any) {
+      const timedOut = String(error?.message || "").includes("انتهت مهلة");
+      return {
+        key,
+        blocked: {
+          status: 503,
+          body: {
+            success: false,
+            code: "STORAGE_WRITE_UNAVAILABLE",
+            reason: timedOut ? "manual_persist_timeout" : "manual_persist_failed",
+            error: timedOut
+              ? `تجاوز تثبيت الحالة ${Math.round(MANUAL_PERSIST_TIMEOUT_MS / 1000)} ثانية؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.`
+              : "تعذّر تثبيت الحالة كتابةً قبل الإجراء اليدوي؛ أُوقف الإرسال (fail-closed) ولم يُرسَل أي نداء مزود.",
+            mode,
+            timeoutMs: MANUAL_PERSIST_TIMEOUT_MS,
+            failStreak: persistStats.failStreak,
+            lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+            lastPersistError: String(error?.code || error?.message || lastPersistError || "persist_failed").slice(0, 120),
+            storageDetail: health.detail,
+          },
+        },
+      };
+    }
+  }
   const result = await idempotencyGuard.reserve(key, { ttlMs: IDEMPOTENCY_RESERVATION_TTL_MS });
   if (reservationAllowsExecution(result)) return { key, blocked: null };
+  if (result.reason === "backend_unavailable") {
+    return {
+      key,
+      blocked: {
+        status: 503,
+        body: {
+          success: false,
+          code: "IDEMPOTENCY_BACKEND_UNAVAILABLE",
+          reason: result.reason,
+          error: "تعذّر تثبيت حجز منع التكرار في المخزن الدائم؛ أُوقف التنفيذ الخارجي (fail-closed) ولم يُرسَل أي نداء مزود.",
+          failStreak: persistStats.failStreak,
+          lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+          lastPersistError,
+        },
+      },
+    };
+  }
   const done = result.reason === "already_done";
   return {
     key,
@@ -1627,7 +1799,7 @@ function freeTierUsageHealthBlock(): any {
       usedPercent: null,
       alertThresholdPercent: USAGE_ALERT_THRESHOLD,
       warning: false,
-      note: 'لم أجد واجهة REST بسيطة لقراءة حجم القاعدة الحقيقي من داخل التطبيق (يتطلّب psql/اللوحة). الحدّ المجاني الموثّق 0.5 GiB/مشروع — لم أُضف استعلاماً غير مُختبَر لتفادي أي أثر. مقياس Drive API أدناه صار measured فعلياً.',
+      note: 'القياس الحقيقي متاح للمالك عبر GET /api/owner/storage-diagnostics (pg_database_size + pg_total_relation_size + pg_column_size لكل مفتاح). حد Neon Free الموثّق (2026-12-14): 1 GB Postgres لكل مشروع و20 GB للحساب، و100 CU-hours لكل مشروع شهرياً. هذا المؤشر تقديري حتى تُقرأ الأرقام الفعلية من المسار.',
     },
     renderUptime: render,
     driveApi: driveApi,
@@ -1726,6 +1898,8 @@ for (const entry of Array.isArray(persisted.userRevocations) ? persisted.userRev
 }
 const serverUsers: ServerUser[] = persisted.users;
 const workspace = persisted.workspace;
+// سجل محاولات النشر الدائم (آلة الحالات): يمنع النشر الثاني بعد نجاح لم يُحفظ.
+if (!Array.isArray((workspace as any).publishAttempts)) (workspace as any).publishAttempts = [];
 // المرحلة 5: بيانات المعرض المؤكدة تُملأ للحقول **الفارغة فقط** (لا تطمس أي قيمة
 // قائمة أدخلها المالك). تُطبَّق على الإقلاع أيضاً داخل `applyStateSnapshot` بعد
 // قراءة Postgres. لا تُضاف أي بيانات ضمان (قرار المالك).
@@ -5686,7 +5860,7 @@ app.post("/api/platforms/whatsapp/reply", requireOwner, async (req, res) => {
     commentText: typeof req.body?.commentText === "string" ? req.body.commentText : "",
     productId: typeof req.body?.productId === "string" ? req.body.productId.trim() : "",
     productName: typeof req.body?.productName === "string" ? req.body.productName.trim() : "",
-  }, user.id);
+  }, user.id, "owner_manual");
   return res.status(result.status).json(result.body);
 });
 
@@ -5827,6 +6001,7 @@ async function executeMetaCommentReply(
   platform: 'facebook' | 'instagram',
   input: { externalId: string; text: string; commentText?: string; productId?: string; productName?: string; idempotencyKey?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const text = String(input.text || '').trim();
@@ -5879,7 +6054,7 @@ async function executeMetaCommentReply(
 
     // 3) F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات): من نجح
     //    حجزه وحده يُرسل، فلا رد مكرر بعد إعادة التشغيل ولا عبر نسختين.
-    const idem = await beginExternalOperation({ platform, operation: 'comment_reply', targetId: externalId, idempotencyKey });
+    const idem = await beginExternalOperation({ platform, operation: 'comment_reply', targetId: externalId, idempotencyKey, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -5940,6 +6115,7 @@ async function executeMetaMessageReply(
   platform: 'facebook' | 'instagram',
   input: { externalId: string; recipientId?: string; text: string; commentText?: string; productId?: string; productName?: string; idempotencyKey?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const recipientId = String(input.recipientId || '').trim();
@@ -5991,7 +6167,7 @@ async function executeMetaMessageReply(
     const guardExternalId = externalId || `${platform}-msg:${targetRecipient}`;
     // F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات) — يغلق سباق
     //    «فحص منع التكرار ← انتظار شبكي ← تسجيل متأخر» عبر العمليات.
-    const idem = await beginExternalOperation({ platform, operation: 'message_reply', targetId: guardExternalId, idempotencyKey });
+    const idem = await beginExternalOperation({ platform, operation: 'message_reply', targetId: guardExternalId, idempotencyKey, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -6051,6 +6227,7 @@ async function executeMetaMessageReply(
 async function executeTelegramMessageReply(
   input: { externalId: string; text: string; commentText?: string; productId?: string; productName?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const text = String(input.text || '').trim();
@@ -6100,7 +6277,7 @@ async function executeTelegramMessageReply(
     }
 
     // F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات).
-    const idem = await beginExternalOperation({ platform: 'telegram', operation: 'message_reply', targetId: externalId });
+    const idem = await beginExternalOperation({ platform: 'telegram', operation: 'message_reply', targetId: externalId, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -6149,6 +6326,7 @@ async function executeTelegramMessageReply(
 async function executeWhatsAppMessageReply(
   input: { externalId: string; recipientId?: string; text: string; commentText?: string; productId?: string; productName?: string; idempotencyKey?: string },
   actor: string,
+  mode: ExternalOperationMode = "automatic",
 ): Promise<MetaReplyResult> {
   const externalId = String(input.externalId || '').trim();
   const recipientId = String(input.recipientId || '').trim();
@@ -6196,7 +6374,7 @@ async function executeWhatsAppMessageReply(
     }
 
     const guardExternalId = externalId || `whatsapp-msg:${targetRecipient}`;
-    const idem = await beginExternalOperation({ platform: 'whatsapp', operation: 'message_reply', targetId: guardExternalId, idempotencyKey });
+    const idem = await beginExternalOperation({ platform: 'whatsapp', operation: 'message_reply', targetId: guardExternalId, idempotencyKey, mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
 
@@ -6658,7 +6836,7 @@ app.post("/api/platforms/facebook/reply", requireOwner, async (req,res)=>{
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
     productId:typeof req.body?.productId==="string"?req.body.productId:"",
     productName:typeof req.body?.productName==="string"?req.body.productName:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -6673,7 +6851,7 @@ app.post("/api/platforms/facebook/message-reply", requireOwner, async (req,res)=
     recipientId:typeof req.body?.recipientId==="string"?req.body.recipientId:"",
     text:typeof req.body?.text==="string"?req.body.text:"",
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -6786,7 +6964,7 @@ app.post("/api/platforms/instagram/reply", requireOwner, async (req,res)=>{
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
     productId:typeof req.body?.productId==="string"?req.body.productId:"",
     productName:typeof req.body?.productName==="string"?req.body.productName:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -6801,7 +6979,7 @@ app.post("/api/platforms/instagram/message-reply", requireOwner, async (req,res)
     recipientId:typeof req.body?.recipientId==="string"?req.body.recipientId:"",
     text:typeof req.body?.text==="string"?req.body.text:"",
     commentText:typeof req.body?.commentText==="string"?req.body.commentText:"",
-  },user.id);
+  },user.id,"owner_manual");
   res.status(result.status).json(result.body);
 });
 
@@ -7681,7 +7859,7 @@ app.get("/api/platforms/youtube/comments", authenticateToken, async (req, res) =
  * حساب المعرض → rate limit → comments.insert. يستخدمه المسار الخارجي والعقل
  * المركزي معاً فلا يوجد مسار يتجاوز بوابة. لا يُسجَّل `sent` بلا معرّف من Google.
  */
-async function executeYouTubeReply(input: { commentId: string; text: string; commentText?: string; productId?: string }, actor: string): Promise<{ status: number; body: any }> {
+async function executeYouTubeReply(input: { commentId: string; text: string; commentText?: string; productId?: string }, actor: string, mode: ExternalOperationMode = "automatic"): Promise<{ status: number; body: any }> {
   const started = Date.now();
   const parentCommentId = String(input.commentId || "").trim();
   const text = String(input.text || "").trim();
@@ -7721,7 +7899,7 @@ async function executeYouTubeReply(input: { commentId: string; text: string; com
   // منع الرد المكرر عبر معرّف التعليق + بصمة النص (حماية replay/retry).
   // F-07: حجز دائم **قبل** أي نداء مزود (وهو السلطة عبر العمليات) — يمنع رداً
   // مكرراً بعد إعادة التشغيل أو عبر نسختين (يدوي + مراقب تلقائي معاً).
-  const idem = await beginExternalOperation({ platform: "youtube", operation: "comment_reply", targetId: parentCommentId });
+  const idem = await beginExternalOperation({ platform: "youtube", operation: "comment_reply", targetId: parentCommentId, mode });
   if (idem.blocked) return idem.blocked;
   idemKey = idem.key;
   const history: ReplyRecord[] = ((workspace as any).socialReplies || []).map((r: any) => ({ externalId: r.externalId, replyFingerprint: r.replyFingerprint, repliedAt: r.repliedAt }));
@@ -11099,10 +11277,10 @@ async function decideCommercialDraft(draftId: string, rawKindInput: unknown, edi
   const productId = draft.productId || undefined;
   const sendText = updated.approvedText || updated.text;
   const res_ = draft.platform === 'whatsapp'
-    ? await executeWhatsAppMessageReply({ externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval')
+    ? await executeWhatsAppMessageReply({ externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval', 'owner_manual')
     : draft.kind === 'message'
-      ? await executeMetaMessageReply(draft.platform as any, { externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval')
-      : await executeMetaCommentReply(draft.platform as any, { externalId: draft.externalId, text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval');
+      ? await executeMetaMessageReply(draft.platform as any, { externalId: draft.externalId, recipientId: String(draft.recipientId || ''), text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval', 'owner_manual')
+      : await executeMetaCommentReply(draft.platform as any, { externalId: draft.externalId, text: sendText, commentText: lead?.lastCustomerText || '', productId, idempotencyKey: draft.idempotencyKey || undefined }, 'commercial-owner-approval', 'owner_manual');
   const delivered = Boolean(res_.body?.delivered && res_.body?.providerReplyId);
   updated = markDraftDelivery(updated, { sent: delivered, providerReplyId: res_.body?.providerReplyId || null, error: res_.body?.error || null });
   const idx = commercialDrafts.findIndex((d) => d.id === draft.id);
@@ -11152,7 +11330,7 @@ function recentThreadsPostIds(nowMs: number): string[] {
 }
 
 /** منفّذ الرد الحقيقي على تعليق Threads (= رد على رد الزبون) — كل البوابات هنا. */
-async function executeThreadsCommentReply(input: { externalId: string; text: string; commentText?: string; productId?: string }, actor: string): Promise<{ status: number; body: any }> {
+async function executeThreadsCommentReply(input: { externalId: string; text: string; commentText?: string; productId?: string }, actor: string, mode: ExternalOperationMode = "automatic"): Promise<{ status: number; body: any }> {
   const externalId = String(input.externalId || '').trim();
   const text = String(input.text || '').trim();
   const commentText = typeof input.commentText === 'string' ? input.commentText : '';
@@ -11183,7 +11361,7 @@ async function executeThreadsCommentReply(input: { externalId: string; text: str
     const safety = analyzeBusinessClaims(text, buildFactsForProduct(product, Number(product?.downPaymentPercent || 0), Number(product?.durationMonths || 0)));
     if (!safety.safe) return { status: 422, body: { success: false, error: 'نص الرد يحمل عرضاً تجارياً غير مسجّل، وأُوقف قبل الإرسال.', contentSafety: { safe: false, violations: safety.blocked.map((v) => v.detail) } } };
     // حجز النتيجة قبل أي نداء مزوّد (لا رد مكرر بعد إعادة التشغيل).
-    const idem = await beginExternalOperation({ platform: 'threads', operation: 'comment_reply', targetId: externalId, idempotencyKey: '' });
+    const idem = await beginExternalOperation({ platform: 'threads', operation: 'comment_reply', targetId: externalId, idempotencyKey: '', mode });
     if (idem.blocked) return idem.blocked;
     idemKey = idem.key;
     const history: ReplyRecord[] = ((workspace as any).socialReplies || []).filter((r: any) => r.platform === 'threads').map((r: any) => ({ externalId: r.externalId, replyFingerprint: r.replyFingerprint, repliedAt: r.repliedAt, idempotencyKey: r.idempotencyKey }));
@@ -11379,12 +11557,12 @@ async function dispatchOutboundApproval(r: OutboundApprovalRequest, text: string
   const recipientId = String(r.recipientId || '');
   const productId = r.productId || undefined;
   let res: { status: number; body: any };
-  if (ex === 'youtube_comment') res = await executeYouTubeReply({ commentId: externalId, text, commentText, productId }, actorId);
-  else if (ex === 'meta_comment') res = await executeMetaCommentReply(r.platform as any, { externalId, text, commentText, productId }, actorId);
-  else if (ex === 'meta_message') res = await executeMetaMessageReply(r.platform as any, { externalId, recipientId, text, commentText, productId }, actorId);
-  else if (ex === 'threads_comment') res = await executeThreadsCommentReply({ externalId, text, commentText, productId }, actorId);
-  else if (ex === 'telegram_message') res = await executeTelegramMessageReply({ externalId, text, commentText, productId }, actorId);
-  else if (ex === 'whatsapp_message') res = await executeWhatsAppMessageReply({ externalId, recipientId, text, commentText, productId }, actorId);
+  if (ex === 'youtube_comment') res = await executeYouTubeReply({ commentId: externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'meta_comment') res = await executeMetaCommentReply(r.platform as any, { externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'meta_message') res = await executeMetaMessageReply(r.platform as any, { externalId, recipientId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'threads_comment') res = await executeThreadsCommentReply({ externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'telegram_message') res = await executeTelegramMessageReply({ externalId, text, commentText, productId }, actorId, "owner_manual");
+  else if (ex === 'whatsapp_message') res = await executeWhatsAppMessageReply({ externalId, recipientId, text, commentText, productId }, actorId, "owner_manual");
   else return { status: 422, delivered: false, providerReplyId: null, error: 'لا منفّذ إرسال لهذه العملية على هذه المنصة.', code: 'NO_EXECUTOR' };
   const providerReplyId = String(res.body?.providerReplyId || res.body?.externalReplyId || '') || null;
   const delivered = Boolean(res.body?.delivered && providerReplyId);
@@ -12462,7 +12640,7 @@ app.post("/api/agent/youtube/watcher/review", requireOwner, async (req, res) => 
     const productRes = resolveYouTubeVideoProduct(entry.videoId);
     const priceReply = verifiedProductFactsForReply({ product: productRes.product, commentText: String(entry.text || "") });
     const text = String(req.body?.text || "").trim() || (priceReply.verified ? priceReply.replyText : watcherIraqiReply(String(entry.text || "")));
-    const result = await executeYouTubeReply({ commentId, text, commentText: String(entry.text || ""), productId: priceReply.verified ? String(priceReply.product?.id || "") : "" }, user.id);
+    const result = await executeYouTubeReply({ commentId, text, commentText: String(entry.text || ""), productId: priceReply.verified ? String(priceReply.product?.id || "") : "" }, user.id, "owner_manual");
     if (result.status !== 200 || !result.body?.delivered) {
       // لا نُسجّل قراراً ناجحاً ولا نغيّر الحالة عند فشل الإرسال — نُبلّغ السبب الدقيق.
       audit(user.id, "youtube_watcher_review_allow_reply_failed", `youtube:${commentId}:${result.body?.code || result.status}`);
@@ -12784,7 +12962,7 @@ app.post("/api/platforms/youtube/reply", requireOwner, async (req, res) => {
     text: typeof req.body?.text === "string" ? req.body.text : "",
     commentText: typeof req.body?.commentText === "string" ? req.body.commentText : "",
     productId: typeof req.body?.productId === "string" ? req.body.productId : "",
-  }, user.id);
+  }, user.id, "owner_manual");
   return res.status(result.status).json(result.body);
 });
 
@@ -12816,7 +12994,7 @@ async function executeYouTubePublish(input: {
 }, actor: string): Promise<{ status: number; body: any }> {
   const started = Date.now();
   if (!input.postId) return logPublishAttempt("youtube", started, await executeYouTubePublishInner(input, actor));
-  const idem = await beginExternalOperation({ platform: "youtube", operation: "publish", targetId: String(input.postId) });
+  const idem = await beginExternalOperation({ platform: "youtube", operation: "publish", targetId: String(input.postId), mode: input.mode === "manual" ? "owner_manual" : "automatic" });
   if (idem.blocked) return logPublishAttempt("youtube", started, idem.blocked);
   let outcome: IdempotencyFinishStatus | null = "failed";
   try {
@@ -12851,6 +13029,7 @@ app.post("/api/platforms/youtube/publish", express.json({ limit: CONTENT_UPLOAD_
     mediaRef: typeof req.body?.mediaRef === "string" ? req.body.mediaRef : undefined,
     queueItemId: typeof req.body?.queueItemId === "string" ? req.body.queueItemId : undefined,
     productId: typeof req.body?.productId === "string" ? req.body.productId : undefined,
+    mode: "manual",
   }, user.id);
   return res.status(result.status).json(result.body);
 });
@@ -14063,31 +14242,188 @@ async function executePlatformPublishInner(platform: string, body: any, actor: s
  * المفتاح = المنصة + العملية + معرّف المنشور الداخلي. غياب معرّف المنشور (نشر
  * مباشر بلا منشور مسجّل) يبقى بلا حجز دائم — لا معرّف هدف ثابت لمنع تكرار صحيح.
  */
-async function executePlatformPublish(platform: string, body: any, actor: string): Promise<{ status: number; body: any }> {
+const PUBLISH_ATTEMPT_MAX = 1000;
+function publishAttemptKeyFor(platform: string, postId: string): string { return `${platform}:publish:${postId}`; }
+function findPublishAttempt(key: string): PublishAttempt | null {
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  return list.find((attempt) => attempt.key === key) || null;
+}
+function upsertPublishAttempt(attempt: PublishAttempt): PublishAttempt {
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  const index = list.findIndex((item) => item.key === attempt.key);
+  if (index >= 0) list[index] = attempt; else list.unshift(attempt);
+  if (list.length > PUBLISH_ATTEMPT_MAX) list.length = PUBLISH_ATTEMPT_MAX;
+  (workspace as any).publishAttempts = list;
+  return attempt;
+}
+/** يثبّت حالة المحاولة على القرص؛ يرمي إن لم تُحفظ (فلا نداء مزود بلا حالة دائمة). */
+async function persistPublishAttemptStrict(attempt: PublishAttempt): Promise<void> {
+  upsertPublishAttempt(attempt);
+  await persistCriticalNowStrict();
+}
+/**
+ * عند الإقلاع: كل `publishing` انقطع بلا نتيجة يُحوَّل إلى
+ * `unknown_needs_reconciliation`. لا يُعاد النشر تلقائياً — المطابقة أو المالك.
+ */
+async function reconcilePublishAttemptsOnStartup(reason: string): Promise<{ reconciled: number; pending: number; jobsReconciled: number }> {
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  let reconciled = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const next = reconcileOnStartup(list[i], Date.now());
+    if (next !== list[i]) { list[i] = next; reconciled += 1; }
+  }
+  let jobsReconciled = 0;
+  for (const job of automationJobs as any[]) {
+    if (job.status !== "publishing") continue;
+    const started = Date.parse(job.publishingAt || job.updatedAt || job.createdAt || "");
+    if (Number.isFinite(started) && Date.now() - started < 2 * 60 * 1000) continue;
+    job.status = "unknown_needs_reconciliation";
+    job.publishState = "unknown_needs_reconciliation";
+    job.lastError = "انقطع التنفيذ بعد publishing وقبل تثبيت النتيجة؛ لا يُعاد قبل المطابقة أو قرار المالك.";
+    jobsReconciled += 1;
+  }
+  const pending = list.filter((a) => a.state === "publishing" || a.state === "unknown_needs_reconciliation").length;
+  if (reconciled > 0 || jobsReconciled > 0) {
+    try {
+      await persistCriticalNowStrict();
+      console.warn(`[publish-state] ${reason}: reconciled=${reconciled} jobs=${jobsReconciled} pending=${pending} — no automatic republish`);
+    } catch (error: any) {
+      console.error(`[publish-state] ${reason}: reconcile persist failed code=${String(error?.code || "unknown").slice(0, 40)} reconciled=${reconciled} jobs=${jobsReconciled}`);
+    }
+  }
+  return { reconciled, pending, jobsReconciled };
+}
+
+function newPublishAttempt(platform: string, postId: string, nowIso: string): PublishAttempt {
+  return {
+    key: publishAttemptKeyFor(platform, postId),
+    platform, postId,
+    state: "ready",
+    createdAt: nowIso, updatedAt: nowIso,
+    claimedAt: null, publishingAt: null, finishedAt: null,
+    providerPostId: null, externalVideoId: null,
+    code: null, error: null, retryable: true,
+    reconciledAt: null, reconciliationNote: null,
+  };
+}
+
+async function executePlatformPublish(platform: string, body: any, actor: string, mode: ExternalOperationMode = "automatic"): Promise<{ status: number; body: any }> {
   const publishTargetId = typeof body?.postId === "string" && body.postId.trim() ? body.postId.trim() : "";
   const started = Date.now();
   if (!publishTargetId) return logPublishAttempt(platform, started, await executePlatformPublishInner(platform, body, actor));
-  const idem = await beginExternalOperation({ platform, operation: "publish", targetId: publishTargetId });
-  if (idem.blocked) return logPublishAttempt(platform, started, idem.blocked);
-  let outcome: IdempotencyFinishStatus | null = "failed";
-  try {
-    const result = logPublishAttempt(platform, started, await executePlatformPublishInner(platform, body, actor));
-    // F-07: 200 = نجح/تهيئة مقبولة (TikTok publishing)؛ pendingRetry = انتظار حصة
-    // مقصود (pending_quota لا done)؛ وإلا يُصنَّف الفشل (انقطاع ≠ فشل مؤكد).
-    outcome = classifyExternalOperationOutcome({
-      ok: result.status === 200,
-      pending: result.body?.pendingRetry === true,
-      failureKind: providerFailureKind(result.body?.code),
+  const attemptKey = publishAttemptKeyFor(platform, publishTargetId);
+  const existing = findPublishAttempt(attemptKey);
+  const gate = canStartPublish(existing);
+  if (!gate.allow) {
+    return logPublishAttempt(platform, started, {
+      status: 409,
+      body: {
+        success: false,
+        code: gate.code,
+        error: gate.code === "IDEMPOTENT_ALREADY_COMPLETED"
+          ? "نُشر هذا الهدف بنجاح سابقاً؛ لا نشر ثانٍ."
+          : "آخر محاولة نشر لهذا الهدف لم تُثبت نتيجتها بعد (publishing/unknown). لا يُعاد النشر قبل مطابقة المنصة أو قرار المالك.",
+        attempt: existing,
+      },
     });
-    return result;
-  } finally {
-    await endExternalOperation(idem.key, outcome);
   }
+  const idem = await beginExternalOperation({ platform, operation: "publish", targetId: publishTargetId, mode });
+  if (idem.blocked) return logPublishAttempt(platform, started, idem.blocked);
+
+  let attempt = existing || newPublishAttempt(platform, publishTargetId, new Date().toISOString());
+  const nowIso = new Date().toISOString();
+  attempt = { ...attempt, state: "claimed", claimedAt: nowIso, updatedAt: nowIso, code: null, error: null };
+  try {
+    // 1) claimed ثم publishing — **قبل** أي نداء مزود. فشل أي كتابة = لا نداء.
+    await persistPublishAttemptStrict(attempt);
+    attempt = { ...attempt, state: "publishing", publishingAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    await persistPublishAttemptStrict(attempt);
+  } catch (error: any) {
+    await endExternalOperation(idem.key, "failed").catch(() => { /* يبقى الحجز حتى TTL */ });
+    return logPublishAttempt(platform, started, {
+      status: 503,
+      body: {
+        success: false,
+        code: "PUBLISH_STATE_NOT_PERSISTED",
+        error: "تعذّر تثبيت حالة publishing في المخزن الدائم؛ أُوقف النشر قبل أي نداء مزود (fail-closed).",
+        attempt,
+        persistError: String(error?.code || error?.message || "persist_failed").slice(0, 80),
+      },
+    });
+  }
+
+  let result: { status: number; body: any };
+  try {
+    result = logPublishAttempt(platform, started, await executePlatformPublishInner(platform, body, actor));
+  } catch (error: any) {
+    const cls = classifyPublishResult({ ok: false, failureKind: "network_after_send", code: "EXCEPTION_AFTER_SEND", error: String(error?.message || error).slice(0, 200) });
+    const next = { ...attempt, state: cls.state, code: cls.code, error: String(error?.message || error).slice(0, 300), retryable: cls.retryable, finishedAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    let persisted = true;
+    try { await persistPublishAttemptStrict(next); } catch { persisted = false; }
+    await endExternalOperation(idem.key, null).catch(() => { /* يبقى reserved */ });
+    return { status: persisted ? 502 : 503, body: {
+      success: false,
+      code: persisted ? cls.code : "PUBLISH_STATE_NOT_PERSISTED",
+      error: persisted
+        ? "انقطع نداء المزود بعد الإرسال؛ الحالة unknown_needs_reconciliation ولا يُعاد النشر قبل المطابقة."
+        : "فشل النداء وفشل تثبيت النتيجة؛ الحالة الدائمة publishing ولا يُعاد النشر قبل المطابقة.",
+      attempt: next,
+      providerMayHavePublished: true,
+    } };
+  }
+
+  const providerPostId = result.body?.providerPostId || result.body?.providerPublishId || null;
+  const externalVideoId = result.body?.externalVideoId || null;
+  const cls = classifyPublishResult({
+    ok: result.status === 200,
+    pendingRetry: result.body?.pendingRetry === true,
+    failureKind: providerFailureKind(result.body?.code),
+    providerPostId, externalVideoId,
+    code: result.body?.code || null,
+    error: result.body?.error || null,
+  });
+  const next: PublishAttempt = {
+    ...attempt,
+    state: cls.state,
+    providerPostId: providerPostId || attempt.providerPostId,
+    externalVideoId: externalVideoId || attempt.externalVideoId,
+    code: cls.code,
+    error: cls.state === "published" ? null : (result.body?.error || null),
+    retryable: cls.retryable,
+    finishedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  let persisted = true;
+  try { await persistPublishAttemptStrict(next); } catch { persisted = false; }
+  const outcome: IdempotencyFinishStatus | null = cls.state === "published"
+    ? "done"
+    : cls.state === "unknown_needs_reconciliation"
+      ? null
+      : (result.body?.pendingRetry === true ? "pending_quota" : "failed");
+  await endExternalOperation(idem.key, outcome).catch(() => { /* الحالة الدائمة تحمي من التكرار */ });
+
+  if (!persisted) {
+    // المزود قد يكون نشر فعلاً. لا نُعلن نجاحاً غير مثبت، ولا نسمح بإعادة عمياء:
+    // الحالة الدائمة بقيت publishing فتمنع أي نشر ثانٍ.
+    return {
+      status: 503,
+      body: {
+        success: false,
+        code: "PUBLISH_STATE_NOT_PERSISTED",
+        error: "نُفِّذ النداء لكن تعذّر تثبيت نتيجته في المخزن الدائم. الحالة بقيت publishing؛ لا يُعاد النشر قبل المطابقة أو قرار المالك.",
+        providerPostId: providerPostId || null,
+        externalVideoId: externalVideoId || null,
+        providerMayHavePublished: true,
+        attempt: next,
+      },
+    };
+  }
+  return result;
 }
 
 app.post("/api/platforms/:platform/publish", requireOwner, async (req, res) => {
   const user = (req as any).user as { id: string };
-  const result = await executePlatformPublish(req.params.platform, req.body, user.id);
+  const result = await executePlatformPublish(req.params.platform, req.body, user.id, "owner_manual");
   return res.status(result.status).json(result.body);
 });
 /**
@@ -14798,6 +15134,194 @@ app.get("/api/system/backups", requireOwner, (_req, res) => {
   res.json({ success: true, backups, retention: 7, backend: storageAdapter.backend });
 });
 
+/**
+ * تصدير طارئ للمالك فقط (2026-12-19): نسخة قراءة فقط من الحالة في الذاكرة الآن،
+ * مضغوطة gzip، بعد تنقية كل سرّ/توكن/كلمة مرور/معرّف جلسة. لا تُكتب أي حالة
+ * ولا تُستدعى أي قراءة من القاعدة؛ المصدر هو الذاكرة وحدها.
+ */
+app.get("/api/owner/state-export", requireOwner, async (_req, res) => {
+  try {
+    const state = buildPersistedState();
+    const storage = storageStatus();
+    const write = typeof storageAdapter.writeHealth === "function" ? storageAdapter.writeHealth() : null;
+    const w = (state as any).workspace || {};
+    const counts = {
+      users: Array.isArray((state as any).users) ? (state as any).users.length : 0,
+      audit: Array.isArray((state as any).audit) ? (state as any).audit.length : 0,
+      jobs: Array.isArray((state as any).jobs) ? (state as any).jobs.length : 0,
+      platformConnections: Array.isArray((state as any).platformConnections) ? (state as any).platformConnections.length : 0,
+      products: Array.isArray(w.products) ? w.products.length : 0,
+      posts: Array.isArray(w.posts) ? w.posts.length : 0,
+      socialComments: Array.isArray(w.socialComments) ? w.socialComments.length : 0,
+      socialReplies: Array.isArray(w.socialReplies) ? w.socialReplies.length : 0,
+      publishRecords: Array.isArray(w.publishRecords) ? w.publishRecords.length : 0,
+      publishAttempts: Array.isArray(w.publishAttempts) ? w.publishAttempts.length : 0,
+    };
+    const meta = {
+      generatedAt: new Date().toISOString(),
+      persist: {
+        requested: persistStats.requested,
+        attempted: persistStats.attempted,
+        succeeded: persistStats.succeeded,
+        failed: persistStats.failed,
+        written: persistStats.written,
+        coalesced: persistStats.coalesced,
+        failStreak: persistStats.failStreak,
+        failingSince: persistStats.failingSince,
+        lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+        lastError: lastPersistError,
+      },
+      storage: {
+        backend: storage.backend,
+        healthy: storage.healthy,
+        detail: storage.detail,
+        durable: storage.durable,
+        write,
+      },
+      counts,
+    };
+    // سقف قبل البثّ: لا نبني نصاً كاملاً ولا نستهلك ذاكرة غير محدودة.
+    const estimatedBytes = estimateStateExportBytes(state, meta);
+    if (estimatedBytes > STATE_EXPORT_MAX_BYTES) {
+      return res.status(413).json({
+        success: false,
+        code: "STATE_EXPORT_TOO_LARGE",
+        error: "حجم الحالة أكبر من سقف التصدير الآمن؛ لم يُبنَ أي نص كامل في الذاكرة.",
+        guidance: "استخدم /api/system/export أو نسخة DR، أو صدّر بعد ضغط/تقليم السجلات. السقف الحالي 32MB غير مضغوط.",
+        estimatedBytes,
+        limitBytes: STATE_EXPORT_MAX_BYTES,
+        counts,
+      });
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    res.setHeader("Content-Type", "application/gzip");
+    res.setHeader("Content-Disposition", `attachment; filename="gharabi-state-${stamp}.json.gz"`);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Gharabi-Export-Redacted", "true");
+    res.setHeader("X-Gharabi-Export-Estimated-Bytes", String(estimatedBytes));
+    await streamStateExport(res, state, meta);
+  } catch (error: any) {
+    if (res.headersSent) {
+      try { res.destroy(); } catch { /* العميل انقطع */ }
+      return;
+    }
+    res.status(500).json({
+      success: false,
+      code: "STATE_EXPORT_FAILED",
+      error: "تعذّر بناء نسخة الحالة من الذاكرة.",
+      detail: String(error?.code || error?.message || "export_failed").slice(0, 120),
+    });
+  }
+});
+
+/**
+ * تشخيص الخزن للمالك (2026-12-19): كل مفتاح في gharabi_state بحجم pg_column_size،
+ * وحجم الجدول الكلي/الheap/الفهارس، وعدد الصفوف، وحجم القاعدة، مقابل حد Neon
+ * المجاني الموثّق. قراءة فقط، ولا يعيد أي قيمة أو سرّ. تُظهر أيضاً سلسلة فشل
+ * الحفظ وآخر نجاح فعلي، فلا يُعلن «سليم» بلا دليل.
+ */
+app.get("/api/owner/storage-diagnostics", requireOwner, async (_req, res) => {
+  const status = storageStatus();
+  const write = typeof storageAdapter.writeHealth === "function" ? storageAdapter.writeHealth() : null;
+  const report = typeof storageAdapter.diagnosticsReport === "function"
+    ? await storageAdapter.diagnosticsReport().catch(() => null)
+    : null;
+  if (!report) {
+    return res.status(503).json({
+      success: false,
+      backend: status.backend,
+      code: "STORAGE_DIAGNOSTICS_UNAVAILABLE",
+      error: "تعذّر قراءة تشخيص الخزن الآن (القاعدة غير متاحة أو الاستعلام فشل). راجع سجل الخادم للسطر المنظّم storage_error.",
+      detail: status.detail,
+      write,
+      generatedAt: new Date().toISOString(),
+    });
+  }
+  const limitBytes = FREE_TIER_QUOTAS.neonStorageBytes;
+  const usedPercent = report.databaseBytes != null && limitBytes > 0 ? Math.round((report.databaseBytes / limitBytes) * 1000) / 10 : null;
+  res.json({
+    success: true,
+    backend: report.backend,
+    generatedAt: report.generatedAt,
+    source: report.source,
+    database: {
+      bytes: report.databaseBytes,
+      pretty: report.databasePretty,
+      limitBytes,
+      usedPercent,
+      limitSource: "Neon Free — 1 GB Postgres storage per project, 20 GB account total (neon.com/docs/introduction/plans, last updated 2026-12-14)",
+    },
+    table: {
+      name: "gharabi_state",
+      totalBytes: report.tableTotalBytes,
+      pretty: report.tablePretty,
+      heapBytes: report.tableHeapBytes,
+      indexBytes: report.tableIndexBytes,
+      payloadBytes: report.payloadBytes,
+      rowCount: report.rowCount,
+    },
+    keys: report.keys,
+    largest: report.largest,
+    notes: report.notes,
+    write,
+    persist: {
+      requested: persistStats.requested,
+      attempted: persistStats.attempted,
+      succeeded: persistStats.succeeded,
+      failed: persistStats.failed,
+      written: persistStats.written,
+      coalesced: persistStats.coalesced,
+      failStreak: persistStats.failStreak,
+      failingSince: persistStats.failingSince,
+      lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+      lastError: lastPersistError,
+    },
+    measurementSql: "docs/diagnostics/neon-measurement.sql",
+  });
+});
+
+/** سجل محاولات النشر الدائم — للمالك فقط، بلا أسرار ولا محتوى. */
+app.get("/api/owner/publish/attempts", requireOwner, (_req, res) => {
+  const attempts = (((workspace as any).publishAttempts || []) as PublishAttempt[]).slice(0, 200);
+  res.json({
+    success: true,
+    generatedAt: new Date().toISOString(),
+    count: attempts.length,
+    pendingReconciliation: attempts.filter((a) => a.state === "publishing" || a.state === "unknown_needs_reconciliation").length,
+    attempts,
+    note: "الحالات publishing/unknown_needs_reconciliation تمنع أي نشر ثانٍ حتى مطابقة المنصة أو قرار المالك.",
+  });
+});
+
+/** قرار المالك على محاولة غامضة: نُشرت فعلاً أم لا — يفتح/يمنع إعادة النشر. */
+app.post("/api/owner/publish/resolve", requireOwner, async (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const key = typeof req.body?.key === "string" ? req.body.key.trim() : "";
+  const resolution = req.body?.resolution === "published" ? "published" : req.body?.resolution === "not_published" ? "not_published" : "";
+  if (!key || !resolution) return res.status(400).json({ success: false, code: "INVALID_RESOLUTION", error: "key وresolution (published|not_published) مطلوبان." });
+  const list = ((workspace as any).publishAttempts || []) as PublishAttempt[];
+  const index = list.findIndex((a) => a.key === key);
+  if (index < 0) return res.status(404).json({ success: false, code: "ATTEMPT_NOT_FOUND", error: "لا محاولة نشر بهذا المفتاح." });
+  const current = list[index];
+  if (current.state !== "publishing" && current.state !== "unknown_needs_reconciliation") {
+    return res.status(409).json({ success: false, code: "NOT_PENDING_RECONCILIATION", error: `حالة المحاولة ${current.state} لا تحتاج قراراً.` });
+  }
+  const nowIso = new Date().toISOString();
+  const providerPostId = typeof req.body?.providerPostId === "string" && req.body.providerPostId.trim() ? req.body.providerPostId.trim() : current.providerPostId;
+  const next: PublishAttempt = resolution === "published"
+    ? { ...current, state: "published", providerPostId: providerPostId || null, externalVideoId: current.externalVideoId || providerPostId || null, error: null, retryable: false, finishedAt: nowIso, updatedAt: nowIso, reconciledAt: nowIso, reconciliationNote: "owner_confirmed_published" }
+    : { ...current, state: "failed", retryable: true, finishedAt: nowIso, updatedAt: nowIso, reconciledAt: nowIso, reconciliationNote: "owner_confirmed_not_published" };
+  list[index] = next;
+  try {
+    await persistCriticalNowStrict();
+  } catch (error: any) {
+    return res.status(503).json({ success: false, code: "PUBLISH_STATE_NOT_PERSISTED", error: "تعذّر تثبيت القرار في المخزن الدائم؛ لم يتغيّر شيء.", detail: String(error?.code || error?.message || "persist_failed").slice(0, 80) });
+  }
+  audit(user.id, "publish_attempt_resolved", `${key}:${resolution}`);
+  res.json({ success: true, attempt: next, note: resolution === "published" ? "أُغلق المفتاح كمنشور؛ لا إعادة نشر." : "أُغلق كغير منشور؛ يمكن إعادة المحاولة يدوياً." });
+});
+
 app.post("/api/control/jobs/preflight", requireOwner, (req, res) => {
   const changed = runSafeJobPreflight();
   const ready = automationJobs.filter((j: any) => j.status === "ready").length;
@@ -15202,6 +15726,29 @@ const tiktokReconcileTimer = setInterval(safeTimerCallback(() => {
  * بوابات النشر (جاهزية + اتصال موثق). لا يختلق تنفيذاً: أي نوع غير مدعوم يعيد
  * فشلاً صريحاً. سُحبت من المسار كي يستخدمها العقل المركزي بلا تكرار ولا تجاوز.
  */
+/**
+ * يثبّت `publishing` على المهمة **قبل** نداء المزود. فشل التثبيت = لا نداء.
+ * تُعاد المهمة إلى ready في الذاكرة فقط إن فشل الحفظ (القرص ما زال ready)، فلا
+ * يُنشأ أثر خارجي بلا حالة دائمة.
+ */
+async function markJobPublishing(job: any): Promise<{ ok: boolean; error?: string }> {
+  const nowIso = new Date().toISOString();
+  const previous = job.status;
+  job.status = "publishing";
+  job.publishState = "publishing";
+  job.publishingAt = nowIso;
+  if (!job.claimedAt) job.claimedAt = nowIso;
+  try {
+    await persistCriticalNowStrict();
+    return { ok: true };
+  } catch (error: any) {
+    job.status = previous;
+    job.publishState = undefined;
+    job.publishingAt = undefined;
+    return { ok: false, error: String(error?.code || error?.message || "persist_failed").slice(0, 80) };
+  }
+}
+
 async function executeApprovedJob(job: any, userId: string): Promise<{ status: number; body: any }> {
   if (!job) return { status: 404, body: { success: false, error: "المهمة غير موجودة." } };
   if (job.status !== "ready") return { status: 409, body: { success: false, error: "المهمة ليست جاهزة للتنفيذ." } };
@@ -15227,14 +15774,22 @@ async function executeApprovedJob(job: any, userId: string): Promise<{ status: n
       }
       const client = telegramClient(); if (!client) return { status: 503, body: { success: false, error: "موصل Telegram غير مهيأ (رمز بوت غير متوفر)." } };
       const chatId = String(process.env.TELEGRAM_DEFAULT_CHAT_ID || job.payload?.chatId || ""); if (!chatId) return { status: 503, body: { success: false, error: "Telegram يحتاج TELEGRAM_DEFAULT_CHAT_ID أو chatId في المهمة." } };
+      const marked = await markJobPublishing(job);
+      if (!marked.ok) {
+        idemOutcome = "failed";
+        return { status: 503, body: { success: false, code: "JOB_STATE_NOT_PERSISTED", error: "تعذّر تثبيت حالة publishing قبل الإرسال؛ لم يُرسَل شيء.", persistError: marked.error, job } };
+      }
       const sent = await client.sendMessage({ chatId, text: content });
       if (!sent.ok) {
         // F-07: انقطاع بعد الإرسال (network) يبقي الحجز reserved، ورفض المزود مؤكد.
         idemOutcome = classifyExternalOperationOutcome({ ok: false, failureKind: providerFailureKind(sent.code) });
-        job.status = "failed"; job.lastError = String(sent.error || "فشل إرسال Telegram").slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
-        return { status: 502, body: { success: false, error: job.lastError, job } };
+        const unknown = providerFailureKind(sent.code) === "network_after_send";
+        job.status = unknown ? "unknown_needs_reconciliation" : "failed";
+        job.publishState = unknown ? "unknown_needs_reconciliation" : "failed";
+        job.lastError = String(sent.error || "فشل إرسال Telegram").slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
+        return { status: 502, body: { success: false, error: job.lastError, job, providerMayHavePublished: unknown } };
       }
-      job.status = "executed"; job.executedAt = new Date().toISOString(); job.providerVerified = true; job.providerReceipt = { provider: "telegram", messageId: sent.providerMessageId, executedAt: new Date().toISOString() }; persistState(); audit(userId, "job_executed", `${job.id}:telegram`);
+      job.status = "executed"; job.publishState = "published"; job.executedAt = new Date().toISOString(); job.providerVerified = true; job.providerReceipt = { provider: "telegram", messageId: sent.providerMessageId, executedAt: new Date().toISOString() }; persistState(); audit(userId, "job_executed", `${job.id}:telegram`);
       idemOutcome = "done";
       return { status: 200, body: { success: true, job, receipt: job.providerReceipt } };
     }
@@ -15246,6 +15801,11 @@ async function executeApprovedJob(job: any, userId: string): Promise<{ status: n
     // (`operation: "publish"`) عن مفتاح المهمة المحجوز أعلاه (`operation: "job_execute"`)،
     // فالحجزان مختلفان (لا تعارض)، وكلٌّ يمنع تكراره الخاص. المحتوى معتمد صراحةً
     // (المهمة كانت approved ثم صارت ready).
+    const marked = await markJobPublishing(job);
+    if (!marked.ok) {
+      idemOutcome = "failed";
+      return { status: 503, body: { success: false, code: "JOB_STATE_NOT_PERSISTED", error: "تعذّر تثبيت حالة publishing قبل النشر؛ لم يُرسَل شيء.", persistError: marked.error, job } };
+    }
     const pubResult = await executePlatformPublish(platform, {
       content,
       approved: true,
@@ -15262,22 +15822,33 @@ async function executeApprovedJob(job: any, userId: string): Promise<{ status: n
       productId: job.payload?.productId,
     }, userId);
     const providerPostId = pubResult.body?.providerPostId || pubResult.body?.providerPublishId || pubResult.body?.externalVideoId || null;
+    if (pubResult.body?.code === "PUBLISH_STATE_NOT_PERSISTED" && pubResult.body?.providerMayHavePublished !== true) {
+      // فشل تثبيت حالة المحاولة **قبل** النداء: لا أثر خارجي. تُعاد المهمة ready.
+      job.status = "ready"; job.publishState = undefined; job.publishingAt = undefined;
+      job.lastError = String(pubResult.body?.error || "تعذّر تثبيت حالة النشر.").slice(0, 500);
+      try { await persistCriticalNowStrict(); } catch { /* يبقى publishing على القرص = حظر آمن */ }
+      idemOutcome = "failed";
+      return { status: 503, body: { success: false, code: "PUBLISH_STATE_NOT_PERSISTED", error: job.lastError, job } };
+    }
     if (pubResult.status === 200 && (providerPostId || pubResult.body?.pendingRetry === true)) {
-      job.status = "executed"; job.executedAt = new Date().toISOString(); job.providerVerified = Boolean(providerPostId);
+      job.status = "executed"; job.publishState = "published"; job.executedAt = new Date().toISOString(); job.providerVerified = Boolean(providerPostId);
       job.providerReceipt = { provider: platform, postId: providerPostId, mediaKind: pubResult.body?.receipt?.mediaKind ?? null, pendingRetry: pubResult.body?.pendingRetry === true, executedAt: new Date().toISOString() };
       persistState();
       audit(userId, "job_executed", `${job.id}:${platform}`);
       idemOutcome = classifyExternalOperationOutcome({ ok: true, pending: pubResult.body?.pendingRetry === true, failureKind: providerFailureKind(pubResult.body?.code) });
       return { status: 200, body: { success: true, job, receipt: job.providerReceipt } };
     }
-    job.status = "failed"; job.lastError = String(pubResult.body?.error || "فشل تنفيذ المهمة.").slice(0, 500);
+    const unknown = providerFailureKind(pubResult.body?.code) === "network_after_send" || pubResult.body?.code === "PUBLISH_STATE_NOT_PERSISTED";
+    job.status = unknown ? "unknown_needs_reconciliation" : "failed";
+    job.publishState = unknown ? "unknown_needs_reconciliation" : "failed";
+    job.lastError = String(pubResult.body?.error || "فشل تنفيذ المهمة.").slice(0, 500);
     persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
     idemOutcome = classifyExternalOperationOutcome({ ok: false, pending: pubResult.body?.pendingRetry === true, failureKind: providerFailureKind(pubResult.body?.code) });
-    return { status: pubResult.status && pubResult.status >= 400 ? pubResult.status : 502, body: { success: false, error: job.lastError, code: pubResult.body?.code || "PROVIDER_ERROR", job } };
+    return { status: pubResult.status && pubResult.status >= 400 ? pubResult.status : 502, body: { success: false, error: job.lastError, code: pubResult.body?.code || "PROVIDER_ERROR", job, providerMayHavePublished: unknown } };
   } catch (e: any) {
-    job.status = "failed"; job.lastError = String(e?.message || e).slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
+    job.status = "unknown_needs_reconciliation"; job.publishState = "unknown_needs_reconciliation"; job.lastError = String(e?.message || e).slice(0, 500); persistState(); audit(userId, "job_execution_failed", `${job.id}:${platform}`);
     idemOutcome = "failed";
-    return { status: 502, body: { success: false, error: job.lastError, job } };
+    return { status: 502, body: { success: false, error: job.lastError, job, providerMayHavePublished: true } };
   } finally {
     await endExternalOperation(idem.key, idemOutcome);
   }
@@ -17748,7 +18319,7 @@ app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) =>
       // ROOT-7: معرّف المنتج المسجّل على المنشور يُمرَّر للنشر ليُحفظ على سجل النشر،
       // فيُربط المنشور الخارجي بمنتجه وتُستخدم حقائق السعر/القسط في الردود بدل التصعيد.
       productId: typeof post.productId === "string" && post.productId ? post.productId : undefined,
-    }, user.id);
+    }, user.id, "owner_manual");
     return { platform, result };
   }));
 
@@ -17789,7 +18360,21 @@ app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) =>
   // معلّق على الحصة: نجح بعضها ويوتيوب معلّق ⇒ نُعلنها صراحةً للمالك بلا إيهام فشل.
   const pendingPlatforms = Object.entries(results).filter(([, r]: [string, any]) => r.state === "pending_retry").map(([pf]) => pf);
   if (anyDelivered) post.status = "published";
-  persistState();
+  // الإجراء اليدوي لا يُعلن نجاحاً قبل تثبيت نتيجته على القرص. إن فشل الحفظ
+  // بعد نجاح المزود، نُعلن الحالة صراحةً ونمنع اعتبارها مكتملة بلا دليل.
+  try {
+    await persistStateNowStrict();
+  } catch {
+    return res.status(503).json({
+      success: false,
+      code: "PUBLISH_STATE_NOT_PERSISTED",
+      error: "نُفِّذ نداء النشر لكن تعذّر تثبيت حالته في المخزن الدائم؛ لا تُعد المحاولة قبل مطابقة المنصة.",
+      post,
+      results,
+      anyDelivered,
+      providerMayHavePublished: anyDelivered,
+    });
+  }
   audit(user.id, "workspace_content_multiplatform_publish", post.id);
   return res.json({ success: true, post, results, anyDelivered, quotaPending: pendingPlatforms.length > 0, quotaPendingPlatforms: pendingPlatforms, retryAt: pendingPlatforms.length ? (results[pendingPlatforms[0]]?.retryAt || null) : null });
 });
@@ -18822,7 +19407,7 @@ function allowChallengeAttempt(key: string): boolean {
   item.count += 1; return true;
 }
 const auditLog: Array<{ id: string; at: string; userId: string; action: string; detail?: string }> = persisted.audit;
-const automationJobs: Array<{ id: string; type: string; status: "queued" | "approved" | "ready" | "executed" | "failed"; createdAt: string; createdBy: string; payload: any; requiresExternalConnection: boolean; scheduledFor?: string; readyAt?: string; executedAt?: string; lastError?: string; providerVerified?: boolean; providerReceipt?: any }> = persisted.jobs as any;
+const automationJobs: Array<{ id: string; type: string; status: "queued" | "approved" | "ready" | "claimed" | "publishing" | "executed" | "failed" | "unknown_needs_reconciliation"; createdAt: string; createdBy: string; payload: any; requiresExternalConnection: boolean; scheduledFor?: string; readyAt?: string; executedAt?: string; claimedAt?: string; publishingAt?: string; publishState?: PublishAttemptState; lastError?: string; providerVerified?: boolean; providerReceipt?: any }> = persisted.jobs as any;
 
 /**
  * يطبّق لقطة حالة (من المخزن) على كل الحاويات الحيّة دون استبدال مراجعها،
@@ -18834,6 +19419,7 @@ function applyStateSnapshot(snapshot: any): void {
   serverUsers.splice(0, serverUsers.length, ...next.users);
   for (const key of Object.keys(workspace)) delete (workspace as any)[key];
   Object.assign(workspace, next.workspace);
+  if (!Array.isArray((workspace as any).publishAttempts)) (workspace as any).publishAttempts = [];
   // المرحلة 5: نفس التغذية غير المُدمِّرة بعد قراءة Postgres (حقول فارغة فقط).
   applyShowroomSeedDefaults((workspace as any).showroom || ((workspace as any).showroom = {}));
   revokedSessions.clear();
@@ -18857,24 +19443,47 @@ function applyStateSnapshot(snapshot: any): void {
 /** لا يُسمح بأي كتابة قبل نجاح التهيئة إن كان المخزن خارجياً، حتى لا نطمس حالة قائمة بلقطة فارغة. */
 let storageReady = storageAdapter.backend === "file";
 let storageInitError: string | null = null;
+/** تشخيص آخر فشل إقلاع (منقّى) — يُغذّي وضع الصيانة و`/api/health` بلا أسرار. */
+let bootFailure: BootFailureReport | null = null;
+let storageInitDurationMs = 0;
+
+function bootFailureFromError(error: unknown, routine: "storage_init" | "state_read", startedAtMs: number, connectAttempts = 0): BootFailureReport {
+  return bootFailureReport({
+    error,
+    routine,
+    connectionString: process.env.DATABASE_URL,
+    connectAttempts,
+    attemptAt: new Date(startedAtMs).toISOString(),
+    durationMs: Date.now() - startedAtMs,
+  });
+}
+
+function snapshotValidationFailure(validation: { reason?: string; detail?: string }, startedAtMs: number): BootFailureReport {
+  return {
+    attemptAt: new Date(startedAtMs).toISOString(),
+    durationMs: Date.now() - startedAtMs,
+    connectAttempts: 0,
+    code: validation.reason || "state_corrupt",
+    message: validation.detail || "الحالة المحفوظة غير صالحة.",
+    detail: validation.detail || null,
+    hint: "الحالة المحفوظة غير صالحة أو مفقودة. لا نستبدلها ولا نكتب فوقها؛ راجع النسخة الاحتياطية أو القاعدة الصحيحة.",
+    severity: "critical",
+    routine: "state_read",
+    retryable: false,
+    target: describeDatabaseTarget(process.env.DATABASE_URL),
+  };
+}
 
 /**
- * تهيئة المخزن ثم تحميل الحالة منه. للملف المحلي التحميل حصل عند الإقلاع
- * (متزامن)، ولPostgres ننتظر الاتصال ونقرأ الحالة الفعلية قبل بدء الاستماع.
+ * قراءة الحالة الفعلية من Postgres وتطبيقها **فقط بعد** التحقق من سلامتها.
+ * لا تكتب شيئاً هنا. تُستخدم في الإقلاع الأول وفي محاولات الاستعادة.
  */
-async function bootstrapStorage(): Promise<void> {
-  await storageAdapter.init();
-  if (!storageAdapter.status().healthy) {
-    storageInitError = storageAdapter.status().detail || "storage_unavailable";
-    // F-17: الملف المحلي يُهيّأ storageReady=true ابتداءً، فيجب إسقاطه صراحةً عند
-    // تلف ملف الحالة (detail يبدأ بـstate_corrupt) كي يسري حارس الإقلاع fail-closed
-    // ولا يُبنى فوق ملف معطوب. أي سبب آخر (مجلد غير قابل للكتابة) يبقى غير قاتل.
-    if (String(storageInitError).startsWith("state_corrupt")) storageReady = false;
-    return;
-  }
-  if (storageAdapter.backend === "postgres") {
-    try {
+async function loadPostgresState(options: { requireExisting: boolean }): Promise<{ ok: boolean; failure?: BootFailureReport }> {
+  const startedAtMs = Date.now();
+  try {
       const snapshot = await storageAdapter.read<any>(STORAGE_KEY_STATE);
+      const validation = validateStateSnapshotForBoot(snapshot, { requireExisting: options.requireExisting });
+      if (!validation.ok) return { ok: false, failure: snapshotValidationFailure(validation, startedAtMs) };
       if (snapshot) applyStateSnapshot(snapshot);
       const usage = await storageAdapter.read<any>(STORAGE_KEY_USAGE);
       if (usage?.day === geminiUsageDay && Number.isFinite(usage?.count)) geminiUsageCount = Math.max(0, Number(usage.count));
@@ -18932,8 +19541,49 @@ async function bootstrapStorage(): Promise<void> {
       await loadEngineerState();
       await loadDefectLedger();
       await loadGuardianState();
-    } catch (error: any) {
-      storageInitError = String(error?.code || error?.name || "state_read_failed").slice(0, 60);
+      return { ok: true };
+  } catch (error: any) {
+      return { ok: false, failure: bootFailureFromError(error, "state_read", startedAtMs) };
+  }
+}
+
+/** إنهاء الإقلاع بعد تحميل الحالة بنجاح — نفس المسار للبدء والاستعادة. */
+async function finishBootAfterStateLoad(origin: "bootstrap" | "recovery"): Promise<void> {
+  // الجهوزية تُعلن قبل مزامنة البصمة كي تُحفظ حالة التحكّم فعلاً عند أول إقلاع.
+  storageReady = true;
+  bootFailure = null;
+  // بعد تحميل الحالة: أي publishing انقطع يُعلَن unknown — لا نشر ثانٍ أعمى.
+  await reconcilePublishAttemptsOnStartup(origin);
+  reconcilePreviewTokenEpoch();
+  // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
+  hydrateAiLiveVerificationFromDurable();
+}
+
+/**
+ * تهيئة المخزن ثم تحميل الحالة منه. للملف المحلي التحميل حصل عند الإقلاع
+ * (متزامن)، ولPostgres ننتظر الاتصال ونقرأ الحالة الفعلية قبل بدء الاستماع.
+ * لا يرمي عند تعذّر Postgres: يُعلن `storageReady=false` و`bootFailure` ليقلع
+ * الخادم في وضع صيانة آمن بدل الانهيار وحلقة إعادة التشغيل.
+ */
+async function bootstrapStorage(): Promise<void> {
+  const startedAtMs = Date.now();
+  await storageAdapter.init();
+  storageInitDurationMs = Date.now() - startedAtMs;
+  if (!storageAdapter.status().healthy) {
+    storageInitError = storageAdapter.status().detail || "storage_unavailable";
+    bootFailure = storageAdapter.initFailure?.() || bootFailureFromError(new Error(storageInitError), "storage_init", startedAtMs);
+    // F-17: الملف المحلي يُهيّأ storageReady=true ابتداءً، فيجب إسقاطه صراحةً عند
+    // تلف ملف الحالة (detail يبدأ بـstate_corrupt) كي يسري حارس الإقلاع fail-closed
+    // ولا يُبنى فوق ملف معطوب. أي سبب آخر (مجلد غير قابل للكتابة) يبقى غير قاتل.
+    if (String(storageInitError).startsWith("state_corrupt")) storageReady = false;
+    return;
+  }
+  if (storageAdapter.backend === "postgres") {
+    const loaded = await loadPostgresState({ requireExisting: false });
+    if (!loaded.ok) {
+      storageInitError = loaded.failure.code;
+      bootFailure = loaded.failure;
+      storageReady = false;
       return;
     }
   } else {
@@ -18974,11 +19624,7 @@ async function bootstrapStorage(): Promise<void> {
     if (media) applyContentMediaState(media);
     applyFreeTierUsageSnapshot(storageAdapter.readSync<any>(STORAGE_KEY_USAGE_INDICATORS));
   }
-  // الجهوزية تُعلن قبل مزامنة البصمة كي تُحفظ حالة التحكّم فعلاً عند أول إقلاع.
-  storageReady = true;
-  reconcilePreviewTokenEpoch();
-  // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
-  hydrateAiLiveVerificationFromDurable();
+  await finishBootAfterStateLoad("bootstrap");
 }
 
 /**
@@ -21116,7 +21762,7 @@ function buildPersistedState() {
       inventoryMovements: (workspace as any).inventoryMovements.slice(0, 20000), notifications: (workspace as any).notifications.slice(0, 10000), webhookEvents: (workspace as any).webhookEvents.slice(0, 10000), providerEvents: (workspace as any).providerEvents.slice(0, 10000),
       // سجلات مدير السوشيال ميديا: بدونها لا تصمد حماية replay/duplicate بعد restart.
       socialComments: (workspace as any).socialComments.slice(0, 10000),
-      socialReplies: (workspace as any).socialReplies.slice(0, 5000), socialApprovals: (workspace as any).socialApprovals.slice(0, 5000), publishRecords: (workspace as any).publishRecords.slice(0, 5000), performanceRecords: (workspace as any).performanceRecords.slice(0, 20000), marketingDecisions: (workspace as any).marketingDecisions.slice(0, 2000), strategiesTested: (workspace as any).strategiesTested.slice(0, 2000),
+      socialReplies: (workspace as any).socialReplies.slice(0, 5000), socialApprovals: (workspace as any).socialApprovals.slice(0, 5000), publishRecords: (workspace as any).publishRecords.slice(0, 5000), publishAttempts: ((workspace as any).publishAttempts || []).slice(0, 1000), performanceRecords: (workspace as any).performanceRecords.slice(0, 20000), marketingDecisions: (workspace as any).marketingDecisions.slice(0, 2000), strategiesTested: (workspace as any).strategiesTested.slice(0, 2000),
       // نوافذ المحادثة قصيرة المدى (منصة+خيط): تصمد بعد restart وتُغذّي عزل السياق.
       socialConversations: ((workspace as any).socialConversations || []).slice(0, CONVERSATION_STATE_MAX),
       // تصعيدات بشرية ودورة حياة المحادثات: تصمد بعد restart (تمنع إغلاقاً مع تصعيد معلّق).
@@ -21153,7 +21799,41 @@ let lastPersistError: string | null = null;
 // الكتابة تبني اللقطة لحظة بدئها فتشمل كل التغييرات السابقة. الضمان نفسه محفوظ: كل
 // تغيير يتبعه كتابة تبدأ بعده. persistStateDurable ما زالت تُرجع الطابور فتنتظر الكتابة.
 let persistPending = false;
-const persistStats = { requested: 0, written: 0, coalesced: 0, failStreak: 0, failingSince: null as string | null };
+/**
+ * عدّادات الحفظ الصادقة: `written` لا يزيد إلا بعد نجاح الكتابة الفعلية.
+ * `attempted/succeeded/failed` تشمل كل مسارات حفظ لقطة الحالة، و`lastSuccessfulPersistAt`
+ * يجيب سؤال المالك: متى نجح آخر حفظ فعلاً؟
+ */
+const persistStats = {
+  requested: 0,
+  attempted: 0,
+  written: 0,
+  succeeded: 0,
+  failed: 0,
+  coalesced: 0,
+  failStreak: 0,
+  failingSince: null as string | null,
+  lastSuccessfulPersistAt: null as string | null,
+};
+function notePersistAttempt(): void { persistStats.attempted += 1; }
+function notePersistSuccess(): void {
+  const at = new Date().toISOString();
+  persistStats.succeeded += 1;
+  persistStats.written += 1;
+  persistStats.lastSuccessfulPersistAt = at;
+  lastStateWriteAt = Date.now();
+  if (persistStats.failStreak) console.log(`[storage] state_write outcome=recovered after=${persistStats.failStreak}`);
+  persistStats.failStreak = 0;
+  persistStats.failingSince = null;
+  lastPersistError = null;
+}
+function notePersistFailure(error: any): void {
+  lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
+  persistStats.failed += 1;
+  persistStats.failStreak += 1;
+  if (!persistStats.failingSince) persistStats.failingSince = new Date().toISOString();
+  console.warn("Could not persist server state:", lastPersistError, `streak=${persistStats.failStreak}`);
+}
 function persistState(): void {
   // لا كتابة قبل جهوزية المخزن: كتابة لقطة فارغة فوق حالة قائمة أسوأ من عدم الكتابة.
   if (!storageReady) {
@@ -21168,20 +21848,13 @@ function persistState(): void {
       // يُصفَّر قبل بناء اللقطة: أي تغيير بعد هذه اللحظة يجدول كتابة جديدة بعدها.
       persistPending = false;
       const snapshot = buildPersistedState();
-      persistStats.written += 1;
-      return storageAdapter.write(STORAGE_KEY_STATE, snapshot).then((v) => { lastStateWriteAt = Date.now(); return v; });
+      notePersistAttempt();
+      return storageAdapter.write(STORAGE_KEY_STATE, snapshot);
     })
-    .then(() => {
-      lastPersistError = null;
-      if (persistStats.failStreak) console.log(`[storage] state_write outcome=recovered after=${persistStats.failStreak}`);
-      persistStats.failStreak = 0; persistStats.failingSince = null;
-    })
+    .then(() => notePersistSuccess())
     .catch((error: any) => {
       persistPending = false;
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      persistStats.failStreak += 1;
-      if (!persistStats.failingSince) persistStats.failingSince = new Date().toISOString();
-      console.warn("Could not persist server state:", lastPersistError, `streak=${persistStats.failStreak}`);
+      notePersistFailure(error);
     });
 }
 
@@ -21203,12 +21876,9 @@ function persistStateDurable(): Promise<void> {
 function persistStateNow(): Promise<void> {
   const snapshot = buildPersistedState();
   return persistQueue
-    .then(() => storageAdapter.write(STORAGE_KEY_STATE, snapshot))
-    .then(() => { lastPersistError = null; })
-    .catch((error: any) => {
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      console.warn("Could not persist server state:", lastPersistError);
-    });
+    .then(() => { notePersistAttempt(); return storageAdapter.write(STORAGE_KEY_STATE, snapshot); })
+    .then(() => notePersistSuccess())
+    .catch((error: any) => { notePersistFailure(error); });
 }
 
 /**
@@ -21221,7 +21891,13 @@ function persistStateNow(): Promise<void> {
  */
 function persistStateNowStrict(): Promise<void> {
   const snapshot = buildPersistedState();
-  return persistQueue.then(() => storageAdapter.write(STORAGE_KEY_STATE, snapshot));
+  return persistQueue
+    .then(() => { notePersistAttempt(); return storageAdapter.write(STORAGE_KEY_STATE, snapshot); })
+    .then(() => notePersistSuccess())
+    .catch((error: any) => {
+      notePersistFailure(error);
+      throw error;
+    });
 }
 
 async function persistStateDurableOrThrow(): Promise<void> {
@@ -21232,16 +21908,11 @@ async function persistStateDurableOrThrow(): Promise<void> {
   const strict = persistStateNowStrict();
   // لا نسمّم الطابور المشترك: نُثبّت نتيجة الكتابة (نجاحاً/فشلاً) ونُسجّل الخطأ.
   persistQueue = strict.then(
-    () => { lastPersistError = null; },
-    (error: any) => {
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      console.warn("Could not persist server state:", lastPersistError);
-    },
+    () => { /* نجاح مسجَّل في notePersistSuccess */ },
+    () => { /* فشل مسجَّل في notePersistFailure */ },
   );
   return strict.catch((error: any) => {
-    const code = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-    lastPersistError = code;
-    throw new Error(code);
+    throw new Error(String(error?.code || error?.name || "persist_failed").slice(0, 60));
   });
 }
 
@@ -21321,23 +21992,25 @@ async function saveControlStateStrict(): Promise<void> {
 async function persistCriticalNowStrict(): Promise<void> {
   const stateSnapshot = buildPersistedState();
   const controlSnapshot = buildControlState();
-  const strict = persistQueue.then(() =>
-    storageAdapter.writeMany!([
-      { key: STORAGE_KEY_STATE, value: stateSnapshot },
-      { key: STORAGE_KEY_CONTROL, value: controlSnapshot },
-    ]),
-  );
+  const strict = persistQueue
+    .then(() => {
+      notePersistAttempt();
+      return storageAdapter.writeMany!([
+        { key: STORAGE_KEY_STATE, value: stateSnapshot },
+        { key: STORAGE_KEY_CONTROL, value: controlSnapshot },
+      ]);
+    })
+    .then(() => notePersistSuccess())
+    .catch((error: any) => {
+      notePersistFailure(error);
+      throw error;
+    });
   persistQueue = strict.then(
-    () => { lastPersistError = null; },
-    (error: any) => {
-      lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-      console.warn("Could not persist critical state:", lastPersistError);
-    },
+    () => { /* نجاح مسجَّل */ },
+    () => { /* فشل مسجَّل */ },
   );
   return strict.catch((error: any) => {
-    const code = String(error?.code || error?.name || "persist_failed").slice(0, 60);
-    lastPersistError = code;
-    throw new Error(code);
+    throw new Error(String(error?.code || error?.name || "persist_failed").slice(0, 60));
   });
 }
 
@@ -22330,21 +23003,151 @@ function installPublicHealthGuard(res: any): void {
   res.json = guardPublicHealthPayload(res.json.bind(res));
 }
 
+/**
+ * liveness فقط: هل العملية تعمل؟ 200 دائماً ما دامت تستجيب، بلا أي قراءة
+ * تخزين أو فحص جاهزية. Render وkeep-alive يعتمدان على هذا المسار، فلا تُسقط
+ * خدمةَ المراقبة عند فشل الحفظ. الجاهزية (503 عند فشل الحفظ) في /api/health.
+ */
+app.get("/healthz", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.status(200).json({
+    status: "alive",
+    // liveness يبقى 200 في الصيانة: Render/keep-alive لا يجب أن يعيد التشغيل
+    // بينما السبب في قاعدة البيانات لا في العملية.
+    mode: isMaintenanceActive() ? "maintenance" : "ready",
+    service: "Al-Gharabi AI Backend",
+    version: PROJECT_VERSION,
+    commit: DEFECT_VERSION,
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
+/**
+ * حالة الصيانة العامة (بلا مصادقة): تشخيص منقّى فقط — لا رابط اتصال ولا سرّ
+ * ولا أي بيانات عملاء. المالك يقرأها من الجوال بلا تسجيل دخول، لأن جلسات
+ * المالك نفسها محفوظة في الحالة غير المتاحة.
+ */
+app.get("/api/maintenance/status", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  const snap = maintenanceSnapshot();
+  res.status(200).json({
+    success: true,
+    mode: snap.mode,
+    active: snap.active,
+    reason: snap.reason,
+    since: snap.since,
+    attempts: snap.attempts,
+    lastAttemptAt: snap.lastAttemptAt,
+    nextRetryAt: snap.nextRetryAt,
+    recoveredAt: snap.recoveredAt,
+    storage: { backend: storageAdapter.backend, ready: Boolean(storageReady), initError: storageInitError, initDurationMs: storageInitDurationMs || null },
+    failure: snap.lastFailure,
+    note: snap.active
+      ? "قاعدة البيانات غير متاحة. كل الكتابات والردود والنشر والمؤقتات موقوفة. أعد المحاولة تلقائياً؛ لا تغيّر أي سر قبل قراءة الدليل."
+      : "الخدمة تعمل بالحالة الكاملة.",
+    version: PROJECT_VERSION,
+    commit: DEFECT_VERSION,
+    timestamp: new Date().toISOString(),
+    uptimeSeconds: Math.round(process.uptime()),
+  });
+});
+
+/**
+ * تشخيص المالك في الصيانة — قراءة فقط، بلا أي لمس للحالة أو القاعدة.
+ * السبب: مسارات المالك العادية تعتمد على الحالة المحمّلة (المستخدمون/الإبطال)
+ * وقد تكتب، فلا تُفتح أثناء تعذّر القاعدة. هذا المسار يعيد حقائق العملية
+ * والاتصال المنقّاة فقط، بمصادقة جلسة المالك الموقّعة.
+ */
+app.get("/api/maintenance/diagnostics", requireOwner, (_req, res) => {
+  const snap = maintenanceSnapshot();
+  const memory = process.memoryUsage();
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  res.status(200).json({
+    success: true,
+    readOnly: true,
+    mode: snap.mode,
+    active: snap.active,
+    note: "تشخيص للقراءة فقط: لا يقرأ الحالة ولا يكتب في أي مخزن ولا يشغّل أي تنفيذ خارجي.",
+    storage: {
+      backend: storageAdapter.backend,
+      ready: Boolean(storageReady),
+      initError: sanitizeDiagnosticText(storageInitError, 200),
+      initDurationMs: storageInitDurationMs || null,
+    },
+    target: snap.lastFailure?.target || describeDatabaseTarget(process.env.DATABASE_URL),
+    retry: {
+      attempts: snap.attempts,
+      lastAttemptAt: snap.lastAttemptAt,
+      nextRetryAt: snap.nextRetryAt,
+      recoveredAt: snap.recoveredAt,
+    },
+    failure: snap.lastFailure,
+    runtime: {
+      node: process.version,
+      version: PROJECT_VERSION,
+      commit: DEFECT_VERSION,
+      uptimeSeconds: Math.round(process.uptime()),
+      rssBytes: memory.rss,
+      heapUsedBytes: memory.heapUsed,
+    },
+    config: {
+      databaseConfigured: Boolean(process.env.DATABASE_URL),
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      ownerEmailConfigured: Boolean(OWNER_EMAIL),
+      sessionSecretSource: SESSION_SECRET_SOURCE,
+    },
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.get("/api/health", (_req, res) => {
   installPublicHealthGuard(res);
+  // في الصيانة لا نلمس التخزين إطلاقاً: نعلن 503 مع السبب المنقّى فقط.
+  if (isMaintenanceActive()) {
+    const snap = maintenanceSnapshot();
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    return res.status(503).json({
+      status: "maintenance",
+      mode: "maintenance",
+      service: "Al-Gharabi AI Backend",
+      version: PROJECT_VERSION,
+      commit: DEFECT_VERSION,
+      timestamp: new Date().toISOString(),
+      uptimeSeconds: Math.round(process.uptime()),
+      aiEnabled: false,
+      database: {
+        available: false,
+        backend: storageAdapter.backend,
+        reason: snap.reason,
+        attempts: snap.attempts,
+        lastAttemptAt: snap.lastAttemptAt,
+        nextRetryAt: snap.nextRetryAt,
+        failure: snap.lastFailure,
+      },
+      maintenance: { active: true, since: snap.since },
+      error: "قاعدة البيانات غير متاحة: الخدمة في وضع صيانة آمن بلا أي كتابة أو تنفيذ خارجي.",
+    });
+  }
   const hasKey = Boolean(process.env.GEMINI_API_KEY);
   const tokenKey = tokenKeyInspection();
   // لا تخزين إطلاقاً: نقطة فحص حيّة تحمل commit النشر ووقتاً حيّاً، فأي كاش
   // (متصفح/وسيط/حافة) قد يقدّم استجابة قديمة مجمّدة فيُوهم بعطل نشر غير موجود.
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
   res.setHeader("Pragma", "no-cache");
-  // CONFIRMED HIGH (تدقيق مستقل): هذا المسار هو healthCheckPath الرسمي لدى Render
-  // (render.yaml) وHEALTHCHECK الخاص بـ Docker، وكان يُرجع 200 دائماً بصرف النظر
-  // عن الحالة الفعلية — فلا يمكن لأي مراقبة آلية اكتشاف عطل حقيقي أبداً.
-  // الإصلاح محافظ عمداً: الفشل الوحيد الذي يُسقط رمز الحالة هو عطل مخزن حقيقي
-  // (healthy=false — الكتابة نفسها تفشل)، وليس وضع "ephemeral" الدائم المقصود
-  // والموثّق بلا DATABASE_URL — ذاك وضع تشغيل مقبول رسمياً، لا عطل.
-  const storageHealthy = storageStatus().healthy;
+  // readiness: هذا المسار هو فحص الجاهزية (503 عند فشل الحفظ). Render وkeep-alive
+  // يعتمدان على /healthz (liveness) كي لا تُسقط مراقبةَ العملية عند فشل التخزين.
+  // الفشل الوحيد الذي يُسقط رمز الحالة هو عطل مخزن حقيقي (healthy=false أو
+  // failStreak>0)، وليس وضع "ephemeral" الدائم المقصود والموثّق بلا DATABASE_URL.
+  const storageStatusNow = storageStatus();
+  const storageWrite = typeof storageAdapter.writeHealth === "function" ? storageAdapter.writeHealth() : null;
+  // fail-closed: فشل كتابة واحد (حتى لو بقي الاتصال سليماً) يُسقط health إلى 503
+  // حتى تنجح كتابة لاحقة. لا يُعلن «ok» بينما التغييرات لا تُحفظ.
+  const storageHealthy = storageStatusNow.healthy && persistStats.failStreak === 0;
   // إصلاح 2026-10-20: تحذير عام صريح إن مرّ على آخر دورة فعلية أكثر من دورتين
   // متتاليتين لأي مراقب/دورة — فلا يبدو النظام «ok» وهو متوقّف بصمت.
   const cycleHealth = cycleHealthWarning();
@@ -22573,8 +23376,23 @@ app.get("/api/health", (_req, res) => {
         backend: status.backend,
         durable,
         mode: durable ? "durable" : "ephemeral",
-        healthy: status.healthy,
+        healthy: status.healthy && persistStats.failStreak === 0,
         stateWritable: status.writable,
+        // فشل الكتابة يُعلن بالأرقام لا برمز واحد: كم محاولة، كم نجحت، كم فشلت،
+        // وسلسلة الفشل الحالية، ومتى نجح آخر حفظ فعلاً.
+        write: storageWrite,
+        persist: {
+          requested: persistStats.requested,
+          attempted: persistStats.attempted,
+          succeeded: persistStats.succeeded,
+          failed: persistStats.failed,
+          written: persistStats.written,
+          coalesced: persistStats.coalesced,
+          failStreak: persistStats.failStreak,
+          failingSince: persistStats.failingSince,
+          lastSuccessfulPersistAt: persistStats.lastSuccessfulPersistAt,
+          lastError: lastPersistError,
+        },
         // F-17: تلف ملف الحالة المحلي يُعلن صراحةً (أسماء مفاتيح فقط، بلا قيمة)
         // فلا يُبنى النظام فوق حالة معطوبة بصمت.
         stateCorrupt: (() => { const c = status.backend === "file" && typeof (storageAdapter as any).corruptKeyList === "function" ? (storageAdapter as any).corruptKeyList() : []; return c.length > 0; })(),
@@ -22582,11 +23400,13 @@ app.get("/api/health", (_req, res) => {
         // F-27: لا نكشف مسار المجلد الداخلي في النقطة العامة (يُسرّب بنية الخادم).
         // مالك النظام يقرأه من سجلات الخادم عند الحاجة للتشخيص.
         lastPersistError,
-        warning: durable
-          ? null
-          : status.backend === "file"
-            ? "MISSING DATABASE_URL: الحالة على ملف محلي غير دائم وستُفقد عند كل إعادة نشر. اضبط DATABASE_URL (Neon Free) لتفعيل Postgres."
-            : `مخزن Postgres غير مهيّأ: ${status.detail || "غير متاح"}. لن تُحفظ الحالة حتى يعود الاتصال.`,
+        warning: persistStats.failStreak > 0
+          ? `فشل الحفظ ${persistStats.failStreak} مرة متتالية منذ ${persistStats.failingSince || "—"} (${lastPersistError || "خطأ"}) — التنفيذ الخارجي التلقائي متوقف حتى يعود الحفظ.`
+          : durable
+            ? null
+            : status.backend === "file"
+              ? "MISSING DATABASE_URL: الحالة على ملف محلي غير دائم وستُفقد عند كل إعادة نشر. اضبط DATABASE_URL (Neon Free) لتفعيل Postgres."
+              : `مخزن Postgres غير مهيّأ: ${status.detail || "غير متاح"}. لن تُحفظ الحالة حتى يعود الاتصال.`,
         sessionsDurable: SESSIONS_DURABLE,
         sessionSecretSource: SESSION_SECRET_SOURCE,
         challengeMode: "stateless-hmac",
@@ -24870,25 +25690,8 @@ function warmStorage(): Promise<void> {
   return storageWarmup;
 }
 
-async function startServer() {
-  // تهيئة المخزن قبل الاستماع: Postgres يحتاج قراءة الحالة الفعلية أولاً،
-  // وإلا بدأ الخادم بلقطة فارغة (طمس للإبطال واتصالات المنصات ومساحة العمل).
-  await warmStorage();
-  if (!storageReady) {
-    // عند ضبط DATABASE_URL يكون المخزن الخارجي جزءاً من عقد الدوام: لا يجوز
-    // الإقلاع بلا قراءة الحالة، ولا الرجوع لملف محلي، ولا الكتابة فوق حالة
-    // قائمة. الفشل هنا صريح وسريع بدل خدمة تطبيق لا يحفظ شيئاً.
-    if (storageAdapter.backend === "postgres") {
-      throw new Error(`فشل الإقلاع: تعذّر تحميل الحالة من Postgres (${storageInitError || "storage_unavailable"}). لا رجوع لملف محلي ولا كتابة فوق حالة قائمة.`);
-    }
-    // F-17: ملف حالة محلي معطوب (موجود لكن لا يُقرأ/يُحلَّل) فشل قاتل صريح —
-    // لا نبني فوقه حالة فارغة تطمس بيانات قائمة، بنفس صرامة مسار Postgres.
-    if (String(storageInitError || "").startsWith("state_corrupt")) {
-      throw new Error(`فشل الإقلاع: ملف الحالة المحلي معطوب (${storageInitError}). لا إعادة بناء فوق بيانات قائمة — أصلح الملف أو استعده من النسخة الاحتياطية.`);
-    }
-    console.warn(`[الغرابي AI] storage not ready: ${storageInitError || "unknown"} — state writes are disabled until it recovers.`);
-  }
-
+/** الواجهة نفسها في الوضعين: الصيانة تعرض index.html مع لافتة تقرأ /api/health. */
+async function serveFrontend(): Promise<void> {
   if (process.env.NODE_ENV !== "production") {
     // يُستورد Vite ديناميكياً عبر مُعرّف متغيّر ليبقى خارج حزمة Netlify Function:
     // المُجمّع لا يستطيع حلّه ثابتاً، وهو لا يُنفَّذ أصلاً داخل الدالة.
@@ -24899,42 +25702,37 @@ async function startServer() {
       appType: "spa",
     });
     app.use(vite.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
-    // ملف شاشة مفقود (بصمة نسخة سابقة بعد النشر) يجب أن يفشل 404 صريحاً. قبل هذا
-    // كان SPA fallback يرد index.html بحالة 200 وContent-Type: text/html، فيرى
-    // المتصفح HTML مكان JavaScript ويرفع TypeError غامضاً بدل خطأ تحميل مفهوم.
-    app.use("/assets", (_req, res) => {
-      res.status(404).type("text/plain; charset=utf-8").send("asset_not_found");
-    });
-    // مسارات الـAPI غير المعروفة تُعالَج في الشبكة أعلاه بـJSON 404، وليست هنا.
-    // أي مسار يشبه ملف تحقق TikTok (ولو بمسار فرعي أو شرطة مائلة زائدة) لا
-    // يُخدَم كواجهة React: HTML بحالة 200 يجعل TikTok يقرأ صفحة بدل التوقيع.
-    app.get(/^\/(?!api\/).*/, (req, res) => {
-      if (isVerificationFileRequest(req.path)) {
-        return res.status(404).type(VERIFICATION_CONTENT_TYPE).send(
-          `ملف تحقق TikTok غير موجود في هذا المسار: ${String(req.path || "")}\n` +
-          `الملف الصحيح على الجذر: /${effectiveVerificationFile().filename}\n`,
-        );
-      }
-      res.sendFile(path.join(distPath, "index.html"));
-    });
+    return;
   }
+  const distPath = path.join(process.cwd(), "dist");
+  app.use(express.static(distPath));
+  // ملف شاشة مفقود (بصمة نسخة سابقة بعد النشر) يجب أن يفشل 404 صريحاً. قبل هذا
+  // كان SPA fallback يرد index.html بحالة 200 وContent-Type: text/html، فيرى
+  // المتصفح HTML مكان JavaScript ويرفع TypeError غامضاً بدل خطأ تحميل مفهوم.
+  app.use("/assets", (_req, res) => {
+    res.status(404).type("text/plain; charset=utf-8").send("asset_not_found");
+  });
+  // مسارات الـAPI غير المعروفة تُعالَج في الشبكة أعلاه بـJSON 404، وليست هنا.
+  // أي مسار يشبه ملف تحقق TikTok (ولو بمسار فرعي أو شرطة مائلة زائدة) لا
+  // يُخدَم كواجهة React: HTML بحالة 200 يجعل TikTok يقرأ صفحة بدل التوقيع.
+  app.get(/^\/(?!api\/).*/, (req, res) => {
+    if (isVerificationFileRequest(req.path)) {
+      return res.status(404).type(VERIFICATION_CONTENT_TYPE).send(
+        `ملف تحقق TikTok غير موجود في هذا المسار: ${String(req.path || "")}\n` +
+        `الملف الصحيح على الجذر: /${effectiveVerificationFile().filename}\n`,
+      );
+    }
+    res.sendFile(path.join(distPath, "index.html"));
+  });
+}
 
-  const httpServer = app.listen(PORT, "0.0.0.0", () => {
-    console.log(`[الغرابي AI Server] running on http://0.0.0.0:${PORT}`);
-  });
-  // فشل ربط المنفذ (مثل EADDRINUSE) كان يُسقط العملية بانهيار غير مفسَّر. الآن
-  // يُسجَّل السبب صراحةً ثم تُنهى العملية برمز فشل صحيح (لا استمرار بلا استماع).
-  httpServer.on("error", (err: NodeJS.ErrnoException) => {
-    const code = err?.code || "UNKNOWN";
-    const hint = code === "EADDRINUSE"
-      ? `المنفذ ${PORT} مستخدم بالفعل — أوقف العملية الأخرى أو اضبط PORT مختلفاً.`
-      : "تعذّر ربط المنفذ؛ راجع صلاحيات الشبكة/المنفذ.";
-    console.error(`[الغرابي AI Server] فشل الاستماع على المنفذ ${PORT} (${code}): ${hint}`);
-    process.exit(1);
-  });
+/**
+ * كل المؤقتات والمراقبين والأتمتة. لا تُستدعى في وضع الصيانة إطلاقاً، وتُستدعى
+ * مرة واحدة فقط عند الإقلاع السليم أو بعد استعادة القاعدة (حارس idempotent).
+ */
+function startBackgroundServices(): void {
+  if (backgroundServicesStarted) return;
+  backgroundServicesStarted = true;
 
   // مدير تشغيل YouTube 24/7: يبدأ حلقة المراقبة الداخلية بعد جهوزية المخزن
   // والاستماع. مستقلة عن المتصفح تماماً، وتصمد بعد restart/deploy بحفظ حالتها.
@@ -25026,11 +25824,72 @@ async function startServer() {
   } catch (e: any) {
     console.error("[الغرابي AI] failed to start owner alert dispatcher:", String(e?.message || e).slice(0, 120));
   }
+}
 
-  // إغلاق نظيف: ينتظر تفريغ طابور الكتابة (مع مهلة صارمة ≤ 10 ثوانٍ) ثم يُنهي
-  // اتصال قاعدة البيانات ويخرج. المهلة تمنع تعليق العملية إن تجمّد المخزن.
-  // نُفرّغ الطابور في حلقة لأن كتابة جديدة قد تُسلسَل أثناء الإغلاق، فنلتقط
-  // أحدث وعد حتى يستقر الطابور فعلاً (أو تنتهي المهلة).
+/**
+ * دخول الصيانة: لا مؤقتات ولا مراقبين ولا كتابة — فقط liveness/readiness وواجهة
+ * بلافتة، ومحاولة اتصال دورية بالتراجع الأسّي. عند النجاح وسلامة الحالة فقط
+ * ننتقل للتشغيل الكامل في نفس العملية (بلا restart يدوي).
+ */
+function enterMaintenanceMode(): void {
+  const failure = bootFailure;
+  // نستبدل صيانة الإقلاع بحالة الفشل الحقيقية (سبب حقيقي + إعادة محاولة بتراجع).
+  bootMaintenance = null;
+  // سطر واحد كامل التشخيص في سجل Render: code/message/detail/hint/severity/
+  // routine/host (بلا كلمة مرور) والزمن وعدد المحاولات.
+  console.error(`[boot] maintenance_mode reason=database_unavailable ${JSON.stringify({ ...failure, storageInitError, storageInitDurationMs })}`);
+  console.log(`[الغرابي AI Server] running in SAFE MAINTENANCE MODE — database unavailable, no writes/timers`);
+  safeBootRecovery = new SafeBootRecovery(
+    {
+      initStorage: async () => {
+        const startedAt = Date.now();
+        await storageAdapter.init();
+        if (!storageAdapter.status().healthy) {
+          const report = storageAdapter.initFailure?.()
+            || bootFailureFromError(new Error(storageAdapter.status().detail || "storage_unavailable"), "storage_init", startedAt);
+          console.error(`[boot] recovery_init_failed ${JSON.stringify(report)}`);
+          return { ok: false, failure: report };
+        }
+        return { ok: true };
+      },
+      loadState: async () => {
+        const loaded = await loadPostgresState({ requireExisting: true });
+        if (!loaded.ok) {
+          console.error(`[boot] recovery_state_failed ${JSON.stringify(loaded.failure)}`);
+          return { ok: false, failure: loaded.failure };
+        }
+        await finishBootAfterStateLoad("recovery");
+        // قراءة ناجحة لا تكفي إن فشل تثبيت الحالة فوراً: نبقى في الصيانة.
+        const writeHealth = storageAdapter.writeHealth?.();
+        if (writeHealth && writeHealth.failStreak > 0) {
+          storageReady = false;
+          const failure = bootFailureFromError(new Error("persist_after_recovery_failed"), "storage_init", Date.now());
+          bootFailure = failure;
+          return { ok: false, failure };
+        }
+        return { ok: true };
+      },
+      onRecovered: () => {
+        console.log(`[boot] full_operation_restored at=${new Date().toISOString()} — background services starting, no restart needed`);
+        startBackgroundServices();
+      },
+      log: (line) => console.log(line),
+      baseDelayMs: Number(process.env.GHARABI_BOOT_RETRY_BASE_MS) || 15_000,
+      capDelayMs: Number(process.env.GHARABI_BOOT_RETRY_CAP_MS) || 300_000,
+      // بلا حد افتراضي: قاعدة Neon قد تُستعاد بعد دقائق أو بعد تدخّل المالك؛
+      // السقف الزمني بين المحاولات يمنع أي استنزاف، والبوابة تمنع أي كتابة.
+      maxAttempts: Number(process.env.GHARABI_BOOT_RETRY_MAX) || 0,
+    },
+    { reason: "database_unavailable", failure },
+  );
+  safeBootRecovery.start();
+}
+
+/** إغلاق نظيف: ينتظر تفريغ طابور الكتابة (مع مهلة صارمة ≤ 10 ثوانٍ) ثم يُنهي
+ *  اتصال قاعدة البيانات ويخرج. المهلة تمنع تعليق العملية إن تجمّد المخزن.
+ *  نُفرّغ الطابور في حلقة لأن كتابة جديدة قد تُسلسَل أثناء الإغلاق، فنلتقط
+ *  أحدث وعد حتى يستقر الطابور فعلاً (أو تنتهي المهلة). */
+function registerShutdown(httpServer: any): void {
   let shuttingDown = false;
   const drainQueue = async (): Promise<void> => {
     const startedAt = Date.now();
@@ -25068,6 +25927,7 @@ async function startServer() {
       t.unref?.();
     });
     const drainAndExit = async (): Promise<void> => {
+      try { safeBootRecovery?.stop(); } catch { /* تجاهل */ }
       try { watcherScheduler?.stop(); } catch { /* تجاهل */ }
       try { metaPollingScheduler?.stop(); } catch { /* تجاهل */ }
       try { telegramPollingScheduler?.stop(); } catch { /* تجاهل */ }
@@ -25083,21 +25943,24 @@ async function startServer() {
       try { stopOwnerAlertDispatcher(); } catch { /* تجاهل */ }
       // كشف الانهيار: إغلاق نظيف يُسجَّل؛ غيابه عند الإقلاع التالي = انهيار (نفاد ذاكرة/خطأ قاتل).
       try { markCleanShutdown(); } catch { /* تجاهل */ }
-      // تحرير أقفال الدوام صراحةً (تُبطل فوراً عند إقلاع العملية الجديدة بدل
-      // انتظار انتهاء مهلتها) — **ويُكتب التحرير في المخزن الدائم** قبل التفريغ،
-      // وإلا بقي القفل القديم محفوظاً فيبدو محتجزاً لعملية أخرى حتى انتهاء مهلته.
-      try {
-        watcherLease = releaseLease(watcherLease, WATCHER_LEASE_OWNER).lease;
-        metaPollingLease = releaseLease(metaPollingLease, META_POLLING_LEASE_OWNER).lease;
-        telegramPollingLease = releaseLease(telegramPollingLease, TELEGRAM_POLLING_LEASE_OWNER).lease;
-        commercialLease = releaseLease(commercialLease, COMMERCIAL_LEASE_OWNER).lease;
-        // الكتابة الصريحة (الطابور يضمن الترتيب؛ تُنتظر ضمن مهلة التفريغ أدناه).
-        // force: الإغلاق يكتب الحالة كاملة دائماً (يتجاوز دمج «مسك الدفاتر»).
-        persistWatcherState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-        persistMetaPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-        persistTelegramPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-        persistCommercialLeads().catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
-      } catch { /* تجاهل */ }
+      // في وضع الصيانة لا مؤقتات ولا أقفال ولا كتابة إطلاقاً — لا نُفرّغ شيئاً.
+      if (backgroundServicesStarted) {
+        // تحرير أقفال الدوام صراحةً (تُبطل فوراً عند إقلاع العملية الجديدة بدل
+        // انتظار انتهاء مهلتها) — **ويُكتب التحرير في المخزن الدائم** قبل التفريغ،
+        // وإلا بقي القفل القديم محفوظاً فيبدو محتجزاً لعملية أخرى حتى انتهاء مهلته.
+        try {
+          watcherLease = releaseLease(watcherLease, WATCHER_LEASE_OWNER).lease;
+          metaPollingLease = releaseLease(metaPollingLease, META_POLLING_LEASE_OWNER).lease;
+          telegramPollingLease = releaseLease(telegramPollingLease, TELEGRAM_POLLING_LEASE_OWNER).lease;
+          commercialLease = releaseLease(commercialLease, COMMERCIAL_LEASE_OWNER).lease;
+          // الكتابة الصريحة (الطابور يضمن الترتيب؛ تُنتظر ضمن مهلة التفريغ أدناه).
+          // force: الإغلاق يكتب الحالة كاملة دائماً (يتجاوز دمج «مسك الدفاتر»).
+          persistWatcherState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+          persistMetaPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+          persistTelegramPollingState({ force: true }).catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+          persistCommercialLeads().catch(() => { /* يُعلن عبر حالة الحفظ العامة */ });
+        } catch { /* تجاهل */ }
+      }
       const deadline = new Promise<void>((resolve) => setTimeout(resolve, 10_000));
       await Promise.race([drainQueue(), deadline]);
       try { await storageAdapter.close(); } catch { /* تجاهل */ }
@@ -25107,6 +25970,65 @@ async function startServer() {
   };
   process.once("SIGTERM", () => shutdown("SIGTERM"));
   process.once("SIGINT", () => shutdown("SIGINT"));
+}
+
+async function startServer(): Promise<void> {
+  const postgresBackend = storageAdapter.backend === "postgres";
+
+  // (هـ) على Postgres: نفتح المنفذ أولاً في «صيانة إقلاع» قبل أي محاولة اتصال
+  // بالقاعدة، فلا يرى Render خدمةً ميتة أثناء انتظار Neon. في هذه النافذة لا
+  // كتابة ولا مؤقتات، والحالة لا تُطبَّق إلا بعد قراءتها والتحقق من سلامتها.
+  if (postgresBackend) {
+    beginBootMaintenance();
+  } else {
+    // الملف المحلي متزامن وسريع: يُهيّأ قبل الاستماع كما كان، فيبقى الملف
+    // المعطوب فشلاً قاتلاً صريحاً بلا فتح منفذ فوق بيانات قائمة.
+    await warmStorage();
+    if (!storageReady) {
+      // F-17: ملف حالة محلي معطوب (موجود لكن لا يُقرأ/يُحلَّل) فشل قاتل صريح —
+      // لا نبني فوقه حالة فارغة تطمس بيانات قائمة، بنفس صرامة مسار Postgres.
+      if (String(storageInitError || "").startsWith("state_corrupt")) {
+        throw new Error(`فشل الإقلاع: ملف الحالة المحلي معطوب (${storageInitError}). لا إعادة بناء فوق بيانات قائمة — أصلح الملف أو استعده من النسخة الاحتياطية.`);
+      }
+      console.warn(`[الغرابي AI] storage not ready: ${storageInitError || "unknown"} — state writes are disabled until it recovers.`);
+    }
+  }
+
+  await serveFrontend();
+
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
+    const note = postgresBackend ? " — maintenance gate active until state is loaded" : "";
+    console.log(`[الغرابي AI Server] running on http://0.0.0.0:${PORT}${note}`);
+  });
+  // فشل ربط المنفذ (مثل EADDRINUSE) كان يُسقط العملية بانهيار غير مفسَّر. الآن
+  // يُسجَّل السبب صراحةً ثم تُنهى العملية برمز فشل صحيح (لا استمرار بلا استماع).
+  httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    const code = err?.code || "UNKNOWN";
+    const hint = code === "EADDRINUSE"
+      ? `المنفذ ${PORT} مستخدم بالفعل — أوقف العملية الأخرى أو اضبط PORT مختلفاً.`
+      : "تعذّر ربط المنفذ؛ راجع صلاحيات الشبكة/المنفذ.";
+    console.error(`[الغرابي AI Server] فشل الاستماع على المنفذ ${PORT} (${code}): ${hint}`);
+    process.exit(1);
+  });
+
+  // الإغلاق يُسجَّل قبل أي تهيئة: SIGTERM أثناء الإقلاع لا يُترك بلا معالجة.
+  registerShutdown(httpServer);
+
+  if (!postgresBackend) {
+    startBackgroundServices();
+    return;
+  }
+
+  await warmStorage();
+  // fail-closed محفوظ: تعذّر Postgres ⇒ صيانة آمنة، لا رجوع لملف محلي ولا كتابة فوق حالة.
+  const postgresUnavailable = storageAdapter.backend === "postgres" && !storageReady;
+  if (postgresUnavailable) {
+    enterMaintenanceMode();
+    return;
+  }
+  endBootMaintenance();
+  console.log(`[الغرابي AI Server] state loaded after listen — background services starting`);
+  startBackgroundServices();
 }
 
 // داخل Netlify Functions لا يوجد خادم دائم: يلتقط الطلب handler المُصدَّر من

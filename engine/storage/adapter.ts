@@ -23,6 +23,8 @@ import {
   type IdempotencyBackend,
   type IdempotencyRecord,
 } from "../social/idempotencyStore";
+import { describeStorageError, formatStorageErrorLog, publicStorageDiagnostics, type StorageErrorDiagnostics } from "./errorDiagnostics";
+import { bootFailureReport, type BootFailureReport } from "./bootRecovery";
 
 export type StorageBackendKind = "file" | "postgres";
 
@@ -119,6 +121,42 @@ export interface BackupInfo {
   modifiedAt: string;
 }
 
+/**
+ * صحة الكتابة الفعلية — لا تُخلط بصحة الاتصال. فشل كتابة واحد يجعل
+ * `healthy=false` في /api/health (fail-closed) حتى تنجح كتابة لاحقة.
+ */
+export interface StorageWriteHealth {
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  failStreak: number;
+  lastAttemptAt: string | null;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  lastError: ReturnType<typeof publicStorageDiagnostics> | null;
+}
+
+/**
+ * تشخيص حجم الخزن للمالك: كل مفاتيح `gharabi_state` بحجمها، وحجم الجدول
+ * الكلي وعدد صفوفه، وحجم القاعدة. قراءة فقط وبلا أي قيمة أو سرّ.
+ */
+export interface StorageDiagnosticsReport {
+  backend: StorageBackendKind;
+  generatedAt: string;
+  databaseBytes: number | null;
+  databasePretty: string | null;
+  tableTotalBytes: number | null;
+  tablePretty: string | null;
+  tableHeapBytes: number | null;
+  tableIndexBytes: number | null;
+  payloadBytes: number | null;
+  rowCount: number | null;
+  keys: Array<{ key: string; bytes: number; textBytes?: number | null; updatedAt?: string | null }>;
+  largest: Array<{ key: string; bytes: number; textBytes?: number | null; updatedAt?: string | null }>;
+  source: string;
+  notes: string[];
+}
+
 export interface StorageStatus {
   backend: StorageBackendKind;
   /** هل يُتوقَّع أن تنجو البيانات من إعادة التشغيل/إعادة النشر؟ */
@@ -161,6 +199,10 @@ export interface StorageAdapter {
    * قراءة فقط. Postgres: pg_database_size + pg_column_size. الملف: مجموع أحجام ملفات الحالة.
    */
   sizeReport?(): Promise<{ databaseBytes: number | null; keys: Array<{ key: string; bytes: number }> } | null>;
+  /** تشخيص كامل للمالك: كل مفتاح وحجمه + حجم الجدول/القاعدة/الصفوف (قراءة فقط). */
+  diagnosticsReport?(): Promise<StorageDiagnosticsReport | null>;
+  /** صحة الكتابة الفعلية (محاولات/نجاح/فشل/سلسلة الفشل/آخر نجاح) — تُعلن في health. */
+  writeHealth?(): StorageWriteHealth;
   status(): StorageStatus;
   listBackups(): BackupInfo[];
   /**
@@ -181,6 +223,12 @@ export interface StorageAdapter {
   idempotencyUpgradeStatus?(): { ok: boolean; applied: boolean; skippedDuplicate: boolean; error: string | null };
   /** إغلاق الموارد (اتصال قاعدة البيانات) عند الإيقاف. */
   close(): Promise<void>;
+  /**
+   * تشخيص آخر فشل تهيئة (Postgres) بلا أي سرّ: code/message/detail/hint/
+   * severity/routine وعدد محاولات الاتصال ومدتها والمضيف بلا كلمة مرور.
+   * يُستدعى عند الإقلاع لبناء وضع الصيانة وسجل `[boot]`.
+   */
+  initFailure?(): BootFailureReport | null;
 }
 
 /** مفاتيح منطقية بدل أسماء ملفات، ليبقى العقد واحداً بين الخلفيتين. */
@@ -217,10 +265,62 @@ const FILE_NAMES: Record<string, string> = {
 const BACKUP_PREFIX = "state-";
 const BACKUP_KEEP = 7;
 
+/**
+ * عدّاد صحة الكتابة + سجل الخطأ الكامل. لا يحمل أي قيمة مكتوبة، فقط اسم المفتاح
+ * وحجمه بالبايت ومدة المحاولة — وهذا ما يلزم لتشخيص 53000 بلا تخمين.
+ */
+class WriteHealthTracker {
+  private attempted = 0;
+  private succeeded = 0;
+  private failed = 0;
+  private failStreak = 0;
+  private lastAttemptAt: string | null = null;
+  private lastSuccessAt: string | null = null;
+  private lastFailureAt: string | null = null;
+  private lastError: ReturnType<typeof publicStorageDiagnostics> | null = null;
+
+  begin(): number {
+    this.attempted += 1;
+    this.lastAttemptAt = new Date().toISOString();
+    return Date.now();
+  }
+
+  success(): void {
+    this.succeeded += 1;
+    this.failStreak = 0;
+    this.lastSuccessAt = new Date().toISOString();
+  }
+
+  failure(key: string, bytes: number, startedMs: number, error: any, routine: "state_write" | "idempotency" | "storage_init" = "state_write"): StorageErrorDiagnostics {
+    const durationMs = Math.max(0, Date.now() - startedMs);
+    const diagnostics = describeStorageError(error, { routine, key, bytes, durationMs });
+    this.failed += 1;
+    this.failStreak += 1;
+    this.lastFailureAt = new Date().toISOString();
+    this.lastError = publicStorageDiagnostics(diagnostics);
+    try { console.error(formatStorageErrorLog(diagnostics, { routine, key, bytes, durationMs })); } catch { /* السجل لا يُفشل الكتابة */ }
+    return diagnostics;
+  }
+
+  snapshot(): StorageWriteHealth {
+    return {
+      attempted: this.attempted,
+      succeeded: this.succeeded,
+      failed: this.failed,
+      failStreak: this.failStreak,
+      lastAttemptAt: this.lastAttemptAt,
+      lastSuccessAt: this.lastSuccessAt,
+      lastFailureAt: this.lastFailureAt,
+      lastError: this.lastError,
+    };
+  }
+}
+
 class FileStorageAdapter implements StorageAdapter {
   readonly backend = "file" as const;
   private writable = false;
   private detail: string | null = null;
+  private readonly writeHealthTracker = new WriteHealthTracker();
   /**
    * F-17: مفاتيح حالتها موجودة على القرص لكنها **غير قابلة للقراءة/التحليل**
    * (تلف/فساد أو صلاحية). تُسجَّل هنا كي لا يُبنى النظام فوق ملف معطوب بصمت،
@@ -355,8 +455,17 @@ class FileStorageAdapter implements StorageAdapter {
 
   async write<T>(key: string, value: T): Promise<void> {
     const serialized = JSON.stringify(value, null, 2);
-    if (key === STORAGE_KEY_STATE) this.backupBeforeWrite();
-    this.writeKeyNow(key, serialized);
+    const started = this.writeHealthTracker.begin();
+    try {
+      if (key === STORAGE_KEY_STATE) this.backupBeforeWrite();
+      this.writeKeyNow(key, serialized);
+      this.writeHealthTracker.success();
+    } catch (error) {
+      this.writeHealthTracker.failure(key, Buffer.byteLength(serialized, "utf8"), started, error, key === IDEMPOTENCY_STORAGE_KEY ? "idempotency" : "state_write");
+      this.writable = false;
+      this.detail = "state_write_failed";
+      throw error;
+    }
   }
 
   /**
@@ -368,8 +477,18 @@ class FileStorageAdapter implements StorageAdapter {
    */
   async writeMany(entries: Array<{ key: string; value: unknown }>): Promise<void> {
     const serialized = entries.map((e) => ({ key: e.key, text: JSON.stringify(e.value, null, 2) }));
-    if (entries.some((e) => e.key === STORAGE_KEY_STATE)) this.backupBeforeWrite();
-    for (const entry of serialized) this.writeKeyNow(entry.key, entry.text);
+    const totalBytes = serialized.reduce((sum, entry) => sum + Buffer.byteLength(entry.text, "utf8"), 0);
+    const started = this.writeHealthTracker.begin();
+    try {
+      if (entries.some((e) => e.key === STORAGE_KEY_STATE)) this.backupBeforeWrite();
+      for (const entry of serialized) this.writeKeyNow(entry.key, entry.text);
+      this.writeHealthTracker.success();
+    } catch (error) {
+      this.writeHealthTracker.failure(serialized.map((entry) => entry.key).join(","), totalBytes, started, error, "state_write");
+      this.writable = false;
+      this.detail = "state_write_failed";
+      throw error;
+    }
   }
 
   /**
@@ -383,6 +502,37 @@ class FileStorageAdapter implements StorageAdapter {
       const keys = names.map((f) => ({ key: f.replace(/\.json$/, ""), bytes: fs.statSync(path.join(this.stateDir, f)).size })).sort((a, b) => b.bytes - a.bytes);
       return { databaseBytes: keys.reduce((a, k) => a + k.bytes, 0), keys: keys.slice(0, 8) };
     } catch { return null; }
+  }
+
+  async diagnosticsReport(): Promise<StorageDiagnosticsReport | null> {
+    try {
+      const names = fs.existsSync(this.stateDir) ? fs.readdirSync(this.stateDir).filter((f) => f.endsWith(".json")) : [];
+      const keys = names.map((f) => {
+        const stat = fs.statSync(path.join(this.stateDir, f));
+        return { key: f.replace(/\.json$/, ""), bytes: stat.size, textBytes: stat.size, updatedAt: stat.mtime.toISOString() };
+      }).sort((a, b) => b.bytes - a.bytes);
+      const total = keys.reduce((sum, key) => sum + key.bytes, 0);
+      return {
+        backend: this.backend,
+        generatedAt: new Date().toISOString(),
+        databaseBytes: total,
+        databasePretty: `${total} B`,
+        tableTotalBytes: total,
+        tablePretty: `${total} B`,
+        tableHeapBytes: total,
+        tableIndexBytes: null,
+        payloadBytes: total,
+        rowCount: keys.length,
+        keys,
+        largest: keys.slice(0, 15),
+        source: "filesystem:stat",
+        notes: ["خلفية ملف محلي: الأحجام هي أحجام ملفات JSON على القرص، وليست pg_column_size."],
+      };
+    } catch { return null; }
+  }
+
+  writeHealth(): StorageWriteHealth {
+    return this.writeHealthTracker.snapshot();
   }
 
   async dump(): Promise<string> {
@@ -401,13 +551,19 @@ class FileStorageAdapter implements StorageAdapter {
     // F-17: أي مفتاح معطوب يُسقط healthy (fail-closed) ويُعلَن سببه الصريح،
     // فلا يُبنى النظام فوق حالة محلية معطوبة ولا تُطمس بيانات قائمة.
     const corrupt = this.corruptKeys.size > 0;
+    const write = this.writeHealthTracker.snapshot();
+    const writeFailed = write.failStreak > 0;
     return {
       backend: this.backend,
       durable: this.durable,
-      writable: this.writable && !corrupt,
-      healthy: this.writable && !corrupt,
+      writable: this.writable && !corrupt && !writeFailed,
+      healthy: this.writable && !corrupt && !writeFailed,
       stateDir: this.stateDir,
-      detail: corrupt ? `state_corrupt:${[...this.corruptKeys].sort().join(",")}`.slice(0, 120) : this.detail,
+      detail: corrupt
+        ? `state_corrupt:${[...this.corruptKeys].sort().join(",")}`.slice(0, 120)
+        : writeFailed
+          ? `state_write_failed:${String(write.lastError?.code || "unknown").slice(0, 40)}`
+          : this.detail,
     };
   }
 
@@ -436,7 +592,17 @@ class FileStorageAdapter implements StorageAdapter {
     const persist = (records: Record<string, IdempotencyRecord>): void => {
       // كتابة متزامنة مباشرة (نفس مسار writeKeyNow) — الحجز يجب أن يُثبَّت قبل أي
       // نداء مزود، فلا يُترك معلّقاً في طابور غير مؤكَّد.
-      this.writeKeyNow(IDEMPOTENCY_STORAGE_KEY, JSON.stringify({ records }, null, 2));
+      const text = JSON.stringify({ records }, null, 2);
+      const started = this.writeHealthTracker.begin();
+      try {
+        this.writeKeyNow(IDEMPOTENCY_STORAGE_KEY, text);
+        this.writeHealthTracker.success();
+      } catch (error) {
+        this.writeHealthTracker.failure(IDEMPOTENCY_STORAGE_KEY, Buffer.byteLength(text, "utf8"), started, error, "idempotency");
+        this.writable = false;
+        this.detail = "state_write_failed";
+        throw error;
+      }
     };
     return {
       reserve: async (key, nowMs, expiresAtMs) => {
@@ -631,6 +797,9 @@ class PostgresStorageAdapter implements StorageAdapter {
   private healthy = false;
   private detail: string | null = null;
   private pool: any = null;
+  /** تشخيص آخر فشل تهيئة (منقّى) — يُعرض في وضع الصيانة ويُسجَّل مرة واحدة. */
+  private lastInitFailure: BootFailureReport | null = null;
+  private readonly writeHealthTracker = new WriteHealthTracker();
   /** F-07: نتيجة ترقية قيد جدول منع التكرار (لا تُسقط الإقلاع عند الفشل). */
   private idemUpgrade: { ok: boolean; applied: boolean; skippedDuplicate: boolean; error: string | null } = { ok: true, applied: false, skippedDuplicate: false, error: null };
   /**
@@ -653,6 +822,8 @@ class PostgresStorageAdapter implements StorageAdapter {
   async init(): Promise<void> {
     // pool جديد لكل محاولة: بعد خطأ اتصال (خصوصاً استيقاظ Neon من النوم) قد
     // يبقى الـpool السابق في حالة "مسمّمة"، فنعيد البناء بدل إعادة استخدامه.
+    const initStartedAt = Date.now();
+    let connectAttemptsTotal = 0;
     const mode = pgTlsVerifyMode();
     let verifyTls = mode !== 'off';
     const connectOnce = async (): Promise<void> => {
@@ -691,6 +862,7 @@ class PostgresStorageAdapter implements StorageAdapter {
     };
 
     let result = await runPgStartupWithRetry(connectOnce);
+    connectAttemptsTotal += result.attempts;
     const usesSsl = !/sslmode=disable/i.test(this.connectionString);
     if (!result.ok && mode === 'auto' && verifyTls && isTlsCertError(result.error)) {
       const code = String((result.error as any)?.code || 'TLS_CERT_ERROR').slice(0, 60);
@@ -698,6 +870,7 @@ class PostgresStorageAdapter implements StorageAdapter {
       this.tlsStatus = { mode, result: 'fallback_unverified', errorCode: code };
       verifyTls = false;
       result = await runPgStartupWithRetry(connectOnce);
+      connectAttemptsTotal += result.attempts;
     } else if (result.ok && usesSsl) {
       this.tlsStatus = { mode, result: verifyTls ? 'verified' : 'off', errorCode: null };
       console.log(`[storage] tls verify=${verifyTls ? 'ok' : 'off'} mode=${mode}`);
@@ -706,7 +879,22 @@ class PostgresStorageAdapter implements StorageAdapter {
       this.healthy = false;
       const error: any = result.error;
       this.detail = `database_unavailable:${String(error?.code || error?.name || "error").slice(0, 40)}`;
+      // تشخيص كامل منقّى: الرمز وحده (53000) لا يقول إن كان السبب حصة/تخزيناً/شبكة.
+      this.lastInitFailure = bootFailureReport({
+        error,
+        routine: "storage_init",
+        connectionString: this.connectionString,
+        connectAttempts: connectAttemptsTotal,
+        attemptAt: new Date(initStartedAt).toISOString(),
+        durationMs: Date.now() - initStartedAt,
+      });
+    } else {
+      this.lastInitFailure = null;
     }
+  }
+
+  initFailure(): BootFailureReport | null {
+    return this.lastInitFailure;
   }
 
   readSync<T>(_key: string): T | null {
@@ -741,19 +929,29 @@ class PostgresStorageAdapter implements StorageAdapter {
   }
 
   async write<T>(key: string, value: T): Promise<void> {
-    if (!this.pool) throw new Error("storage_not_initialized");
-    // كشف التغيّر: لا نُرسل كتابة مطابقة تماماً لآخر قيمة (تُوفّر نقل شبكة Neon).
-    // القاعدة JSONB والقراءة تُعيد كائناً؛ نُقارن النص المولَّد من نفس الكائن.
-    const serialized = this.serializeIfChanged(key, value);
-    if (serialized === null) return;
-    await this.pool.query(
-      `INSERT INTO gharabi_state (key, value, updated_at) VALUES ($1, $2::jsonb, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-      [key, serialized],
-    );
-    recordStorageWrite(Buffer.byteLength(serialized, "utf8"));
-    this.writeBaseline.set(key, serialized);
-    this.healthy = true;
+    const started = this.writeHealthTracker.begin();
+    let serialized: string | null = null;
+    try {
+      if (!this.pool) throw new Error("storage_not_initialized");
+      // كشف التغيّر: لا نُرسل كتابة مطابقة تماماً لآخر قيمة (تُوفّر نقل شبكة Neon).
+      // القاعدة JSONB والقراءة تُعيد كائناً؛ نُقارن النص المولَّد من نفس الكائن.
+      serialized = this.serializeIfChanged(key, value);
+      if (serialized === null) { this.writeHealthTracker.success(); return; }
+      await this.pool.query(
+        `INSERT INTO gharabi_state (key, value, updated_at) VALUES ($1, $2::jsonb, now())
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+        [key, serialized],
+      );
+      recordStorageWrite(Buffer.byteLength(serialized, "utf8"));
+      this.writeBaseline.set(key, serialized);
+      this.healthy = true;
+      this.detail = null;
+      this.writeHealthTracker.success();
+    } catch (error) {
+      this.writeHealthTracker.failure(key, serialized ? Buffer.byteLength(serialized, "utf8") : 0, started, error, key === IDEMPOTENCY_STORAGE_KEY ? "idempotency" : "state_write");
+      this.detail = `database_write_failed:${String((error as any)?.code || (error as any)?.name || "error").slice(0, 40)}`;
+      throw error;
+    }
   }
 
   /**
@@ -763,39 +961,50 @@ class PostgresStorageAdapter implements StorageAdapter {
    * مفتاح فلا تُنقل كتابة مطابقة (توفير نقل Neon). فشل أي كتابة => ROLLBACK.
    */
   async writeMany(entries: Array<{ key: string; value: unknown }>): Promise<void> {
-    if (!this.pool) throw new Error("storage_not_initialized");
-    const pending: Array<{ key: string; serialized: string }> = [];
-    for (const entry of entries) {
-      const serialized = this.serializeIfChanged(entry.key, entry.value);
-      if (serialized !== null) pending.push({ key: entry.key, serialized });
-    }
-    if (pending.length === 0) return;
-    const client = await this.pool.connect();
-    let failure: unknown;
+    const started = this.writeHealthTracker.begin();
+    let totalBytes = 0;
     try {
-      await client.query("BEGIN");
-      for (const item of pending) {
-        await client.query(
-          `INSERT INTO gharabi_state (key, value, updated_at) VALUES ($1, $2::jsonb, now())
-           ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-          [item.key, item.serialized],
-        );
+      if (!this.pool) throw new Error("storage_not_initialized");
+      const pending: Array<{ key: string; serialized: string }> = [];
+      for (const entry of entries) {
+        const serialized = this.serializeIfChanged(entry.key, entry.value);
+        if (serialized !== null) pending.push({ key: entry.key, serialized });
       }
-      await client.query("COMMIT");
-      // F-16: لا تُحتسب الكتابات إلا بعد COMMIT — فحساب كتابة أُلغيت (ROLLBACK) كان
-      // يضخّم مؤشر نقل Neon الكاذب في /api/health.
-      for (const item of pending) recordStorageWrite(Buffer.byteLength(item.serialized, "utf8"));
-      for (const item of pending) this.writeBaseline.set(item.key, item.serialized);
-      this.healthy = true;
+      if (pending.length === 0) { this.writeHealthTracker.success(); return; }
+      totalBytes = pending.reduce((sum, item) => sum + Buffer.byteLength(item.serialized, "utf8"), 0);
+      const client = await this.pool.connect();
+      let failure: unknown;
+      try {
+        await client.query("BEGIN");
+        for (const item of pending) {
+          await client.query(
+            `INSERT INTO gharabi_state (key, value, updated_at) VALUES ($1, $2::jsonb, now())
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+            [item.key, item.serialized],
+          );
+        }
+        await client.query("COMMIT");
+        // F-16: لا تُحتسب الكتابات إلا بعد COMMIT — فحساب كتابة أُلغيت (ROLLBACK) كان
+        // يضخّم مؤشر نقل Neon الكاذب في /api/health.
+        for (const item of pending) recordStorageWrite(Buffer.byteLength(item.serialized, "utf8"));
+        for (const item of pending) this.writeBaseline.set(item.key, item.serialized);
+        this.healthy = true;
+        this.detail = null;
+        this.writeHealthTracker.success();
+      } catch (error) {
+        failure = error;
+        try { await client.query("ROLLBACK"); } catch { /* تجاهل: سيُتلف الاتصال أدناه */ }
+        throw error;
+      } finally {
+        // F-16: عند الفشل يُتلف الاتصال (release(error)) بدل إعادته للمجمّع، لأن
+        // اتصالاً بقي في معاملة فاشلة (إن فشل ROLLBACK نفسه) سيُفسد كل كتابة لاحقة
+        // تستخدمه. عند النجاح يُعاد عادياً (undefined).
+        try { client.release(failure as any); } catch { /* تجاهل */ }
+      }
     } catch (error) {
-      failure = error;
-      try { await client.query("ROLLBACK"); } catch { /* تجاهل: سيُتلف الاتصال أدناه */ }
+      this.writeHealthTracker.failure(entries.map((entry) => entry.key).join(","), totalBytes, started, error, "state_write");
+      this.detail = `database_write_failed:${String((error as any)?.code || (error as any)?.name || "error").slice(0, 40)}`;
       throw error;
-    } finally {
-      // F-16: عند الفشل يُتلف الاتصال (release(error)) بدل إعادته للمجمّع، لأن
-      // اتصالاً بقي في معاملة فاشلة (إن فشل ROLLBACK نفسه) سيُفسد كل كتابة لاحقة
-      // تستخدمه. عند النجاح يُعاد عادياً (undefined).
-      try { client.release(failure as any); } catch { /* تجاهل */ }
     }
   }
 
@@ -816,6 +1025,66 @@ class PostgresStorageAdapter implements StorageAdapter {
     } catch { return null; }
   }
 
+  /**
+   * تشخيص كامل للمالك (2026-12-19): كل مفاتيح gharabi_state بحجم pg_column_size
+   * وoctet_length، وحجم الجدول الكلي/الheap/الفهارس، وعدد الصفوف، وحجم القاعدة.
+   * قراءة فقط. لا تُعاد أي قيمة JSONB ولا أي سرّ.
+   */
+  async diagnosticsReport(): Promise<StorageDiagnosticsReport | null> {
+    if (!this.pool || !this.healthy) return null;
+    try {
+      const summary = await this.pool.query(`SELECT
+        pg_database_size(current_database())::bigint AS database_bytes,
+        pg_size_pretty(pg_database_size(current_database())) AS database_pretty,
+        pg_total_relation_size('gharabi_state')::bigint AS table_total_bytes,
+        pg_size_pretty(pg_total_relation_size('gharabi_state')) AS table_pretty,
+        pg_relation_size('gharabi_state')::bigint AS table_heap_bytes,
+        pg_indexes_size('gharabi_state')::bigint AS table_index_bytes,
+        (SELECT count(*)::bigint FROM gharabi_state) AS row_count,
+        (SELECT COALESCE(sum(pg_column_size(value)), 0)::bigint FROM gharabi_state) AS payload_bytes`);
+      const rows = await this.pool.query(`SELECT key,
+        pg_column_size(value)::bigint AS bytes,
+        octet_length(value::text)::bigint AS text_bytes,
+        updated_at
+        FROM gharabi_state ORDER BY pg_column_size(value) DESC, key ASC`);
+      const keys = (rows.rows || []).map((row: any) => ({
+        key: String(row.key),
+        bytes: Number(row.bytes) || 0,
+        textBytes: Number(row.text_bytes) || 0,
+        updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : (row.updated_at ? String(row.updated_at) : null),
+      }));
+      const s = summary.rows?.[0] || {};
+      return {
+        backend: this.backend,
+        generatedAt: new Date().toISOString(),
+        databaseBytes: Number(s.database_bytes ?? NaN) || null,
+        databasePretty: s.database_pretty ? String(s.database_pretty) : null,
+        tableTotalBytes: Number(s.table_total_bytes ?? NaN) || null,
+        tablePretty: s.table_pretty ? String(s.table_pretty) : null,
+        tableHeapBytes: Number(s.table_heap_bytes ?? NaN) || null,
+        tableIndexBytes: Number(s.table_index_bytes ?? NaN) || null,
+        payloadBytes: Number(s.payload_bytes ?? NaN) || 0,
+        rowCount: Number(s.row_count ?? NaN) || 0,
+        keys,
+        largest: keys.slice(0, 15),
+        source: "postgres:pg_database_size+pg_total_relation_size+pg_column_size",
+        notes: [
+          "pg_column_size يقيس القيمة المضغوطة داخل الصف؛ octet_length(value::text) يقيس النص المنطقي.",
+          "حجم القاعدة يشمل الجداول والفهارس وWAL/تاريخ التغيير وفق خطة Neon.",
+          "حد Neon Free الموثّق (2026-12-14): 1 GB تخزين Postgres لكل مشروع، و20 GB لكل الحساب، و100 CU-hours لكل مشروع شهرياً.",
+        ],
+      };
+    } catch (error) {
+      const diagnostics = describeStorageError(error, { routine: "diagnostics" });
+      try { console.error(formatStorageErrorLog(diagnostics, { routine: "diagnostics" })); } catch { /* السجل لا يُفشل القراءة */ }
+      return null;
+    }
+  }
+
+  writeHealth(): StorageWriteHealth {
+    return this.writeHealthTracker.snapshot();
+  }
+
   async dump(): Promise<string> {
     if (!this.pool || !this.healthy) throw new Error("database_unavailable");
     const result = await this.pool.query("SELECT key, value, updated_at FROM gharabi_state ORDER BY key");
@@ -827,7 +1096,17 @@ class PostgresStorageAdapter implements StorageAdapter {
   }
 
   status(): StorageStatus {
-    return { backend: this.backend, durable: this.healthy, writable: this.healthy, healthy: this.healthy, stateDir: null, detail: this.detail };
+    const write = this.writeHealthTracker.snapshot();
+    const writeFailed = write.failStreak > 0;
+    const healthy = this.healthy && !writeFailed;
+    return {
+      backend: this.backend,
+      durable: this.healthy,
+      writable: healthy,
+      healthy,
+      stateDir: null,
+      detail: writeFailed ? `database_write_failed:${String(write.lastError?.code || "unknown").slice(0, 40)}` : this.detail,
+    };
   }
 
   listBackups(): BackupInfo[] {

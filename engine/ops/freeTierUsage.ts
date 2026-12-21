@@ -14,8 +14,13 @@
 
 /** حدود المخطّط المجاني الموثّقة (بايت). تظهر للـUI كي لا تُخفى الفرضية. */
 export const FREE_TIER_QUOTAS = {
-  /** Neon Free: حد تخزين موثّق ~0.5 GiB للحساب. */
-  neonStorageBytes: 512 * 1024 * 1024,
+  /**
+   * Neon Free: 1 GB تخزين Postgres لكل مشروع، و20 GB لكل الحساب (2026-12-14).
+   * المصدر: https://neon.com/docs/introduction/plans — «Free plan users get 1 GB
+   * of Postgres storage per project, up to 20 GB total across all projects».
+   * عند تجاوز الحد تفشل عمليات الإدراج/التحديث/الحذف حتى تُفرَّغ مساحة.
+   */
+  neonStorageBytes: 1024 * 1024 * 1024,
   /** Neon Free: حصّة نقل البيانات الشهرية الموثّقة ~5 GiB (تقدير متحفظ). */
   neonMonthlyTransferBytes: 5 * 1024 * 1024 * 1024,
   /** Neon Free: compute موثّق 100 CU-ساعة/شهر (الأساس الفعلي للحد المجاني الحديث — لا نقل). */

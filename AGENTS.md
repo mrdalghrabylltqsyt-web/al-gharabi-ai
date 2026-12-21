@@ -23,7 +23,39 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 215 مجموعة · `final-audit` = 1962 فحصاً.
+**الأعداد الحالية:** `npm test` = 224 مجموعة · `final-audit` = 1978 فحصاً.
+
+**الإقلاع الآمن عند تعذّر القاعدة (2026-12-20، `engine/storage/bootRecovery.ts`):** لم يعد تعذّر تحميل
+الحالة من Postgres يُسقط العملية. الخادم يقلع في **وضع صيانة آمن**: `/healthz`=200 مع `mode=maintenance`
+(Render لا يعيد تشغيله)، `/api/health`=503 بالسبب المنقّى، `/api/maintenance/status` للمالك بلا مصادقة،
+والواجهة بلافتة «قاعدة البيانات غير متاحة». البوابة (`isMaintenanceAllowedRequest`) ترفض كل `/api/*` آخر
+بـ503 `MAINTENANCE_MODE` قبل أي معالجة: **لا كتابة، لا مؤقتات، لا مراقبين، لا أتمتة، لا نشر، ولا تنفيذ
+خارجي**. يعيد الاتصال دورياً بتراجع أسّي (15ث→5د، `GHARABI_BOOT_RETRY_*`) وينتقل للتشغيل الكامل في نفس
+العملية فقط بعد نجاح الاتصال **وسلامة حالة موجودة** (`requireExisting:true`)، ثم يشغّل الخدمات مرة واحدة.
+**ممنوع** تحميل حالة فارغة/افتراضية والكتابة بها فوق حالة قائمة؛ غياب الحالة أو تلفها بعد العودة يُبقي
+الصيانة. الملف المحلي المعطوب ما زال فشلاً قاتلاً (لم يُضعف). التشخيص الكامل (code/message/detail/hint/
+severity/routine/host بلا كلمة مرور/المدة/المحاولات) يُكتب سطراً واحداً `[boot] maintenance_mode` بلا رابط
+اتصال. أداة المالك `tools/db-probe.mjs` (قراءة فقط، لا تطبع الرابط) والدليل `docs/ops/RECOVERY_RUNBOOK.md`.
+اختبارات: `test:boot-recovery` (منطق)، `test:safe-boot` (dist بقاعدة غير متاحة)، و`test:safe-boot-recovery-db`
+(Postgres حقيقي عبر `tools/local-verification/verify-recovery.mjs`؛ يتخطى بلا `GHARABI_TEST_DATABASE_URL`).
+
+**مراجعة المرحلة 0/0-ب (2026-12-19، فرع `phase-0-diagnostics-and-damage-stop`):**
+- **فصل الحياة عن الجاهزية:** `/healthz` = liveness (200 دائماً بلا قراءة تخزين)، و`/api/health` = readiness (503 عند فشل الحفظ/الخزن مع `failStreak` و`lastSuccessfulPersistAt` و`attempted/succeeded/failed`). Render `healthCheckPath` وDocker HEALTHCHECK وkeep-alive وdeploy-drift كلها على `/healthz`. اختبار `test:health-liveness` يشغّل خادماً بمجلد حالة غير قابل للكتابة ويثبت أن `/healthz` بقي 200 بينما `/api/health` صار 503.
+- **تصدير الحالة الطارئ:** `GET /api/owner/state-export` للمالك فقط، قراءة من الذاكرة، gzip، مع تنقية كل توكن/سرّ/كلمة مرور/معرّف جلسة (`engine/storage/stateExport.ts`). اختبار `test:state-export` + قسم في `test:health-privacy`.
+- **fail-closed موحّد:** `engine/ops/failClosedPolicy.ts` + `beginExternalOperation`: التلقائي يُحجب 503 عند `failStreak>0`؛ اليدوي (زر المالك) يُحاول `persistCriticalNowStrict()` أولاً، فإن نجح يُسمح وإن فشل يُحجب. المصفوفة الكاملة في `docs/ops/FAIL_CLOSED_MATRIX.md`. اختبار `test:fail-closed-policy`.
+- **تشخيص أعمق:** سطر `storage_error` صار يحمل `stateBytes` و`rss/heapUsed/heapTotal/external` إضافة إلى code/message/detail/hint/severity/routine. تقرير السبب الجذري (غير مثبت بعد) والفرضيات في `docs/diagnostics/PHASE0_ROOT_CAUSE.md` مع `neon-measurement.sql`.
+- **الثوابت:** Neon Free 1GB/مشروع و100 CU-ساعة/شهر (مصدر Neon 2026-12-14) في `FREE_TIER_QUOTAS`؛ لا تغيير لمتغيرات البيئة أو الأسرار. تغيير مسار فحص Render/Docker إلى `/healthz` موجود في الفرع فقط ولم يُنشر؛ يُطبَّق بعد موافقتك ودمج PR.
+
+**المرحلة 0-ب — إيقاف الضرر (2026-12-19):** (أ) تشخيص تخزين كامل في
+`engine/storage/errorDiagnostics.ts` (code/message/detail/hint/severity/routine + المفتاح/الحجم/المدة، بلا أسرار)
+ومسار المالك `GET /api/owner/storage-diagnostics` + `docs/diagnostics/neon-measurement.sql`. (ب) `beginExternalOperation`
+fail-closed: لا تنفيذ خارجي إن لم يكن الخزن جاهزاً/سليماً أو فشل الحفظ أو تعذّر حجز idempotency (`backend_unavailable`
+ليس إذناً). (ج) آلة حالات نشر دائمة `engine/social/publishStateMachine.ts` و`publishAttempts`:
+ready→claimed→publishing→published|failed|unknown_needs_reconciliation؛ تُكتب publishing قبل نداء المزود، وعند
+الإقلاع يُحوَّل المنقطع إلى unknown فلا نشر ثانٍ أعمى. مسارا المالك `GET /api/owner/publish/attempts` و
+`POST /api/owner/publish/resolve`. (د) `/api/health` = 503 عند فشل الكتابة مع failStreak/lastSuccessfulPersistAt
+وattempted/succeeded/failed. (هـ) ثوابت Neon الحالية 1GB/مشروع + 20GB/حساب + 100 CU-ساعة/شهر (2026-12-14).
+الاختبار الحاسم: `test:publish-state` (نشر نجح ثم فشل الحفظ ثم restart ⇒ لا نشر ثانٍ).
 
 **تسجيل قرارات المتابعة بالتغيّر لا بالتكرار + صدق لوحات الغرفة الحية (2026-10-29):** دورة العقل التجاري كانت
 تكتب `commercial_followup_not_eligible`/`commercial_followup_blocked_meta_window` لكل زبون في كل دورة بالسبب نفسه،
@@ -239,7 +271,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1962 فحصاً)
+npm run final-audit    # node final-audit.mjs (1978 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
