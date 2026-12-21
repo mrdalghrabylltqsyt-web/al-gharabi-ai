@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import { mkdtempSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { issueChallengeCode } from '../auth/challenge';
 import { reserveFreePort } from './helpers/freePort';
 
@@ -24,8 +25,8 @@ function check(name: string, condition: boolean, detail = ''): void {
 }
 
 const REPO_ROOT = process.cwd();
-const tsxCli = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const serverEntry = join(REPO_ROOT, 'server.ts');
+const tsxLoader = pathToFileURL(join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href;
 
 interface AppHandle { proc: ChildProcess; log: () => string }
 
@@ -45,7 +46,9 @@ function startApp(port: number, cwd: string, extra: Record<string, string | unde
     if (v === undefined) delete env[k];
     else env[k] = v;
   }
-  const proc = spawn(process.execPath, [tsxCli, serverEntry], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: options.detached === true });
+  // `--import tsx` يشغّل الخادم في هذه العملية نفسها. واجهة tsx CLI تُشغّله في
+  // عملية ابن وتُرحّل الإشارات بمهلة 30ms، فكانت قد تقتل خادماً خرج نظيفاً (143).
+  const proc = spawn(process.execPath, ['--import', tsxLoader, serverEntry], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: options.detached === true });
   proc.stdout?.on('data', (d) => (log += String(d)));
   proc.stderr?.on('data', (d) => (log += String(d)));
   return { proc, log: () => log };
