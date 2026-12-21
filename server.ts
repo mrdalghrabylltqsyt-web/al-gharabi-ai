@@ -755,6 +755,8 @@ import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type Gu
 import { edgeTargets, judgeEdge, edgeRound, edgeFailureLine, edgeRemedy, EDGE_POLICY, hostOf, type EdgeRound, type EdgeHttpResult, type EdgeTlsResult } from "./engine/ops/edgeProbe";
 import { judgePlans, judgeStorage, bytesGrowthPerDay, PLAN_LABELS, type PlanQuota, type StorageSizeReport } from "./engine/ops/resourceWatch";
 import { judgePace, pacedAllows, paceAllowedPercent, catchUpInMs, type PacePeriod } from "./engine/ops/quotaPacing";
+import { PeriodicFlushScheduler, FLUSH_INTERVAL_MS as PERIODIC_FLUSH_INTERVAL_MS } from "./engine/ops/periodicFlush";
+import { PendingFlushQueue } from "./engine/ops/pendingFlush";
 import tls from "tls";
 import { recordFailure, sweepLedger, markDefect, openDefects, ledgerSummary, normalizeLedger, emptyLedger, defectLogLine, repairPlanFor, backupSpeedVerdict, recordRepair, recentlyRepaired, countsAsRegression, isDeployOverlapCrash, normalizeRoute, LEDGER_POLICY, type DefectLedger, type FailureEvent, type RepairPlan } from "./engine/ops/defectLedger";
 import {
@@ -1598,12 +1600,44 @@ const freeTierUsageState: { egressBytesMonth: number; egressBytesSinceBoot: numb
 // عدّاد ساعات تشغيل Render (تقدير صادق — لا API حقيقي) + حالة Drive API اليومية.
 /** ذاكرة دمج كتابات «مسك الدفاتر» (انظر writeWatcherStateCoalesced). */
 const watcherWriteMemos = new Map<string, CoalesceMemo>();
-const watcherWriteStats = { written: 0, coalesced: 0 };
+const watcherWriteStats = { written: 0, coalesced: 0, deferred: 0 };
+// حالات المراقبين (YouTube/Meta/Telegram) المؤجّلة إلى flush المركزي: تُكتب كل 15 د
+// لا كل دورة (5 د) فلا تكسر خمول Neon. يحتفظ المعلّق عند فشل الكتابة (رمز 53000).
+const watcherStateFlushQueue = new PendingFlushQueue<unknown>((key, value) => storageAdapter.write(key, value).then(() => { lastStateWriteAt = Date.now(); }));
+// حالة العقل المركزي (STORAGE_KEY_CONTROL): تُكتب كل دورة (15 د) لكن عند ~90 ثانية من
+// الإقلاع، فتُنتج فجوة ~90 ثانية عن flush المركزي تكسر خمول Neon. تُؤجَّل إلى نفس flush.
+const brainControlFlushQueue = new PendingFlushQueue<true>((_key, _value) => storageAdapter.write(STORAGE_KEY_CONTROL, buildControlState()));
 const renderUptimeState: RenderUptimeState = { month: null, hoursThisMonth: 0, lastAccruedAt: null, firstSeenAt: null, updatedAt: null };
 let usagePersistQueued = false;
 // إصلاح 2026-10-20: قياس Neon الفعلي (اختياري) — آخر رقم مقروء من Neon API ووقته.
 // بلا اعتماد لا نداء شبكة إطلاقاً، ويبقى التقدير من الصادر الفعلي (egress).
 let neonActualUsage: { transferBytes: number; computeSeconds: number; fetchedAt: string; source: 'neon_api' } | null = null;
+
+// ---------------------------------------------------------------------------
+// flush مركزي واحد (2026-12-21): مؤقّت واحد كل 15 دقيقة لكل الكتابات/القراءات
+// الدورية. الكتابات الحرجة (نشر/رد/قرار المالك/العتبة/تبدّل اليوم/الإغلاق) فورية.
+// الهدف: ألا تلمس القاعدة Neon أكثر من كل 15 دقيقة ⇒ تنام بعد 5 دقائق خمول.
+// ---------------------------------------------------------------------------
+const periodicFlushScheduler = new PeriodicFlushScheduler({
+  now: () => Date.now(),
+  setTimer: (fn, ms) => { const t = setInterval(fn, ms); (t as any).unref?.(); return { clear: () => clearInterval(t) }; },
+  intervalMs: PERIODIC_FLUSH_INTERVAL_MS,
+});
+let periodicFlushStarted = false;
+/** يبدأ المؤقّت الواحد ويسجّل المصارف مرة واحدة (idempotent). */
+function startPeriodicFlush(): void {
+  if (periodicFlushStarted) return;
+  periodicFlushStarted = true;
+  periodicFlushScheduler.register({ id: "quota", flush: () => writeYouTubeQuotaNow() });
+  periodicFlushScheduler.register({ id: "life", flush: () => writeLifeHeartbeatNow() });
+  periodicFlushScheduler.register({ id: "probes", flush: () => writeProbeRoundNow() });
+  // حالات المراقبين المؤجّلة: تُكتب هنا كل 15 د (تحتفظ بالمعلّق عند فشل 53000).
+  periodicFlushScheduler.register({ id: "states", flush: () => { void watcherStateFlushQueue.flush(Date.now()); } });
+  // حالة العقل المركزي المؤجّلة: تُكتب مع نفس flush (لا كتابة عند 90 ثانية).
+  periodicFlushScheduler.register({ id: "control", flush: () => { void brainControlFlushQueue.flush(Date.now()); } });
+  periodicFlushScheduler.start();
+  console.log(`[الغرابي AI] periodic flush: one timer every ${Math.round(PERIODIC_FLUSH_INTERVAL_MS / 60000)} min (quota/life/probes/watcher-states/brain-control); critical writes stay immediate`);
+}
 
 /** يقرأ تراكم الاستهلاك المحفوظ (يصمد بعد restart) — قيمة عرض لا حكم. */
 function applyFreeTierUsageSnapshot(raw: any): void {
@@ -1697,7 +1731,7 @@ function neonActualTransferBytes(): number | null {
 }
 
 /** يجمع إشارات ضغط الاستهلاك من المؤشرات المُقاسة فقط (بلا سرّ). */
-function usagePressureSignals(): { usedPercent: number | null; provider?: string; period?: PacePeriod }[] {
+function usagePressureSignals(): { usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean }[] {
   const backend = storageAdapter.backend;
   const neonEgressBytes = backend === "postgres" ? freeTierUsageState.egressBytesMonth : 0;
   const neon = buildNeonTransferIndicator({ egressBytesMonth: neonEgressBytes, alertThresholdPercent: USAGE_ALERT_THRESHOLD, backend, actualTransferBytes: backend === "postgres" ? neonActualTransferBytes() : null });
@@ -1717,7 +1751,7 @@ function usagePressureSignals(): { usedPercent: number | null; provider?: string
   // قاعدة المالك (2026-10-29): كل حصة موزّعة على مدتها — المدة تُمرَّر فيُحكم بالإيقاع لا بعتبة ثابتة.
   // ساعات Render: تُقاس على ما يتبقى بعد هامش مركز الاستعادة (الحصة مشتركة)، فإيقاع خدمتنا وحدها هو المقيس.
   const renderPaced = measuredHours / Math.max(1, FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours - RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS) * 100;
-  const out: { usedPercent: number | null; provider?: string; period?: PacePeriod }[] = [
+  const out: { usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean }[] = [
     { usedPercent: neon.usedPercent, provider: 'neon', period: 'month_utc' },
     { usedPercent: drive.usedPercent, provider: 'drive', period: 'capacity' },
     { usedPercent: driveApi.usedPercent, provider: 'driveApi', period: 'day_pacific' },
@@ -1725,6 +1759,8 @@ function usagePressureSignals(): { usedPercent: number | null; provider?: string
   ];
   // حوسبة Neon (100 CU-ساعة/شهر) — أشد حصص Neon المجانية؛ تُقاس حين يُضبط NEON_API_KEY.
   if (backend === "postgres" && neonActualUsage) out.push({ usedPercent: Math.round((computeCuHours(neonActualUsage.computeSeconds) / FREE_TIER_QUOTAS.neonMonthlyComputeCuHours) * 1000) / 10, provider: 'neonCompute', period: 'month_utc' });
+  // بلا اعتماد Neon لا تُقاس الحوسبة: نُعلنها صراحةً «غير مقاسة» (لا سليمة)، ولا تدخل حكم المستوى.
+  if (backend === "postgres" && !neonActualUsage) out.push({ usedPercent: null, provider: 'neonCompute', period: 'month_utc', unmeasured: true });
   return out;
 }
 
@@ -8447,6 +8483,16 @@ let lastStateWriteAt = 0;
 async function writeWatcherStateCoalesced(key: string, value: unknown, force = false, volatilePaths?: readonly string[]): Promise<void> {
   const d = decideCoalescedWrite(watcherWriteMemos.get(key), value, Date.now(), { force, volatilePaths });
   if (!d.write) { watcherWriteStats.coalesced += 1; return; }
+  // التأجيل للدفترية فقط (`max_delay`): التغيّر الحقيقي (تعليق/رسالة مُعالَجة ⇒
+  // سجل منع التكرار) يُكتب فوراً فلا تُفقد الذاكرة عند إعادة تشغيل مفاجئة قبل flush.
+  // force (الإغلاق) يتجاوز التأجيل أيضاً.
+  const isWatcherState = key === WATCHER_STATE_KEY || key === META_POLLING_STATE_KEY || key === TELEGRAM_POLLING_STATE_KEY;
+  if (!force && periodicFlushStarted && isWatcherState && d.reason === 'max_delay') {
+    watcherStateFlushQueue.enqueue(key, value);
+    watcherWriteMemos.set(key, d.memo);
+    watcherWriteStats.deferred += 1;
+    return;
+  }
   await storageAdapter.write(key, value);
   watcherWriteMemos.set(key, d.memo);
   lastStateWriteAt = Date.now();
@@ -12249,7 +12295,7 @@ function startYouTubeWatcher(): void {
     // C7: المتبقية حتى موعد الفحص الفعلي (نفس إيقاع `watcherPollDue`) فلا يتجاوز
     // الإيقاع المضبوط بسبب محاذاة النبضة.
     getRemainingMs: () => {
-      const cadence = watcherCadenceMs();
+      const cadence = watcherCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
       if (cadence <= 0) return 0;
       const t = watcherState.lastPollAt ? Date.parse(watcherState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12295,7 +12341,7 @@ function startMetaPollingWatcher(): void {
     getCadenceMs: () => Math.max(1, metaPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
     // C7: المتبقية حتى موعد الاستقبال الفعلي (نفس إيقاع `metaPollingDue`).
     getRemainingMs: () => {
-      const cadence = metaPollingCadenceMs();
+      const cadence = metaPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
       if (cadence <= 0) return 0;
       const t = metaPollingState.lastPollAt ? Date.parse(metaPollingState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12323,7 +12369,7 @@ function startTelegramPollingWatcher(): void {
     getCadenceMs: () => Math.max(1, telegramPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
     // C7: المتبقية حتى موعد الاستقبال الفعلي (نفس إيقاع `telegramPollingDue`).
     getRemainingMs: () => {
-      const cadence = telegramPollingCadenceMs();
+      const cadence = telegramPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
       if (cadence <= 0) return 0;
       const t = telegramPollingState.lastPollAt ? Date.parse(telegramPollingState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -17170,7 +17216,7 @@ function storageVerdictNow() {
 }
 function freePlanQuotas(ext: { geminiUsed: number; geminiLimit: number; youtubePercent: number | null }): PlanQuota[] {
   const out: PlanQuota[] = [];
-  let sig: Array<{ usedPercent: number | null; provider?: string; period?: PacePeriod }> = [];
+  let sig: Array<{ usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean }> = [];
   try { sig = usagePressureSignals(); } catch { /* */ }
   for (const x of sig) { const meta = PLAN_LABELS[String(x.provider)]; if (meta) out.push({ provider: String(x.provider), label: meta.label, period: x.period || meta.period, usedPercent: x.usedPercent }); }
   if (ext.geminiLimit > 0) out.push({ provider: "gemini", label: PLAN_LABELS.gemini.label, period: "day_utc", usedPercent: (ext.geminiUsed / ext.geminiLimit) * 100 });
@@ -17187,10 +17233,12 @@ function quotaPacingView() {
   const rows = freePlanQuotas({ geminiUsed: Number(g?.usedToday || 0), geminiLimit: Number(g?.dailyGuard || 0), youtubePercent: yq && typeof yq.usedPercent === "number" ? yq.usedPercent : null })
     .map((q) => { const v = judgePace(q.usedPercent, q.period, nowMs); return { provider: q.provider, label: q.label, period: q.period, ...v, resetsAt: v.resetsAt ? new Date(v.resetsAt).toISOString() : null }; });
   let pressure: any = null;
-  try { const p = currentUsagePressure(); pressure = { level: p.level, provider: p.provider, note: p.note }; } catch { /* */ }
+  try { const p = currentUsagePressure(); pressure = { level: p.level, provider: p.provider, note: p.note, unmeasured: p.unmeasured || [], allMeasured: p.allMeasured !== false }; } catch { /* */ }
+  const computeMeasured = storageAdapter.backend === "postgres" && Boolean(neonActualUsage);
+  const compute = { measured: computeMeasured, label: computeMeasured ? "الحوسبة مقاسة" : "الحوسبة غير مقاسة", note: computeMeasured ? null : "بلا اعتماد Neon (NEON_API_KEY + NEON_PROJECT_ID) لا تُقاس الحوسبة — لا تُعتبر سليمة." };
   return {
     rule: "كل حصة موزّعة على مدتها: المسموح حتى الآن = ما مضى من المدة + هامش صغير (يوم ≈ ساعتان، شهر ≈ يوم ونصف). تحت الإيقاع = الإيقاع الكامل؛ فوقه = أبطأ حتى يعود لخطه؛ لا تجاوز للسقف أبداً.",
-    rows, pressure,
+    rows, pressure, compute,
     gemini: { backgroundOps: [...GEMINI_BACKGROUND_OPERATIONS], pacedSkips: geminiPaceStats.pacedSkips, lastPacedAt: geminiPaceStats.lastPacedAt },
     youtube: { readBudget: Math.max(0, YOUTUBE_DAILY_QUOTA - YOUTUBE_QUOTA_PUBLISH_RESERVE_UNITS), publishReserve: YOUTUBE_QUOTA_PUBLISH_RESERVE_UNITS, allowedNowUnits: Math.floor(Math.max(0, YOUTUBE_DAILY_QUOTA - YOUTUBE_QUOTA_PUBLISH_RESERVE_UNITS) * paceAllowedPercent(nowMs, "day_pacific") / 100) },
   };
@@ -17470,7 +17518,9 @@ async function runProbeRound(trigger: ProbeRound["trigger"]): Promise<ProbeRound
     } else if (round.failed) {
       liveEvent({ module: "core" as any, level: "warn", title: `🕷 الفحص الاستباقي: ${round.failed} شاشة تفشل`, text: round.results.filter((x) => !x.ok).map((x) => x.label).join("، ").slice(0, 150) });
     }
-    if (storageReady) { const snap = JSON.parse(JSON.stringify(round)); persistQueue = persistQueue.then(() => storageAdapter.write(STORAGE_KEY_PROBES, snap)).catch(() => { /* */ }); }
+    // نتائج الفحص تُكتب عبر flush المركزي (لا كتابة لكل جولة كل 10 د) ⇒ القاعدة تنام.
+    if (periodicFlushStarted) periodicFlushScheduler.markDirty('probes');
+    else if (storageReady) { const snap = JSON.parse(JSON.stringify(round)); persistQueue = persistQueue.then(() => storageAdapter.write(STORAGE_KEY_PROBES, snap)).catch(() => { /* */ }); }
     return round;
   } catch (e: any) {
     console.warn("[engineer] probe_round_failed", String(e?.message || e).slice(0, 120));
@@ -17478,6 +17528,13 @@ async function runProbeRound(trigger: ProbeRound["trigger"]): Promise<ProbeRound
   } finally {
     probeRunning = false;
   }
+}
+
+/** يكتب آخر جولة فحص عبر flush المركزي (كل 15 د) — لا كتابة لكل جولة. */
+function writeProbeRoundNow(): void {
+  if (!storageReady || !probeLastRound) return;
+  const snap = JSON.parse(JSON.stringify(probeLastRound));
+  persistQueue = persistQueue.then(() => storageAdapter.write(STORAGE_KEY_PROBES, snap)).catch(() => { /* */ });
 }
 
 /** ساعات حتى منتصف ليل المحيط الهادئ (تجدد حصة YouTube). */
@@ -17589,6 +17646,14 @@ function markCleanShutdown(): void {
   if (!storageReady) return;
   const rec = lifeRecord(true);
   persistQueue = persistQueue.then(() => storageAdapter.write(STORAGE_KEY_LIFE, rec)).catch(() => { /* */ });
+  // الإغلاق كتابة حرجة: احفظ حصة YouTube فوراً (لا تنتظر flush الـ15 د).
+  try { writeYouTubeQuotaNow(); } catch { /* */ }
+}
+/** كتابة نبضة الحياة عبر flush المركزي (تُستدعى من المصرف كل 15 د). */
+function writeLifeHeartbeatNow(): void {
+  if (!storageReady || shuttingDownFlag()) return;
+  const rec = lifeRecord(false);
+  persistQueue = persistQueue.then(() => storageAdapter.write(STORAGE_KEY_LIFE, rec)).catch(() => { /* */ });
 }
 /** مهلة قبل الحكم بالانهيار: Render يُقلع النسخة الجديدة ثم يرسل SIGTERM للقديمة بعد نجاح فحص الصحة
  *  (≈ثوانٍ إلى دقيقة) والإغلاق النظيف ≤10 ث. نُمهل 3 دقائق ثم نعيد القراءة. */
@@ -17622,9 +17687,9 @@ async function startCrashDetection(): Promise<void> {
       console.error(`[engineer] crash_detected prev_boot=${prev.bootId} last_memory_mb=${mem} version=${prev.version || "-"}`);
     }
   } catch { /* */ }
-  const beat = () => { if (!storageReady || shuttingDownFlag()) return; const rec = lifeRecord(false); persistQueue = persistQueue.then(() => storageAdapter.write(STORAGE_KEY_LIFE, rec)).catch(() => { /* */ }); };
-  beat();
-  lifeHeartbeatTimer = setInterval(beat, 10 * 60000); (lifeHeartbeatTimer as any).unref?.();
+  // الكتابة الدورية للنُّبضة انتقلت إلى flush المركزي (كل 15 د) فلا مؤقّت كتابة
+  // مستقل بعد الآن. أول نبضة فورية عند الإقلاع (مرة واحدة) لإثبات الحياة.
+  writeLifeHeartbeatNow();
 }
 let lifeShuttingDown = false;
 const shuttingDownFlag = () => lifeShuttingDown;
@@ -19264,7 +19329,7 @@ function rollYouTubeQuotaDayIfNeeded(): void {
     youtubeQuotaExhausted = false;
     // العدّادات اليومية تُصفَّر، وعلم إرسال تنبيه العتبة يُصفَّر ليُنبَّه المالك مرة واحدة في اليوم الجديد.
     youtubeQuotaAlertSent = false;
-    saveYouTubeQuota();
+    flushYouTubeQuotaNow();
   }
 }
 
@@ -19300,17 +19365,28 @@ function youtubeQuotaStatusSummary() {
   };
 }
 
-/** يحفظ حالة حارس الحصة وأعلام التنبيه عبر المحوّل (تصمد بعد restart). */
-function saveYouTubeQuota(): void {
+/** الحفظ الفوري لحالة الحصة (عتبة/تبدّل يوم/إغلاق/نشر) — يتجاوز التجميع المركزي. */
+function writeYouTubeQuotaNow(): void {
   if (!storageReady) return;
   try {
-    void storageAdapter.write(STORAGE_KEY_YOUTUBE_QUOTA, {
+    persistQueue = persistQueue.then(() => storageAdapter.write(STORAGE_KEY_YOUTUBE_QUOTA, {
       day: youtubeQuotaDay,
       counters: youtubeQuotaLedger.snapshot(),
       alertSent: youtubeQuotaAlertSent,
       watcherAlertState: { ...watcherAlertState },
-    }).catch(() => { /* فشل الحفظ لا يُسقط الخدمة (حارس محلي) */ });
+    })).catch(() => { /* فشل الحفظ لا يُسقط الخدمة (حارس محلي) */ });
   } catch { /* تجاهل */ }
+}
+function flushYouTubeQuotaNow(): void { writeYouTubeQuotaNow(); }
+/**
+ * الحفظ الدوري العادي لحصة YouTube: يُؤجَّل إلى flush المركزي (كل 15 د) بدل كل
+ * نداء Data API، فتنام حوسبة Neon. الحرِج (عتبة/استنفاد/تبدّل يوم/إغلاق) يستدعي
+ * `writeYouTubeQuotaNow` مباشرة.
+ */
+function saveYouTubeQuota(): void {
+  if (!storageReady) return;
+  if (!periodicFlushStarted) { writeYouTubeQuotaNow(); return; }
+  periodicFlushScheduler.markDirty('quota');
 }
 
 /** يسترجع حالة حارس الحصة وأعلام التنبيه عند الإقلاع (ملف محلي). */
@@ -19340,6 +19416,9 @@ function recordYouTubeQuota(operation: YouTubeQuotaOperation): void {
   rollYouTubeQuotaDayIfNeeded();
   youtubeQuotaLedger.record(operation);
   const status = youtubeQuotaStatusSnapshot();
+  // حرِج: احفظ فوراً عند أول بلوغ للعتبة أو عند أول استنفاد (لا تنتظر flush الـ15 د).
+  const thresholdJustReached = YOUTUBE_QUOTA_PROTECTION && status.thresholdReached && !youtubeQuotaAlertSent;
+  const exhaustedJustReached = status.exhausted && !youtubeQuotaExhausted;
   if (YOUTUBE_QUOTA_PROTECTION && status.thresholdReached && !youtubeQuotaAlertSent) {
     youtubeQuotaAlertSent = true;
     youtubeQuotaLedger.recordThresholdReached();
@@ -19350,7 +19429,8 @@ function recordYouTubeQuota(operation: YouTubeQuotaOperation): void {
     } catch { /* لا يُسقط التسجيل فشل التنبيه */ }
   }
   if (status.exhausted) youtubeQuotaExhausted = true;
-  saveYouTubeQuota();
+  if (thresholdJustReached || exhaustedJustReached) flushYouTubeQuotaNow();
+  else saveYouTubeQuota();
 }
 
 /**
@@ -21486,11 +21566,12 @@ function brainRuntimeEnabled(): boolean {
 }
 
 /** يحفظ حالة وقت التشغيل عبر محوّل الحالة (تصمد بعد restart). */
-function persistBrainRuntimeState(): void {
+function persistBrainRuntimeState(force = false): void {
   if (!storageReady) return;
+  // الدوري (المجدول/الإقلاع) يُؤجَّل إلى flush المركزي (كل 15 د) فلا يكتب عند ~90 ثانية
+  // من الإقلاع فيكسر خمول Neon. اليدوي والإغلاق يكتبان فوراً (force) فيصمد تحرير القفل.
+  if (!force && periodicFlushStarted) { brainControlFlushQueue.enqueue('control', true); return; }
   persistQueue = persistQueue
-    // لا دمج هنا عمداً: تحرير قفل العقل وعدّاداته يجب أن يصمد بعد restart فوراً
-    // (وإلا يبدو القفل محتجزاً فتُتخطّى الدورة) — مثبت باختبار brain.runtime.cycle.server.
     .then(() => storageAdapter.write(STORAGE_KEY_CONTROL, buildControlState()))
     .catch((error: any) => {
       lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
@@ -21511,7 +21592,7 @@ async function runBrainRuntimeCycleInternal(trigger: "scheduled" | "boot" | "man
       lockTtlMs: () => brainRuntimeLockTtlMs(),
       owner: () => BRAIN_RUNTIME_OWNER,
       getState: () => brainRuntimeState,
-      setState: (next) => { brainRuntimeState = next; persistBrainRuntimeState(); },
+      setState: (next) => { brainRuntimeState = next; persistBrainRuntimeState(trigger === 'manual'); },
       isInFlight: () => brainRuntimeInFlight,
       setInFlight: (v) => { brainRuntimeInFlight = v; },
       build: () => {
@@ -25734,6 +25815,13 @@ function startBackgroundServices(): void {
   if (backgroundServicesStarted) return;
   backgroundServicesStarted = true;
 
+  // موعد flush مركزي واحد (كل 15 د) لكل الكتابات/القراءات الدورية (حصة YouTube،
+  // نبضة الحياة، نتائج الفحص). مؤقّت واحد فقط؛ الحرِج يبقى فورياً. الهدف: تنام
+  // حوسبة Neon بعد 5 دقائق خمول بدل أن تُوقظها كتابة كل 5 دقائق.
+  try { startPeriodicFlush(); } catch (e: any) {
+    console.error("[الغرابي AI] failed to start periodic flush:", String(e?.message || e).slice(0, 120));
+  }
+
   // مدير تشغيل YouTube 24/7: يبدأ حلقة المراقبة الداخلية بعد جهوزية المخزن
   // والاستماع. مستقلة عن المتصفح تماماً، وتصمد بعد restart/deploy بحفظ حالتها.
   startYouTubeWatcher();
@@ -25939,6 +26027,13 @@ function registerShutdown(httpServer: any): void {
       try { clearInterval(jobAutoExecuteTimer); } catch { /* تجاهل */ }
       try { clearInterval(tiktokReconcileTimer); } catch { /* تجاهل */ }
       try { stopYouTubeQuotaRetryTimer(); } catch { /* تجاهل */ }
+      // flush المركزي: أوقف المؤقّت ثم اكتب المصارف مرة أخيرة قبل علامة الإغلاق النظيف
+      // (markCleanShutdown يكتب نبضة clean=true بعدها فتكون الأخيرة).
+      try { periodicFlushScheduler.stop(); } catch { /* تجاهل */ }
+      try { periodicFlushScheduler.flushNow('shutdown'); } catch { /* تجاهل */ }
+      // اكتب ما تبقّى في طابور حالات المراقبين قبل الكتابات القسرية (لا يُفقد معلّق).
+      try { await watcherStateFlushQueue.flush(Date.now()); } catch { /* تجاهل */ }
+      try { await brainControlFlushQueue.flush(Date.now()); } catch { /* تجاهل */ }
       // B1/Y2: إيقاف مؤقّت تنبيه المالك (لا إرسال أثناء الإغلاق).
       try { stopOwnerAlertDispatcher(); } catch { /* تجاهل */ }
       // كشف الانهيار: إغلاق نظيف يُسجَّل؛ غيابه عند الإقلاع التالي = انهيار (نفاد ذاكرة/خطأ قاتل).
