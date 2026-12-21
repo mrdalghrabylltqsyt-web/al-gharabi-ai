@@ -22,7 +22,7 @@ export interface NeonUsageApiConfig {
 }
 
 export interface NeonActualUsage {
-  /** ثواني compute الفعلية المتراكمة في الفترة (0 إن غابت). */
+  /** CU-seconds المتراكمة في الفترة (compute_time_seconds موزون بحجم الحوسبة). */
   computeSeconds: number;
   /** بايتات نقل الشبكة الفعلية المتراكمة في الفترة (0 إن غابت). */
   transferBytes: number;
@@ -49,42 +49,60 @@ function num(v: unknown): number | null {
 }
 
 /**
- * يحلّل استجابة استهلاك Neon بحقول موثّقة متعدّدة الاحتمالات (الشكل تطوّر بين
- * الإصدارات) — يعيد `computeSeconds` و`transferBytes`، أو null إن تعذّر استخراج
- * أي رقم (فلا يُخترع صفر كاذب).
+ * يحلّل استجابة استهلاك Neon من الشكلين الرسميين:
+ *  - `GET /projects/{id}` (متاح على Free وLaunch): `compute_time_seconds` (CU-seconds)
+ *    و`data_transfer_bytes`.
+ *  - `GET /consumption_history/v2/projects` (Launch+): صفوف فيها `compute_unit_seconds`
+ *    و`public/private_network_transfer_bytes` (أو `{metric,value}`).
+ *
+ * لا يجمع `active_time_seconds` (زمن جدار غير موزون) مع compute، ولا يعدّ
+ * `written_data_bytes` نقل شبكة — كلاهما كان يضاعف الرقم. أي شكل بلا رقم معروف ⇒ null
+ * (لا صفر كاذب).
  */
 export function parseNeonConsumption(json: any): NeonActualUsage | null {
   if (!json || typeof json !== 'object') return null;
-  // الشكل الشائع: { periods: [ { consumption: [ { metric, value } ] } ] } أو حقول مباشرة.
-  let computeSeconds: number | null = null;
-  let transferBytes: number | null = null;
-  const addMetric = (name: unknown, value: unknown) => {
-    const key = String(name || '').toLowerCase();
+  const metrics = new Map<string, number>();
+  const add = (name: unknown, value: unknown) => {
     const v = num(value);
     if (v == null) return;
-    if (key.includes('compute') && (key.includes('second') || key.includes('time'))) computeSeconds = (computeSeconds || 0) + v;
-    else if (key.includes('transfer') || (key.includes('data') && key.includes('byte'))) transferBytes = (transferBytes || 0) + v;
+    const key = String(name || '').toLowerCase();
+    if (!key) return;
+    metrics.set(key, (metrics.get(key) || 0) + v);
   };
+  const DIRECT_KEYS = [
+    'compute_unit_seconds', 'compute_time_seconds',
+    'data_transfer_bytes', 'public_network_transfer_bytes', 'private_network_transfer_bytes', 'transfer_bytes',
+  ];
   const walk = (node: any): void => {
     if (Array.isArray(node)) { for (const x of node) walk(x); return; }
     if (!node || typeof node !== 'object') return;
-    // { metric, value }
-    if (node.metric !== undefined) addMetric(node.metric, node.value ?? node.amount);
-    // حقول مباشرة
-    if (node.compute_time_seconds !== undefined) addMetric('compute_time_seconds', node.compute_time_seconds);
-    if (node.active_time_seconds !== undefined) addMetric('compute_time_seconds', node.active_time_seconds);
-    if (node.data_transfer_bytes !== undefined) addMetric('data_transfer_bytes', node.data_transfer_bytes);
-    if (node.transfer_bytes !== undefined) addMetric('data_transfer_bytes', node.transfer_bytes);
-    for (const v of Object.values(node)) walk(v);
+    if (node.metric !== undefined) add(node.metric, node.value ?? node.amount);
+    for (const key of DIRECT_KEYS) if (node[key] !== undefined) add(key, node[key]);
+    for (const v of Object.values(node)) if (v && typeof v === 'object') walk(v);
   };
   walk(json);
+  // compute_unit_seconds (v2) وcompute_time_seconds (project detail) كلاهما CU-seconds.
+  const computeSeconds = metrics.get('compute_unit_seconds') ?? metrics.get('compute_time_seconds') ?? null;
+  const publicTransfer = metrics.get('public_network_transfer_bytes');
+  const privateTransfer = metrics.get('private_network_transfer_bytes');
+  const transferBytes = publicTransfer != null || privateTransfer != null
+    ? (publicTransfer || 0) + (privateTransfer || 0)
+    : (metrics.get('data_transfer_bytes') ?? metrics.get('transfer_bytes') ?? null);
   if (computeSeconds == null && transferBytes == null) return null;
   return { computeSeconds: Math.max(0, computeSeconds || 0), transferBytes: Math.max(0, transferBytes || 0), source: 'neon_api' };
 }
 
+interface NeonHttp { ok: boolean; status?: number; json: () => Promise<any>; }
+
 /**
- * يقرأ الاستهلاك الفعلي من Neon API لفترة زمنية. fail-safe: يعيد null عند أي
- * خطأ (بلا اعتماد/شبكة/HTTP غير 2xx/شكل غير معروف) — لا يرمي ولا يسجّل سرّاً.
+ * يقرأ الاستهلاك الفعلي من الواجهات الرسمية:
+ *  1. `GET /users/me/organizations` لمعرفة الخطة والمعرّف (لا سرّ في المخرَج).
+ *  2. على خطة مدفوعة بعرّف واحد: `GET /consumption_history/v2/projects` (الواجهة
+ *     الرسمية الحالية؛ المسار القديم `/projects/{id}/consumption_history/v2` غير موجود).
+ *  3. احتياطي على كل الخطط (ومنها Free): `GET /projects/{id}` الذي يعيد
+ *     `compute_time_seconds` (CU-seconds) و`data_transfer_bytes`.
+ *
+ * fail-safe: أي خطأ ⇒ null (يبقى التقدير)؛ لا يرمي ولا يسجّل سرّاً.
  */
 export async function fetchNeonActualUsage(
   config: NeonUsageApiConfig,
@@ -94,15 +112,37 @@ export async function fetchNeonActualUsage(
   if (!config.configured || !config.apiKey || !config.projectId) return null;
   const fetchImpl = deps.fetchImpl || (globalThis as any).fetch;
   if (typeof fetchImpl !== 'function') return null;
+  const headers = { Authorization: `Bearer ${config.apiKey}`, Accept: 'application/json' };
+  const getJson = async (url: string): Promise<any | null> => {
+    try {
+      const res = (await fetchImpl(url, { method: 'GET', headers })) as NeonHttp;
+      if (!res || !res.ok) return null;
+      return await res.json();
+    } catch { return null; }
+  };
   try {
-    const url = `${config.baseUrl}/projects/${encodeURIComponent(config.projectId)}/consumption_history/v2?from=${encodeURIComponent(range.fromIso)}&to=${encodeURIComponent(range.toIso)}&granularity=monthly`;
-    const res = await fetchImpl(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${config.apiKey}`, Accept: 'application/json' },
-    });
-    if (!res || !res.ok) return null;
-    const json = await res.json();
-    return parseNeonConsumption(json);
+    // العضوية: عرّف واحد فقط يُستخدم لمسار v2. تعدد العضويات أو تعذّر القراءة ⇒
+    // الاحتياطي `/projects/{id}` (يعمل على كل الخطط) بدل تخمين عضوية.
+    const orgsJson = await getJson(`${config.baseUrl}/users/me/organizations`);
+    const orgs = Array.isArray(orgsJson?.organizations) ? orgsJson.organizations : [];
+    const org = orgs.length === 1 ? orgs[0] : null;
+    const orgId = org && typeof org.id === 'string' && org.id.trim() ? org.id.trim() : null;
+    const plan = org && typeof org.plan === 'string' ? org.plan.trim().toLowerCase() : '';
+    if (orgId && plan !== 'free') {
+      const qs = new URLSearchParams({
+        org_id: orgId,
+        from: range.fromIso,
+        to: range.toIso,
+        granularity: 'monthly',
+        metrics: 'compute_unit_seconds,public_network_transfer_bytes,private_network_transfer_bytes',
+        project_ids: config.projectId,
+      });
+      const v2 = await getJson(`${config.baseUrl}/consumption_history/v2/projects?${qs.toString()}`);
+      const parsed = parseNeonConsumption(v2);
+      if (parsed) return parsed;
+    }
+    const detail = await getJson(`${config.baseUrl}/projects/${encodeURIComponent(config.projectId)}`);
+    return parseNeonConsumption(detail);
   } catch {
     return null;
   }
