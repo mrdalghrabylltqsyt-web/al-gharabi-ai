@@ -6,7 +6,7 @@
  * المخطّط الموثّقة، وخلوّ المخرَج من أي حقل عميل ممنوع (بلا سرّ).
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -212,9 +212,10 @@ async function run(): Promise<void> {
     check('parse compute + transfer', parsed !== null && parsed.computeSeconds === 158_688 && parsed.transferBytes === 188_000_000, JSON.stringify(parsed));
     check('parse marks source neon_api', parsed?.source === 'neon_api');
     check('computeCuHours ~44.08', Math.abs(computeCuHours(parsed!.computeSeconds) - 44.08) < 0.01, String(computeCuHours(parsed!.computeSeconds)));
-    // حقول مباشرة.
-    const direct = parseNeonConsumption({ data_transfer_bytes: 123, active_time_seconds: 3600 });
-    check('parse direct fields', direct !== null && direct.transferBytes === 123 && Math.abs(computeCuHours(direct.computeSeconds) - 1) < 1e-9, JSON.stringify(direct));
+    // حقول مباشرة: compute_time_seconds هو CU-seconds (موزون)، لا active_time_seconds.
+    const direct = parseNeonConsumption({ data_transfer_bytes: 123, compute_time_seconds: 3600 });
+    check('parse direct fields (CU-seconds)', direct !== null && direct.transferBytes === 123 && Math.abs(computeCuHours(direct.computeSeconds) - 1) < 1e-9, JSON.stringify(direct));
+    check('★ active_time وحده لا يُخترع منه compute', parseNeonConsumption({ active_time_seconds: 3600 }) === null);
     // شكل غير معروف => null (لا اختراع صفر).
     check('unknown shape => null', parseNeonConsumption({ foo: 'bar' }) === null);
     check('null => null', parseNeonConsumption(null) === null);
@@ -229,6 +230,48 @@ async function run(): Promise<void> {
     const throwFetch = async () => { throw new Error('network down'); };
     check('fetch throws => null (fail-safe, لا رمي)', (await fetchNeonActualUsage(cfg, { fromIso: 'a', toIso: 'b' }, { fetchImpl: throwFetch as any })) === null);
     check('unconfigured => no network call', (await fetchNeonActualUsage(neonUsageApiConfig({} as any), { fromIso: 'a', toIso: 'b' }, { fetchImpl: okFetch as any })) === null);
+
+    // لا مضاعفة: active_time_seconds زمن جدار لا يُجمع مع compute، وwritten_data_bytes ليس نقلاً.
+    const noDouble = parseNeonConsumption({ compute_time_seconds: 3600, active_time_seconds: 14_400, data_transfer_bytes: 10 });
+    check('★ لا مضاعفة compute مع active_time', noDouble?.computeSeconds === 3600 && noDouble?.transferBytes === 10, JSON.stringify(noDouble));
+    const v2Metric = parseNeonConsumption({ periods: [{ consumption: [
+      { metric: 'compute_unit_seconds', value: 398_088 },
+      { metric: 'public_network_transfer_bytes', value: 100 },
+      { metric: 'written_data_bytes', value: 999_999 },
+    ] }] });
+    check('★ v2: compute_unit_seconds وpublic transfer فقط', v2Metric?.computeSeconds === 398_088 && v2Metric?.transferBytes === 100, JSON.stringify(v2Metric));
+
+    // المسار الرسمي v2 (Launch+): /consumption_history/v2/projects مع org_id وproject_ids.
+    const calls: string[] = [];
+    const fetchLaunch = async (url: string) => {
+      calls.push(url);
+      if (url.includes('/users/me/organizations')) return { ok: true, json: async () => ({ organizations: [{ id: 'org-1', plan: 'launch' }] }) } as any;
+      if (url.includes('/consumption_history/v2/projects')) return { ok: true, json: async () => ({ projects: [{ project_id: 'p', periods: [{ consumption: [
+        { compute_unit_seconds: 398_088, public_network_transfer_bytes: 100, private_network_transfer_bytes: 23 },
+      ] }] }] }) } as any;
+      throw new Error('unexpected ' + url);
+    };
+    const launch = await fetchNeonActualUsage(cfg, { fromIso: '2026-12-01T00:00:00Z', toIso: '2026-12-21T00:00:00Z' }, { fetchImpl: fetchLaunch as any });
+    check('★ Launch: 398088 CU-ثانية = 110.58 CU-ساعة', launch !== null && Math.abs(computeCuHours(launch.computeSeconds) - 110.58) < 0.001, JSON.stringify(launch));
+    check('★ Launch: نقل public+private', launch?.transferBytes === 123, String(launch?.transferBytes));
+    check('★ المسار الرسمي /consumption_history/v2/projects', calls.some((u) => u.includes('/consumption_history/v2/projects')));
+    check('★ يحمل org_id وproject_ids وmetrics', calls.some((u) => u.includes('org_id=org-1') && u.includes('project_ids=p') && u.includes('metrics=compute_unit_seconds')));
+    check('★ لا يستخدم المسار القديم /projects/{id}/consumption_history/v2', !calls.some((u) => /\/projects\/p\/consumption_history\/v2/.test(u)));
+
+    // Free: لا v2؛ احتياطي project detail (compute_time_seconds + data_transfer_bytes).
+    const freeCalls: string[] = [];
+    const fetchFree = async (url: string) => {
+      freeCalls.push(url);
+      if (url.includes('/users/me/organizations')) return { ok: true, json: async () => ({ organizations: [{ id: 'org-1', plan: 'free' }] }) } as any;
+      if (/\/projects\/p$/.test(url)) return { ok: true, json: async () => ({ project: { compute_time_seconds: 398_088, data_transfer_bytes: 123 } }) } as any;
+      throw new Error('unexpected ' + url);
+    };
+    const free = await fetchNeonActualUsage(cfg, { fromIso: 'a', toIso: 'b' }, { fetchImpl: fetchFree as any });
+    check('★ Free: project detail يعطي 110.58 CU-ساعة', free !== null && Math.abs(computeCuHours(free.computeSeconds) - 110.58) < 0.001, JSON.stringify(free));
+    check('★ Free: لا نداء v2', !freeCalls.some((u) => u.includes('/consumption_history/v2')));
+    const neonSrc = readFileSync(join(process.cwd(), 'engine/ops/neonUsage.ts'), 'utf8');
+    check('★ المصدر يستخدم المسار الرسمي', neonSrc.includes('/consumption_history/v2/projects'));
+    check('★ المصدر لا يحوي المسار القديم', !/projects\/\$\{[^}]+\}\/consumption_history\/v2/.test(neonSrc));
     // لا سرّ في المخرَج.
     const cfgText = JSON.stringify({ configured: cfg.configured, baseUrl: cfg.baseUrl, source: parsed?.source });
     check('no secret in output shape', !cfgText.includes('k') || !/("|\b)(access_token|apiKey|api_key|client_secret)\b/.test(cfgText));

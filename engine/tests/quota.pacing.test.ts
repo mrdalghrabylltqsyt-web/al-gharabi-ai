@@ -74,7 +74,7 @@ const H = 3600000;
 // 5) الخادم موصول فعلاً
 {
   const srv = read('server.ts');
-  check('★ كل إشارة حصة تحمل مدتها، والحارس يُحسم بالوقت', srv.includes("{ usedPercent: neon.usedPercent, provider: 'neon', period: 'month_utc' }") && srv.includes("provider: 'driveApi', period: 'day_pacific'") && srv.includes("provider: 'drive', period: 'capacity'") && srv.includes('return resolveUsagePressure(usagePressureSignals(), { nowMs: Date.now() });'));
+  check('★ كل إشارة حصة تحمل مدتها، والحارس يُحسم بالوقت', srv.includes("{ usedPercent: neon.usedPercent, provider: 'neon', period: 'month_utc' }") && srv.includes("provider: 'driveApi', period: 'day_pacific'") && srv.includes("provider: 'drive', period: 'capacity'") && srv.includes('resolveUsagePressure(usagePressureSignals(), { nowMs: Date.now() })'));
   check('★ حوسبة Neon (100 CU-ساعة) صارت إشارة ضغط', srv.includes("provider: 'neonCompute', period: 'month_utc'"));
   check('★ Gemini: العمل الخلفي موزّع على اليوم وطلب المالك حتى السقف', srv.includes('canConsume: (meta) => canUseGemini() && geminiBackgroundPaced(meta)') && srv.includes('const GEMINI_BACKGROUND_OPERATIONS = new Set(["comment_reply", "message_reply", "meta_clarification", "message_classification", "job_execute"])') && !srv.match(/GEMINI_BACKGROUND_OPERATIONS = new Set\([^)]*agent_/));
   check('★ محرك الذكاء يمرّر نوع العملية للحارس', read('engine/ai/engine.ts').includes('this.guard.canConsume(meta)'));

@@ -94,6 +94,9 @@ function startApp(igBase: string, extraEnv: Record<string, string> = {}): { proc
   };
   delete env.GEMINI_API_KEY;
   delete env.DATABASE_URL;
+  delete env.NEON_API_KEY;
+  delete env.NEON_PROJECT_ID;
+  env.GHARABI_ACTIVE_WINDOW_ENABLED = 'false';
   const proc = spawn(process.execPath, [tsxCli, serverEntry], { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   proc.stdout?.on('data', (d) => (log += String(d)));
   proc.stderr?.on('data', (d) => (log += String(d)));
@@ -109,9 +112,12 @@ async function waitForHealth(timeoutMs = 180_000): Promise<boolean> {
   return false;
 }
 async function stop(proc: ChildProcess): Promise<void> {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
   proc.kill('SIGTERM');
-  await new Promise((r) => setTimeout(r, 1200));
-  if (!proc.killed) proc.kill('SIGKILL');
+  const hard = setTimeout(() => { try { proc.kill('SIGKILL'); } catch { /* */ } }, 6000);
+  await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 8000))]);
+  clearTimeout(hard);
 }
 async function login(): Promise<Record<string, string>> {
   const res = await fetch(`${BASE}/api/auth/preview-login`, {
