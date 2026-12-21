@@ -756,6 +756,7 @@ import { edgeTargets, judgeEdge, edgeRound, edgeFailureLine, edgeRemedy, EDGE_PO
 import { judgePlans, judgeStorage, bytesGrowthPerDay, PLAN_LABELS, type PlanQuota, type StorageSizeReport } from "./engine/ops/resourceWatch";
 import { judgePace, pacedAllows, paceAllowedPercent, catchUpInMs, type PacePeriod } from "./engine/ops/quotaPacing";
 import { PeriodicFlushScheduler, FLUSH_INTERVAL_MS as PERIODIC_FLUSH_INTERVAL_MS } from "./engine/ops/periodicFlush";
+import { PendingFlushQueue } from "./engine/ops/pendingFlush";
 import tls from "tls";
 import { recordFailure, sweepLedger, markDefect, openDefects, ledgerSummary, normalizeLedger, emptyLedger, defectLogLine, repairPlanFor, backupSpeedVerdict, recordRepair, recentlyRepaired, countsAsRegression, isDeployOverlapCrash, normalizeRoute, LEDGER_POLICY, type DefectLedger, type FailureEvent, type RepairPlan } from "./engine/ops/defectLedger";
 import {
@@ -1599,7 +1600,13 @@ const freeTierUsageState: { egressBytesMonth: number; egressBytesSinceBoot: numb
 // عدّاد ساعات تشغيل Render (تقدير صادق — لا API حقيقي) + حالة Drive API اليومية.
 /** ذاكرة دمج كتابات «مسك الدفاتر» (انظر writeWatcherStateCoalesced). */
 const watcherWriteMemos = new Map<string, CoalesceMemo>();
-const watcherWriteStats = { written: 0, coalesced: 0 };
+const watcherWriteStats = { written: 0, coalesced: 0, deferred: 0 };
+// حالات المراقبين (YouTube/Meta/Telegram) المؤجّلة إلى flush المركزي: تُكتب كل 15 د
+// لا كل دورة (5 د) فلا تكسر خمول Neon. يحتفظ المعلّق عند فشل الكتابة (رمز 53000).
+const watcherStateFlushQueue = new PendingFlushQueue<unknown>((key, value) => storageAdapter.write(key, value).then(() => { lastStateWriteAt = Date.now(); }));
+// حالة العقل المركزي (STORAGE_KEY_CONTROL): تُكتب كل دورة (15 د) لكن عند ~90 ثانية من
+// الإقلاع، فتُنتج فجوة ~90 ثانية عن flush المركزي تكسر خمول Neon. تُؤجَّل إلى نفس flush.
+const brainControlFlushQueue = new PendingFlushQueue<true>((_key, _value) => storageAdapter.write(STORAGE_KEY_CONTROL, buildControlState()));
 const renderUptimeState: RenderUptimeState = { month: null, hoursThisMonth: 0, lastAccruedAt: null, firstSeenAt: null, updatedAt: null };
 let usagePersistQueued = false;
 // إصلاح 2026-10-20: قياس Neon الفعلي (اختياري) — آخر رقم مقروء من Neon API ووقته.
@@ -1624,8 +1631,12 @@ function startPeriodicFlush(): void {
   periodicFlushScheduler.register({ id: "quota", flush: () => writeYouTubeQuotaNow() });
   periodicFlushScheduler.register({ id: "life", flush: () => writeLifeHeartbeatNow() });
   periodicFlushScheduler.register({ id: "probes", flush: () => writeProbeRoundNow() });
+  // حالات المراقبين المؤجّلة: تُكتب هنا كل 15 د (تحتفظ بالمعلّق عند فشل 53000).
+  periodicFlushScheduler.register({ id: "states", flush: () => { void watcherStateFlushQueue.flush(Date.now()); } });
+  // حالة العقل المركزي المؤجّلة: تُكتب مع نفس flush (لا كتابة عند 90 ثانية).
+  periodicFlushScheduler.register({ id: "control", flush: () => { void brainControlFlushQueue.flush(Date.now()); } });
   periodicFlushScheduler.start();
-  console.log(`[الغرابي AI] periodic flush: one timer every ${Math.round(PERIODIC_FLUSH_INTERVAL_MS / 60000)} min (quota/life/probes); critical writes stay immediate`);
+  console.log(`[الغرابي AI] periodic flush: one timer every ${Math.round(PERIODIC_FLUSH_INTERVAL_MS / 60000)} min (quota/life/probes/watcher-states/brain-control); critical writes stay immediate`);
 }
 
 /** يقرأ تراكم الاستهلاك المحفوظ (يصمد بعد restart) — قيمة عرض لا حكم. */
@@ -8472,6 +8483,15 @@ let lastStateWriteAt = 0;
 async function writeWatcherStateCoalesced(key: string, value: unknown, force = false, volatilePaths?: readonly string[]): Promise<void> {
   const d = decideCoalescedWrite(watcherWriteMemos.get(key), value, Date.now(), { force, volatilePaths });
   if (!d.write) { watcherWriteStats.coalesced += 1; return; }
+  // غير الحرِج: حالات المراقبين الثلاث تُؤجَّل إلى flush المركزي (كل 15 د) بدل كل
+  // دورة (5 د) فلا تكسر خمول Neon. force (الإغلاق) يتجاوز التأجيل ويكتب فوراً.
+  const isWatcherState = key === WATCHER_STATE_KEY || key === META_POLLING_STATE_KEY || key === TELEGRAM_POLLING_STATE_KEY;
+  if (!force && periodicFlushStarted && isWatcherState) {
+    watcherStateFlushQueue.enqueue(key, value);
+    watcherWriteMemos.set(key, d.memo);
+    watcherWriteStats.deferred += 1;
+    return;
+  }
   await storageAdapter.write(key, value);
   watcherWriteMemos.set(key, d.memo);
   lastStateWriteAt = Date.now();
@@ -21545,11 +21565,12 @@ function brainRuntimeEnabled(): boolean {
 }
 
 /** يحفظ حالة وقت التشغيل عبر محوّل الحالة (تصمد بعد restart). */
-function persistBrainRuntimeState(): void {
+function persistBrainRuntimeState(force = false): void {
   if (!storageReady) return;
+  // الدوري (المجدول/الإقلاع) يُؤجَّل إلى flush المركزي (كل 15 د) فلا يكتب عند ~90 ثانية
+  // من الإقلاع فيكسر خمول Neon. اليدوي والإغلاق يكتبان فوراً (force) فيصمد تحرير القفل.
+  if (!force && periodicFlushStarted) { brainControlFlushQueue.enqueue('control', true); return; }
   persistQueue = persistQueue
-    // لا دمج هنا عمداً: تحرير قفل العقل وعدّاداته يجب أن يصمد بعد restart فوراً
-    // (وإلا يبدو القفل محتجزاً فتُتخطّى الدورة) — مثبت باختبار brain.runtime.cycle.server.
     .then(() => storageAdapter.write(STORAGE_KEY_CONTROL, buildControlState()))
     .catch((error: any) => {
       lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
@@ -21570,7 +21591,7 @@ async function runBrainRuntimeCycleInternal(trigger: "scheduled" | "boot" | "man
       lockTtlMs: () => brainRuntimeLockTtlMs(),
       owner: () => BRAIN_RUNTIME_OWNER,
       getState: () => brainRuntimeState,
-      setState: (next) => { brainRuntimeState = next; persistBrainRuntimeState(); },
+      setState: (next) => { brainRuntimeState = next; persistBrainRuntimeState(trigger === 'manual'); },
       isInFlight: () => brainRuntimeInFlight,
       setInFlight: (v) => { brainRuntimeInFlight = v; },
       build: () => {
@@ -26009,6 +26030,9 @@ function registerShutdown(httpServer: any): void {
       // (markCleanShutdown يكتب نبضة clean=true بعدها فتكون الأخيرة).
       try { periodicFlushScheduler.stop(); } catch { /* تجاهل */ }
       try { periodicFlushScheduler.flushNow('shutdown'); } catch { /* تجاهل */ }
+      // اكتب ما تبقّى في طابور حالات المراقبين قبل الكتابات القسرية (لا يُفقد معلّق).
+      try { await watcherStateFlushQueue.flush(Date.now()); } catch { /* تجاهل */ }
+      try { await brainControlFlushQueue.flush(Date.now()); } catch { /* تجاهل */ }
       // B1/Y2: إيقاف مؤقّت تنبيه المالك (لا إرسال أثناء الإغلاق).
       try { stopOwnerAlertDispatcher(); } catch { /* تجاهل */ }
       // كشف الانهيار: إغلاق نظيف يُسجَّل؛ غيابه عند الإقلاع التالي = انهيار (نفاد ذاكرة/خطأ قاتل).
