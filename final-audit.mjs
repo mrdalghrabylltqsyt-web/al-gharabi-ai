@@ -5079,7 +5079,7 @@ add('watcher-advisory-not-authority',
   add('usage-pressure-ingest-separation',
     usagePressureSrc.includes('deferIngest') &&
     usagePressureSrc.includes('usagePressureIngestIntervalMultiplier') &&
-    server.includes('usagePressureIngestIntervalMultiplier(currentUsagePressure().level)') &&
+    server.includes('ingestIntervalMultiplier(currentUsagePressure())') &&
     usagePressureSrc.includes('deferIngest: false'),
     'الفصل صريح: الاستقبال الخفيف لا يُؤجَّل عند critical (deferIngest=false دائماً)');
   add('usage-pressure-defer-noncritical-only',

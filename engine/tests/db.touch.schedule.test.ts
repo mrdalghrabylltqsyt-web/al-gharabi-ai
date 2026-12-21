@@ -151,9 +151,9 @@ group('5) الخادم موصول فعلاً (حراسة ضد التراجع)');
   check('★ الإغلاق يحفظ الحصة فوراً', /function markCleanShutdown\(\)[\s\S]{0,400}writeYouTubeQuotaNow\(\)/.test(srv));
   check('★ flush المركزي يُفرَّغ ويُوقف عند الإغلاق', srv.includes("periodicFlushScheduler.flushNow('shutdown')") && srv.includes('periodicFlushScheduler.stop()'));
   // إصلاح إبطال مضاعف watch: getRemainingMs الثلاثة تضرب في مضاعف الاستقبال.
-  check('★ مضاعف watch يعمل الآن في getRemainingMs (YouTube)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = watcherCadenceMs\(\) \* usagePressureIngestIntervalMultiplier/.test(srv));
-  check('★ مضاعف watch يعمل الآن في getRemainingMs (Meta)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = metaPollingCadenceMs\(\) \* usagePressureIngestIntervalMultiplier/.test(srv));
-  check('★ مضاعف watch يعمل الآن في getRemainingMs (Telegram)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = telegramPollingCadenceMs\(\) \* usagePressureIngestIntervalMultiplier/.test(srv));
+  check('★ مضاعف watch يعمل الآن في getRemainingMs (YouTube)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = watcherCadenceMs\(\) \* ingestIntervalMultiplier\(currentUsagePressure\(\)\)/.test(srv));
+  check('★ مضاعف watch يعمل الآن في getRemainingMs (Meta)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = metaPollingCadenceMs\(\) \* ingestIntervalMultiplier\(currentUsagePressure\(\)\)/.test(srv));
+  check('★ مضاعف watch يعمل الآن في getRemainingMs (Telegram)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = telegramPollingCadenceMs\(\) \* ingestIntervalMultiplier\(currentUsagePressure\(\)\)/.test(srv));
   // الحوسبة غير المقاسة تُعلن صراحةً.
   check('★ غياب اعتماد Neon يُعلن «غير مقاسة» ولا يُعتبر سليماً', srv.includes("provider: 'neonCompute', period: 'month_utc', unmeasured: true"));
   check('★ عرض الحارس يُعلن الحوسبة غير المقاسة', srv.includes('الحوسبة غير مقاسة') && srv.includes('computeMeasured'));

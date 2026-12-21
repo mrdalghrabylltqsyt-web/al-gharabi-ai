@@ -233,7 +233,7 @@ function run(): void {
 
     // مضاعف إيقاع الاستقبال: 2 عند watch، 1 عند critical/normal (لا توقف).
     check('ingest multiplier watch=2', usagePressureIngestIntervalMultiplier('watch') === 2);
-    check('ingest multiplier critical=1', usagePressureIngestIntervalMultiplier('critical') === 1);
+    check('ingest multiplier critical=4 (slow, never stop)', usagePressureIngestIntervalMultiplier('critical') === 4);
     check('ingest multiplier normal=1', usagePressureIngestIntervalMultiplier('normal') === 1);
   }
 

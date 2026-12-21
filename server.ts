@@ -731,7 +731,7 @@ import {
 import {
   resolveUsagePressure,
   usagePressureIntervalMultiplier,
-  usagePressureIngestIntervalMultiplier,
+  ingestIntervalMultiplier,
   type UsagePressureDecision,
 } from "./engine/ops/usagePressure";
 import {
@@ -1630,6 +1630,14 @@ let activeWindowTransitionAt: string | null = null;
  * لا تمرّ من هنا فتبقى تعمل.
  */
 function periodicWorkAllowed(): boolean { return activeWindowOpen && !budgetStopActive(); }
+
+/**
+ * هل يُسمح باستقبال تعليقات/رسائل الزبائن الآن؟ **نعم ما دامت النافذة مفتوحة**،
+ * حتى عند 95% من ميزانية Neon: المراقب هو المستقبِل، فيُبطَّأ إيقاعه
+ * (`ingestIntervalMultiplier`) ولا يُوقف. خارج النافذة يتوقف الاستقبال الدوري
+ * ويبقى webhook الوارد يعمل.
+ */
+function inboundReceptionAllowed(): boolean { return activeWindowOpen; }
 
 // حارس ميزانية Neon (7$ لكل دورة فوترة: 21 كانون الأول → 1 كانون الثاني ثم شهور
 // ميلادية): 60%/80% تنبيه، 90% تقليل غير الحرجة، 95% إيقاف كل دوري غير ضروري.
@@ -12450,11 +12458,11 @@ function startYouTubeWatcher(): void {
       (t as any).unref?.();
       return { clear: () => clearTimeout(t) };
     },
-    getCadenceMs: () => Math.max(1, watcherCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
+    getCadenceMs: () => Math.max(1, watcherCadenceMs() * ingestIntervalMultiplier(currentUsagePressure())),
     // C7: المتبقية حتى موعد الفحص الفعلي (نفس إيقاع `watcherPollDue`) فلا يتجاوز
     // الإيقاع المضبوط بسبب محاذاة النبضة.
     getRemainingMs: () => {
-      const cadence = watcherCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
+      const cadence = watcherCadenceMs() * ingestIntervalMultiplier(currentUsagePressure());
       if (cadence <= 0) return 0;
       const t = watcherState.lastPollAt ? Date.parse(watcherState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12465,7 +12473,7 @@ function startYouTubeWatcher(): void {
     // (`deferIngest` دائماً false) — كانت تُؤجَّل عند critical فتتوقف القراءة ~32 ساعة.
     // (الشرط يبقى دفاعياً: إن أُجِّلت لاحقاً يُسجَّل السبب صراحةً، لا تخطٍّ صامت.)
     runCycle: () => {
-      if (!periodicWorkAllowed()) { recordYouTubeWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
+      if (!inboundReceptionAllowed()) { recordYouTubeWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordYouTubeWatcherDeferral("تأجيل دورة استقبال YouTube بسبب ضغط الاستهلاك."); return; }
       runYouTubeWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -12498,10 +12506,10 @@ function startMetaPollingWatcher(): void {
   metaPollingScheduler = createWatcherScheduler({
     setTimer: (fn, ms) => { const t = setInterval(fn, ms); (t as any).unref?.(); return { clear: () => clearInterval(t) }; },
     setTimeoutOnce: (fn, ms) => { const t = setTimeout(fn, ms); (t as any).unref?.(); return { clear: () => clearTimeout(t) }; },
-    getCadenceMs: () => Math.max(1, metaPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
+    getCadenceMs: () => Math.max(1, metaPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure())),
     // C7: المتبقية حتى موعد الاستقبال الفعلي (نفس إيقاع `metaPollingDue`).
     getRemainingMs: () => {
-      const cadence = metaPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
+      const cadence = metaPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure());
       if (cadence <= 0) return 0;
       const t = metaPollingState.lastPollAt ? Date.parse(metaPollingState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12510,7 +12518,7 @@ function startMetaPollingWatcher(): void {
     isDue: () => metaPollingDue(),
     // إصلاح 2026-10-20: دورة استقبال Meta الخفيفة **لا تُؤجَّل** بسبب ضغط الاستهلاك.
     runCycle: () => {
-      if (!periodicWorkAllowed()) { recordMetaWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
+      if (!inboundReceptionAllowed()) { recordMetaWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordMetaWatcherDeferral("تأجيل دورة استقبال Meta بسبب ضغط الاستهلاك."); return; }
       runMetaWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -12527,10 +12535,10 @@ function startTelegramPollingWatcher(): void {
   telegramPollingScheduler = createWatcherScheduler({
     setTimer: (fn, ms) => { const t = setInterval(fn, ms); (t as any).unref?.(); return { clear: () => clearInterval(t) }; },
     setTimeoutOnce: (fn, ms) => { const t = setTimeout(fn, ms); (t as any).unref?.(); return { clear: () => clearTimeout(t) }; },
-    getCadenceMs: () => Math.max(1, telegramPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
+    getCadenceMs: () => Math.max(1, telegramPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure())),
     // C7: المتبقية حتى موعد الاستقبال الفعلي (نفس إيقاع `telegramPollingDue`).
     getRemainingMs: () => {
-      const cadence = telegramPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
+      const cadence = telegramPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure());
       if (cadence <= 0) return 0;
       const t = telegramPollingState.lastPollAt ? Date.parse(telegramPollingState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12539,7 +12547,7 @@ function startTelegramPollingWatcher(): void {
     isDue: () => telegramPollingDue(),
     // إصلاح 2026-10-20: دورة استقبال Telegram الخفيفة **لا تُؤجَّل** بسبب ضغط الاستهلاك.
     runCycle: () => {
-      if (!periodicWorkAllowed()) { recordTelegramWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
+      if (!inboundReceptionAllowed()) { recordTelegramWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordTelegramWatcherDeferral("تأجيل دورة استقبال Telegram بسبب ضغط الاستهلاك."); return; }
       runTelegramWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },

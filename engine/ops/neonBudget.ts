@@ -473,9 +473,10 @@ export function evaluateNeonBudget(input: {
 
 /**
  * يدمج حارس ميزانية Neon في قرار ضغط الاستهلاك:
- *  - 90%+ أو سبق الإيقاع كثيراً ⇒ `deferNonCritical` (الأعمال الثقيلة فقط).
- *  - 95%+ ⇒ `stopNonEssential` أيضاً يوقف الاستقبال الدوري (webhooks وردود
- *    الزبائن تبقى؛ لا تمرّ من هذا الحارس).
+ *  - 90%+ أو سبق الإيقاع كثيراً ⇒ `deferNonCritical` (الأعمال الثقيلة فقط) وإبطاء
+ *    استقبال الزبائن ×2 (لا إيقاف).
+ *  - 95%+ ⇒ `stopNonEssential` يوقف كل عمل دوري غير ضروري، **لكن استقبال تعليقات
+ *    ورسائل الزبائن لا يتوقف**: يُبطَّأ ×4 فقط. الوارد/الردود لا تمرّ من هذا الحارس.
  * لا يغيّر `level` كي لا تُضاعف دورات الاستقبال مرتين.
  */
 export function applyNeonBudgetToPressure(base: UsagePressureDecision, budget: NeonBudgetDecision): UsagePressureDecision {
@@ -485,9 +486,10 @@ export function applyNeonBudgetToPressure(base: UsagePressureDecision, budget: N
       ...base,
       slowDown: true,
       deferNonCritical: true,
-      deferIngest: true,
+      deferIngest: false,
       deferCriticalTick: true,
-      note: `${base.note} · حارس ميزانية Neon: ${budget.usedPercent}% من ${budget.limitCuHours} CU-ساعة ⇒ إيقاف كل عمل دوري غير ضروري؛ الوارد وردود الزبائن مستمرة.`,
+      ingestSlowdownFactor: Math.max(1, Number(base.ingestSlowdownFactor) || 1, 4),
+      note: `${base.note} · حارس ميزانية Neon: ${budget.usedPercent}% من ${budget.limitCuHours} CU-ساعة ⇒ إيقاف كل عمل دوري غير ضروري؛ استقبال تعليقات/رسائل الزبائن مستمر بإيقاع أبطأ (×4) ولا يتوقف.`,
     };
   }
   if (!budget.reduceNonCritical) return base;
@@ -496,6 +498,7 @@ export function applyNeonBudgetToPressure(base: UsagePressureDecision, budget: N
     slowDown: true,
     deferNonCritical: true,
     deferIngest: false,
-    note: `${base.note} · حارس ميزانية Neon: ${budget.usedPercent}% من ${budget.limitCuHours} CU-ساعة ⇒ تُقلَّص المهام غير الحرجة والاستقبال مستمر.`,
+    ingestSlowdownFactor: Math.max(1, Number(base.ingestSlowdownFactor) || 1, 2),
+    note: `${base.note} · حارس ميزانية Neon: ${budget.usedPercent}% من ${budget.limitCuHours} CU-ساعة ⇒ تُقلَّص المهام غير الحرجة، والاستقبال مستمر بإيقاع أبطأ (×2).`,
   };
 }

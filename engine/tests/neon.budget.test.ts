@@ -19,7 +19,7 @@ import {
   NEON_BUDGET_THRESHOLDS,
   NEON_PAID_CYCLE_ANCHOR_ISO,
 } from '../ops/neonBudget';
-import { resolveUsagePressure } from '../ops/usagePressure';
+import { resolveUsagePressure, ingestIntervalMultiplier } from '../ops/usagePressure';
 import { OWNER_ALERT_KIND_LABELS_AR, defaultOwnerAlertState, enqueueOwnerAlert, ownerAlertKey, buildOwnerAlertDigest } from '../notifications/ownerAlerts';
 
 const ROOT = process.cwd();
@@ -157,12 +157,15 @@ function main(): void {
   check('★ 110.58/66 = 167.5%', over.usedPercent === 167.5 && over.measured === true, String(over.usedPercent));
   const baseNormal = resolveUsagePressure([{ usedPercent: 12, provider: 'gemini', period: 'day_utc' }], { nowMs: MID });
   const applied = applyNeonBudgetToPressure(baseNormal, over);
-  check('★ 95%: إيقاف الدوري (deferNonCritical وdeferIngest)', applied.deferNonCritical === true && applied.deferIngest === true);
+  check('★ 95%: إيقاف الدوري غير الضروري مع استمرار الاستقبال (deferIngest=false وتباطؤ ×4)', applied.deferNonCritical === true && applied.deferIngest === false && applied.ingestSlowdownFactor === 4);
   check('★ 95%: تأجيل نبضة النسخة الحرجة أيضاً', applied.deferCriticalTick === true);
+  check('★ 95%: استقبال الزبائن يُبطَّأ ×4 ولا يتوقف', applied.deferIngest === false && ingestIntervalMultiplier(applied) === 4, String(ingestIntervalMultiplier(applied)));
+  check('★ المراقبون يستخدمون حارس الاستقبال لا حارس الميزانية', (srv.match(/if \(!inboundReceptionAllowed\(\)\) \{ record\w+WatcherDeferral\(/g) || []).length >= 3 && (srv.match(/ingestIntervalMultiplier\(currentUsagePressure\(\)\)/g) || []).length >= 6);
   check('★ لا يُغيّر level (كي لا يُبطئ دورات الاستقبال مرتين)', applied.level === baseNormal.level, `${baseNormal.level}→${applied.level}`);
   check('النص يشرح النسبة والحد', applied.note.includes('167.5%') && applied.note.includes('66 CU-ساعة'), applied.note);
   const reduced = applyNeonBudgetToPressure(baseNormal, r90);
-  check('★ 90%: التأجيل للثقيل فقط والاستقبال مستمر', reduced.deferNonCritical === true && reduced.deferIngest === false);
+  check('★ 90%: التأجيل للثقيل فقط والاستقبال مستمر بإيقاع أبطأ ×2', reduced.deferNonCritical === true && reduced.deferIngest === false && reduced.ingestSlowdownFactor === 2);
+  check('★ 90%: استقبال الزبائن يُبطَّأ ×2 ولا يتوقف', reduced.deferIngest === false && ingestIntervalMultiplier(reduced) === 2, String(ingestIntervalMultiplier(reduced)));
   check('★ 90%: النسخة الحرجة لا تُؤجَّل بعد', reduced.deferCriticalTick === false);
   const below = evaluateNeonBudget({ computeCuHours: 5, limitCuHours: LIMIT, nowMs: MID });
   check('تحت 90%: القرار الأساسي لا يتغيّر', applyNeonBudgetToPressure(baseNormal, below) === baseNormal);
