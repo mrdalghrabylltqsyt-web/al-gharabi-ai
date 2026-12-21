@@ -16,8 +16,8 @@ function check(name: string, ok: boolean, info = ''): void { if (ok) passed += 1
 function group(t: string): void { console.log(`\n▸ ${t}`); }
 
 const BUDGET = NEON_BUDGET_DEFAULTS.limitCuHours; // 66
-const CYCLE_31 = Date.parse('2026-12-21T00:00:00Z'); // 21 Dec → 21 Jan
-const CYCLE_30 = Date.parse('2027-04-21T00:00:00Z'); // 21 Apr → 21 May
+const CYCLE_31 = Date.parse('2027-01-01T00:00:00Z'); // 1 Jan → 1 Feb (31 يوماً)
+const CYCLE_30 = Date.parse('2027-04-01T00:00:00Z'); // 1 Apr → 1 May (30 يوماً)
 const usd = (n: number) => `${n.toFixed(2)}$`;
 
 function report(label: string, r: ReturnType<typeof simulateNeonCycle>): void {

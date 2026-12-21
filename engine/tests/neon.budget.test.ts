@@ -12,6 +12,8 @@ import {
   neonBudgetUsd,
   billingCycleBounds,
   neonCyclePlan,
+  resetCycleNotifications,
+  computeCuHoursInCycle,
   applyNeonBudgetToPressure,
   NEON_BUDGET_DEFAULTS,
   NEON_BUDGET_THRESHOLDS,
@@ -42,23 +44,46 @@ function main(): void {
   const forced = evaluateNeonBudget({ computeCuHours: 0, limitCuHours: 100, budgetUsd: 7, nowMs: MID });
   check('★ limit=100 مع budget=7 يُقصّ إلى 66 في الحكم نفسه', forced.limitCuHours === 66, String(forced.limitCuHours));
 
-  group('2) دورة الفوترة تبدأ 21 ديسمبر 2026 (لا الشهر الميلادي)');
-  const c31 = billingCycleBounds(Date.parse('2026-12-21T00:00:00Z'));
-  check('★ الدورة الأولى 21 ديسمبر → 21 يناير = 31 يوماً', c31.started && c31.days === 31 && new Date(c31.end).toISOString() === '2027-01-21T00:00:00.000Z', JSON.stringify(c31));
-  const c30 = billingCycleBounds(Date.parse('2027-04-22T00:00:00Z'));
-  check('★ دورة 30 يوماً (21 أبريل → 21 مايو)', c30.started && c30.days === 30, JSON.stringify(c30));
+  group('2) الدورة الأولى 21 ديسمبر → 1 يناير، ثم شهور ميلادية كاملة');
+  const first = billingCycleBounds(Date.parse('2026-12-21T00:00:00Z'));
+  check('★ الدورة الأولى 21 ديسمبر → 1 يناير = 11 يوماً', first.started && first.short && first.days === 11 && new Date(first.end).toISOString() === '2027-01-01T00:00:00.000Z', JSON.stringify(first));
+  check('★ ميزانية الدورة الأولى متناسبة مع 11 يوماً (11/31)', Math.abs(first.budgetFactor - 11 / 31) < 1e-9, String(first.budgetFactor));
+  const jan = billingCycleBounds(Date.parse('2027-01-01T00:00:00Z'));
+  check('★ 1 يناير يبدأ دورة ميلادية 31 يوماً (1 → 1)', jan.started && !jan.short && jan.days === 31 && new Date(jan.start).toISOString() === '2027-01-01T00:00:00.000Z' && new Date(jan.end).toISOString() === '2027-02-01T00:00:00.000Z' && jan.index === 1, JSON.stringify(jan));
+  const feb = billingCycleBounds(Date.parse('2027-02-15T00:00:00Z'));
+  check('★ فبراير دورة 28 يوماً', feb.days === 28 && feb.index === 2 && new Date(feb.end).toISOString() === '2027-03-01T00:00:00.000Z', JSON.stringify(feb));
+  const apr = billingCycleBounds(Date.parse('2027-04-15T00:00:00Z'));
+  check('★ أبريل دورة 30 يوماً', apr.days === 30 && apr.index === 4 && new Date(apr.end).toISOString() === '2027-05-01T00:00:00.000Z', JSON.stringify(apr));
   const before = billingCycleBounds(Date.parse('2026-12-20T23:59:00Z'));
-  check('★ قبل 21 ديسمبر: لم تبدأ (لا استهلاك مجاني سابق)', before.started === false && before.index === -1);
-  check('★ يوم 20 من الشهر يخص دورة بدأت 21 سابقاً', billingCycleBounds(Date.parse('2027-01-20T12:00:00Z')).start === Date.parse('2026-12-21T00:00:00Z'));
+  check('★ قبل 21 ديسمبر: لم تبدأ (لا استهلاك مجاني سابق)', before.started === false && before.index === -1 && before.days === 11);
+  check('★ 31 ديسمبر 23:59 يخص الدورة الأولى لا الشهر الميلادي', billingCycleBounds(Date.parse('2026-12-31T23:59:00Z')).start === Date.parse('2026-12-21T00:00:00.000Z'));
   check('المرساة الرسمية صحيحة', NEON_PAID_CYCLE_ANCHOR_ISO === '2026-12-21T00:00:00.000Z');
+
+  group('2ب) تصفير العدّاد والتنبيهات عند 1 كانون الثاني');
+  const dec31 = billingCycleBounds(Date.parse('2026-12-31T23:59:00Z'));
+  const jan1 = billingCycleBounds(Date.parse('2027-01-01T00:00:00Z'));
+  const reset = resetCycleNotifications(dec31.start, jan1, [60, 80, 90, 95]);
+  check('★ التنبيهات تُصفَّر عند تبدّل الدورة', reset.cycleStart === jan1.start && reset.notified.length === 0, JSON.stringify(reset));
+  const kept = resetCycleNotifications(jan1.start, jan1, [60, 80]);
+  check('داخل الدورة نفسها تبقى التنبيهات', kept.notified.join(',') === '60,80', kept.notified.join(','));
+  check('★ قراءة 31 ديسمبر لا تُحمل على دورة يناير (تصفير العدّاد)', computeCuHoursInCycle({ computeCuHours: 22.9, fetchedAt: '2026-12-31T20:00:00Z' }, jan1) === null);
+  check('★ قراءة بعد بداية يناير تُقبل', computeCuHoursInCycle({ computeCuHours: 0.05, fetchedAt: '2027-01-01T05:10:00Z' }, jan1) === 0.05);
+  const staleDecision = evaluateNeonBudget({ computeCuHours: computeCuHoursInCycle({ computeCuHours: 22.9, fetchedAt: '2026-12-31T20:00:00Z' }, jan1), nowMs: Date.parse('2027-01-01T00:05:00Z') });
+  check('★ بلا قراءة جديدة: «غير مقاس» لا 100% من دورة سابقة', staleDecision.level === 'unmeasured' && staleDecision.computeCuHours === null, staleDecision.level);
+  const jan1Decision = evaluateNeonBudget({ computeCuHours: 0.05, nowMs: Date.parse('2027-01-01T05:10:00Z') });
+  check('★ 1 يناير: عدّاد جديد (0.05 CU-ساعة) وميزانية شهر كامل 66', jan1Decision.limitCuHours === 66 && jan1Decision.usedPercent === 0.1 && jan1Decision.alertsToFire.length === 0, `${jan1Decision.limitCuHours}/${jan1Decision.usedPercent}%`);
 
   group('3) توزيع المتبقي: حصة يومية + إيقاع ساعي + ترحيل');
   const plan = neonCyclePlan({ nowMs: Date.parse('2026-12-21T00:00:00Z') });
-  check('★ إجمالي الدورة 66 CU-ساعة و66×0.106 ≤ 7$', plan.totalCuHours === 66 && plan.totalCuHours * plan.cuHourUsd <= 7, `${plan.totalCuHours}/${plan.totalCuHours * plan.cuHourUsd}`);
-  check('31 يوماً و16 ساعة نافذة/يوم ⇒ 496 ساعة عمل', plan.cycle.days === 31 && plan.remainingWindowHours === 496, `${plan.cycle.days}/${plan.remainingWindowHours}`);
+  check('★ الدورة الأولى: 23 CU-ساعة ≈ 2.44$ (7$ × 11/31)', plan.totalCuHours === 23 && plan.totalUsd <= 7 * 11 / 31 && plan.budgetFactor === first.budgetFactor, `${plan.totalCuHours}/${plan.totalUsd}`);
+  check('11 يوماً و16 ساعة نافذة/يوم ⇒ 176 ساعة عمل', plan.cycle.days === 11 && plan.remainingWindowHours === 176, `${plan.cycle.days}/${plan.remainingWindowHours}`);
   const day1 = evaluateNeonBudget({ computeCuHours: 0, nowMs: Date.parse('2026-12-21T00:00:00Z') });
-  check('★ الحصة اليومية = 66/31 ≈ 2.13 CU-ساعة', day1.dailyQuotaCuHours === 2.13, String(day1.dailyQuotaCuHours));
-  check('★ الإيقاع الساعي = 66/496 ≈ 0.13 CU-ساعة/ساعة عمل', day1.hourlyQuotaCuHours === 0.13, String(day1.hourlyQuotaCuHours));
+  check('★ الحصة اليومية للدورة الأولى = 23/11 ≈ 2.09 CU-ساعة', day1.dailyQuotaCuHours === 2.09, String(day1.dailyQuotaCuHours));
+  check('★ الإيقاع الساعي = 23/176 ≈ 0.13 CU-ساعة/ساعة عمل', day1.hourlyQuotaCuHours === 0.13, String(day1.hourlyQuotaCuHours));
+  const janPlan = neonCyclePlan({ nowMs: Date.parse('2027-01-01T00:00:00Z') });
+  check('★ يناير: 66 CU-ساعة و31 يوماً و496 ساعة عمل', janPlan.totalCuHours === 66 && janPlan.cycle.days === 31 && janPlan.remainingWindowHours === 496, `${janPlan.totalCuHours}/${janPlan.cycle.days}/${janPlan.remainingWindowHours}`);
+  const janDay1 = evaluateNeonBudget({ computeCuHours: 0, nowMs: Date.parse('2027-01-01T00:00:00Z') });
+  check('★ يناير: الحصة اليومية = 66/31 ≈ 2.13', janDay1.dailyQuotaCuHours === 2.13, String(janDay1.dailyQuotaCuHours));
   // ترحيل: إذا صُرف اليوم أقل من الحصة، المتبقي يرفع حصة الغد.
   const carryDay = evaluateNeonBudget({ computeCuHours: 1, usedTodayCuHours: 0.5, nowMs: Date.parse('2026-12-21T23:00:00Z') });
   check('★ ما لم يُصرف اليوم يُرحَّل (carryover > 0)', carryDay.carryoverCuHours != null && carryDay.carryoverCuHours > 0, String(carryDay.carryoverCuHours));
@@ -91,8 +116,8 @@ function main(): void {
   check('★ 95%: المصروف ≤ 7$', r95.spentUsd != null && r95.spentUsd <= 7, String(r95.spentUsd));
 
   group('5) التنبيهات لا تتكرر (notified)');
-  const first = evaluateNeonBudget({ computeCuHours: LIMIT * 0.95, limitCuHours: LIMIT, nowMs: MID });
-  check('★ 95%: التنبيهات 60,80,90,95', first.alertsToFire.join(',') === '60,80,90,95', first.alertsToFire.join(','));
+  const first95 = evaluateNeonBudget({ computeCuHours: LIMIT * 0.95, limitCuHours: LIMIT, nowMs: MID });
+  check('★ 95%: التنبيهات 60,80,90,95', first95.alertsToFire.join(',') === '60,80,90,95', first95.alertsToFire.join(','));
   const again = evaluateNeonBudget({ computeCuHours: LIMIT * 0.95, limitCuHours: LIMIT, nowMs: MID, notified: [60, 80, 90, 95] });
   check('★ بعد الإبلاغ: لا تنبيه مكرر', again.alertsToFire.length === 0);
   const partial = evaluateNeonBudget({ computeCuHours: LIMIT * 0.95, limitCuHours: LIMIT, nowMs: MID, notified: [60] });
@@ -118,6 +143,8 @@ function main(): void {
   check('★ checkNeonBudgetAlerts موجود ويُستدعى بعد قراءة Neon', srv.includes('function checkNeonBudgetAlerts') && srv.includes('checkNeonBudgetAlerts();'));
   check('★ القرار يقرأ الحوسبة الفعلية من الدورة الحالية', srv.includes('computeCuHours(neonActualUsage.computeSeconds)') && srv.includes('evaluateNeonBudget('));
   check('★ القراءة من بداية دورة الفوترة لا الشهر الميلادي', srv.includes('const fromIso = new Date(cycle.start).toISOString();'));
+  check('★ الدورة الأولى تنتهي 1 يناير ثم شهور ميلادية', read('engine/ops/neonBudget.ts').includes('Date.UTC(anchorYear, anchorMonth + 1, 1)') && read('engine/ops/neonBudget.ts').includes('Date.UTC(year, month, 1)'));
+  check('★ الخادم يصفّر العدّاد والتنبيهات عند 1 يناير', srv.includes('computeCuHoursInCycle(') && srv.includes('resetCycleNotifications(') && srv.includes('neonBudgetNotifiedCycle: number | null'));
   check('★ 95% يوقف العمل الدوري عبر periodicWorkAllowed', /function periodicWorkAllowed\(\): boolean \{ return activeWindowOpen && !budgetStopActive\(\); \}/.test(srv));
   check('★ 90% يرفع deferNonCritical في currentUsagePressure', srv.includes('applyNeonBudgetToPressure(base, neonBudgetDecision())'));
   check('★ مسار المالك لعرض الميزانية', srv.includes('"/api/owner/neon-budget"') && srv.includes('credentialConfigured: neonUsageApiConfig().configured'));
@@ -137,7 +164,7 @@ function main(): void {
   const reduced = applyNeonBudgetToPressure(baseNormal, r90);
   check('★ 90%: التأجيل للثقيل فقط والاستقبال مستمر', reduced.deferNonCritical === true && reduced.deferIngest === false);
   check('★ 90%: النسخة الحرجة لا تُؤجَّل بعد', reduced.deferCriticalTick === false);
-  const below = evaluateNeonBudget({ computeCuHours: 20, limitCuHours: LIMIT, nowMs: MID });
+  const below = evaluateNeonBudget({ computeCuHours: 5, limitCuHours: LIMIT, nowMs: MID });
   check('تحت 90%: القرار الأساسي لا يتغيّر', applyNeonBudgetToPressure(baseNormal, below) === baseNormal);
   check('غير مقاس: القرار الأساسي لا يتغيّر', applyNeonBudgetToPressure(baseNormal, un) === baseNormal);
 

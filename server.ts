@@ -744,7 +744,7 @@ import {
 import { driveApiAccountingSnapshot, recordDriveApiCall, type DriveApiCallKind } from "./engine/dr/driveApiAccounting";
 import { neonUsageApiConfig, fetchNeonActualUsage, NEON_USAGE_POLL_MIN_INTERVAL_MS, computeCuHours } from "./engine/ops/neonUsage";
 import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, activeWindowSnapshot, baghdadClock, describeActiveWindow, type ActiveWindowConfig } from "./engine/ops/activeWindow";
-import { evaluateNeonBudget, neonBudgetLimitCuHours, neonBudgetUsd, neonCuHourUsd, billingCycleBounds, NEON_BUDGET_DEFAULTS, NEON_BUDGET_THRESHOLDS, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
+import { evaluateNeonBudget, neonBudgetLimitCuHours, neonBudgetUsd, neonCuHourUsd, billingCycleBounds, resetCycleNotifications, computeCuHoursInCycle, NEON_BUDGET_DEFAULTS, NEON_BUDGET_THRESHOLDS, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
 import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult } from "./engine/dr/autoBackup";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
@@ -1631,23 +1631,21 @@ let activeWindowTransitionAt: string | null = null;
  */
 function periodicWorkAllowed(): boolean { return activeWindowOpen && !budgetStopActive(); }
 
-// حارس ميزانية Neon (7$ لكل دورة فوترة 21→20 على 0.25 CU): 60%/80% تنبيه،
-// 90% تقليل غير الحرجة، 95% إيقاف كل دوري غير ضروري.
+// حارس ميزانية Neon (7$ لكل دورة فوترة: 21 كانون الأول → 1 كانون الثاني ثم شهور
+// ميلادية): 60%/80% تنبيه، 90% تقليل غير الحرجة، 95% إيقاف كل دوري غير ضروري.
 let neonBudgetNotified: number[] = [];
-let neonBudgetNotifiedCycle: string | null = null;
+let neonBudgetNotifiedCycle: number | null = null;
 function neonBudgetDecision(): NeonBudgetDecision {
   const nowMs = Date.now();
   const cycle = billingCycleBounds(nowMs, process.env.NEON_BILLING_CYCLE_ANCHOR || NEON_BUDGET_DEFAULTS.cycleAnchorIso);
-  // لا يُحمل رقم دورة سابقة: القياس صالح فقط إن قُرئ بعد بداية الدورة الحالية.
-  const fetchedAt = neonActualUsage ? Date.parse(neonActualUsage.fetchedAt) : NaN;
-  const cu = neonActualUsage && Number.isFinite(fetchedAt) && fetchedAt >= cycle.start
-    ? computeCuHours(neonActualUsage.computeSeconds)
+  // لا يُحمل رقم دورة سابقة: تصفير العدّاد عند 1 كانون الثاني (وبداية كل شهر).
+  const cu = neonActualUsage
+    ? computeCuHoursInCycle({ computeCuHours: computeCuHours(neonActualUsage.computeSeconds), fetchedAt: neonActualUsage.fetchedAt }, cycle)
     : null;
   // عتبات التنبيه تخص الدورة: عند تبدّلها يُصفَّر السجل فلا يمنع تنبيه الدورة الجديدة.
-  if (neonBudgetNotifiedCycle !== cycle.start + '') {
-    neonBudgetNotifiedCycle = cycle.start + '';
-    neonBudgetNotified = [];
-  }
+  const reset = resetCycleNotifications(neonBudgetNotifiedCycle, cycle, neonBudgetNotified);
+  neonBudgetNotifiedCycle = reset.cycleStart;
+  neonBudgetNotified = reset.notified;
   return evaluateNeonBudget({
     computeCuHours: cu,
     limitCuHours: neonBudgetLimitCuHours(process.env),

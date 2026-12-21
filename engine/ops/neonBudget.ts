@@ -6,9 +6,10 @@
  * https://neon.com/docs/introduction/plans
  * إذن 7$ ≈ 66 CU-ساعة (نُقرّب لأسفل: 66 × 0.106 = 6.996$ ≤ 7$).
  *
- * **الدورة تبدأ 21 كانون الأول 2026** (بداية الدورة المدفوعة) ولا تُحسب أي
- * استهلاك من الخطة المجانية السابقة. لذلك لا نستخدم حدود الشهر الميلادي في
- * الحكم: `billingCycleBounds` تحسب الدورة 21 → 20 (30 أو 31 يوماً).
+ * **الدورة الأولى 21 كانون الأول 2026 → 1 كانون الثاني 2027** (11 يوماً،
+ * كما تعرض لوحة Neon: `Dec 21 2026 → Jan 1 2027`)، ثم **شهور ميلادية كاملة**
+ * (1 → 1) لأن الخصم/الفوترة أول كل شهر. ميزانية الدورة الأولى متناسبة مع 11 يوماً
+ * (7$ × 11/31 ≈ 2.48$)، ولا تُحسب أي استهلاك من الخطة المجانية السابقة.
  *
  * التوزيع المطلوب:
  *   - حصة يومية = المتبقي ÷ الأيام المتبقية.
@@ -69,12 +70,18 @@ export interface NeonBillingCycle {
   start: number;
   /** نهاية الدورة الحصرية (ms). */
   end: number;
-  /** طول الدورة بالأيام (30 أو 31 عادةً). */
+  /** طول الدورة بالأيام (11 للدورة الأولى، ثم 28–31). */
   days: number;
-  /** ترتيب الدورة من 21 كانون الأول 2026 (0 = الأولى). */
+  /** ترتيب الدورة من 21 كانون الأول 2026 (0 = الأولى، 1 = كانون الثاني 2027). */
   index: number;
   /** هل بدأت الدورة المدفوعة فعلاً؟ */
   started: boolean;
+  /** هل هذه الدورة الأولى القصيرة (21 كانون الأول → 1 كانون الثاني)؟ */
+  short: boolean;
+  /** معامل الميزانية: 11/31 للدورة الأولى، 1 لبقية الشهور الميلادية. */
+  budgetFactor: number;
+  /** عدد أيام شهر المرجع (31 للدورة الأولى) — للعرض والاختبار. */
+  monthDays: number;
   anchorIso: string;
 }
 
@@ -83,6 +90,8 @@ export interface NeonCyclePlan {
   totalCuHours: number;
   totalUsd: number;
   cuHourUsd: number;
+  /** معامل ميزانية الدورة (11/31 للدورة الأولى، 1 لغيرها). */
+  budgetFactor: number;
   elapsedDays: number;
   daysLeft: number;
   elapsedWindowHours: number;
@@ -129,6 +138,10 @@ export interface NeonBudgetDecision {
   cycleStartAt: string | null;
   cycleEndAt: string | null;
   cycleDays: number | null;
+  /** معامل ميزانية الدورة (11/31 للدورة الأولى). */
+  budgetFactor: number;
+  /** هل هذه دورة أولى قصيرة (11 يوماً)؟ */
+  shortCycle: boolean;
   note: string;
 }
 
@@ -170,8 +183,10 @@ export function neonCuHourUsd(env: NodeJS.ProcessEnv | Record<string, string | u
 }
 
 /**
- * دورة الفوترة التي تحتوي `nowMs`، بدءاً من 21 من الشهر (بتوقيت UTC).
- * قبل 21 كانون الأول 2026 تُعلن الدورة «لم تبدأ» ولا تُحسب استهلاكاً مدفوعاً.
+ * دورة الفوترة التي تحتوي `nowMs`:
+ *  - الدورة الأولى: من مرساة 21 كانون الأول 2026 حتى **1 كانون الثاني 2027** (11 يوماً).
+ *  - بعدها: الشهر الميلادي الكامل (1 → 1) لأن الفوترة/الخصم أول كل شهر.
+ * قبل المرساة تُعلن الدورة «لم تبدأ» ولا يُحسب استهلاك مدفوع.
  */
 export function billingCycleBounds(
   nowMs: number,
@@ -185,37 +200,72 @@ export function billingCycleBounds(
   const anchorDay = anchorDate.getUTCDate();
   const anchorYear = anchorDate.getUTCFullYear();
   const anchorMonth = anchorDate.getUTCMonth();
+  // أول الشهر التالي للمرساة = نهاية الدورة الأولى (2027-01-01 للمرساة الافتراضية).
+  const firstEnd = Date.UTC(anchorYear, anchorMonth + 1, 1);
+  const firstDays = Math.max(1, Math.round((firstEnd - anchor) / DAY_MS));
+  // عدد أيام شهر المرساة (31 لكانون الأول) — أساس تناسب ميزانية الدورة الأولى.
+  const anchorMonthDays = new Date(Date.UTC(anchorYear, anchorMonth + 1, 0)).getUTCDate();
+  const firstCycle: NeonBillingCycle = {
+    start: anchor,
+    end: firstEnd,
+    days: firstDays,
+    index: 0,
+    started: true,
+    short: true,
+    budgetFactor: firstDays / anchorMonthDays,
+    monthDays: anchorMonthDays,
+    anchorIso,
+  };
   if (!Number.isFinite(nowMs) || nowMs < anchor) {
-    const end = Date.UTC(anchorYear, anchorMonth + 1, anchorDay);
-    return {
-      start: anchor,
-      end,
-      days: Math.max(1, Math.round((end - anchor) / DAY_MS)),
-      index: -1,
-      started: false,
-      anchorIso,
-    };
+    return { ...firstCycle, index: -1, started: false };
   }
+  if (nowMs < firstEnd) return firstCycle;
   const d = new Date(nowMs);
-  let year = d.getUTCFullYear();
-  let month = d.getUTCMonth();
-  let start = Date.UTC(year, month, anchorDay);
-  if (nowMs < start) {
-    month -= 1;
-    start = Date.UTC(year, month, anchorDay);
-  }
-  const startDate = new Date(start);
-  year = startDate.getUTCFullYear();
-  month = startDate.getUTCMonth();
-  const end = Date.UTC(year, month + 1, anchorDay);
+  const year = d.getUTCFullYear();
+  const month = d.getUTCMonth();
+  const start = Date.UTC(year, month, 1);
+  const end = Date.UTC(year, month + 1, 1);
+  const days = Math.max(1, Math.round((end - start) / DAY_MS));
   return {
     start,
     end,
-    days: Math.max(1, Math.round((end - start) / DAY_MS)),
+    days,
     index: (year - anchorYear) * 12 + (month - anchorMonth),
     started: true,
+    short: false,
+    budgetFactor: 1,
+    monthDays: days,
     anchorIso,
   };
+}
+
+/**
+ * تصفير عدّاد التنبيهات عند تبدّل الدورة (1 كانون الثاني ثم أول كل شهر).
+ * يمنع تنبيهات الدورة السابقة من كتم تنبيهات الدورة الجديدة.
+ */
+export function resetCycleNotifications(
+  previousCycleStart: number | null,
+  cycle: NeonBillingCycle,
+  notified: readonly number[],
+): { cycleStart: number; notified: number[] } {
+  const same = previousCycleStart != null && Number(previousCycleStart) === cycle.start;
+  return { cycleStart: cycle.start, notified: same ? [...notified] : [] };
+}
+
+/**
+ * عدّاد الحوسبة الصالح للدورة الحالية فقط: قراءة سابقة لبداية الدورة لا تُحمل
+ * عليها (تصفير العدّاد عند 1 كانون الثاني). null = لا قياس صالح بعد.
+ */
+export function computeCuHoursInCycle(
+  usage: { computeCuHours: number; fetchedAt: string } | null,
+  cycle: NeonBillingCycle,
+): number | null {
+  if (!usage) return null;
+  const fetchedAt = Date.parse(usage.fetchedAt);
+  const value = Number(usage.computeCuHours);
+  if (!Number.isFinite(fetchedAt) || fetchedAt < cycle.start) return null;
+  if (!Number.isFinite(value) || value < 0) return null;
+  return value;
 }
 
 /** خطة الدورة: الميزانية، الأيام المتبقية، الحصة اليومية والإيقاع الساعي. */
@@ -229,13 +279,18 @@ export function neonCyclePlan(input: {
 }): NeonCyclePlan {
   const cuHourUsd = input.cuHourUsd && input.cuHourUsd > 0 ? input.cuHourUsd : NEON_LAUNCH_PRICING.cuHourUsd;
   const budgetUsd = input.budgetUsd && input.budgetUsd > 0 ? input.budgetUsd : NEON_BUDGET_DEFAULTS.budgetUsd;
-  const capByUsd = Math.max(1, Math.floor(budgetUsd / cuHourUsd));
-  const requested = input.limitCuHours && input.limitCuHours > 0 ? input.limitCuHours : capByUsd;
-  const limit = Math.min(requested, capByUsd);
+  const cycle = billingCycleBounds(input.nowMs, input.cycleAnchorIso);
+  // ميزانية الدورة الأولى متناسبة مع 11 يوماً (7$ × 11/31)، وبقية الشهور كاملة.
+  const budgetFactor = cycle.budgetFactor > 0 && cycle.budgetFactor <= 1 ? cycle.budgetFactor : 1;
+  const monthlyCap = Math.max(1, Math.floor(budgetUsd / cuHourUsd));
+  const capByUsd = Math.max(1, Math.floor((budgetUsd * budgetFactor) / cuHourUsd));
+  const requested = input.limitCuHours && input.limitCuHours > 0 ? input.limitCuHours : monthlyCap;
+  // الحدّ المطلوب شهري؛ يُضرب في معامل الدورة ثم يُقصّ بسقف الدولار للدورة نفسها.
+  const requestedForCycle = Math.max(1, Math.floor(requested * budgetFactor * 100) / 100);
+  const limit = Math.min(requestedForCycle, capByUsd);
   const windowHoursPerDay = input.windowHoursPerDay && input.windowHoursPerDay > 0
     ? input.windowHoursPerDay
     : NEON_BUDGET_DEFAULTS.windowHoursPerDay;
-  const cycle = billingCycleBounds(input.nowMs, input.cycleAnchorIso);
   const span = Math.max(1, cycle.end - cycle.start);
   const elapsedMs = Math.min(span, Math.max(0, input.nowMs - cycle.start));
   const remainingMs = Math.max(0, cycle.end - input.nowMs);
@@ -249,6 +304,7 @@ export function neonCyclePlan(input: {
     totalCuHours: limit,
     totalUsd: round2(limit * cuHourUsd),
     cuHourUsd,
+    budgetFactor,
     elapsedDays: round1(elapsedMs / DAY_MS),
     daysLeft: Math.max(1, Math.ceil(remainingMs / DAY_MS)),
     elapsedWindowHours: round1(Math.max(0, totalWindowHours - remainingWindowHours)),
@@ -299,6 +355,8 @@ export function evaluateNeonBudget(input: {
     cycleStartAt,
     cycleEndAt,
     cycleDays: plan.cycle.days,
+    budgetFactor: plan.budgetFactor,
+    shortCycle: plan.cycle.short,
   };
   if (!plan.cycle.started) {
     return {
