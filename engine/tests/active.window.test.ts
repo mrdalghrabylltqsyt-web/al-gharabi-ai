@@ -88,10 +88,10 @@ async function main(): Promise<void> {
     ['proactive', /if \(!periodicWorkAllowed\(\)\) return; probeNextAt/],
     ['token-keeper', /if \(!periodicWorkAllowed\(\)\) return; void runTokenKeeper/],
     ['youtube-quota-retry', /if \(!periodicWorkAllowed\(\)\) return;\s*\n\s*\/\/ إصلاح 2026-10-20: عمل ثقيل/],
-    ['neon-usage', /if \(!periodicWorkAllowed\(\)\) return; void refreshNeonActualUsage\(\)/],
+    ['neon-usage', /if \(!activeWindowOpen\) return; void refreshNeonActualUsage\(\)/],
   ] as const;
   for (const [name, re] of gated) check(`★ حارس النافذة في ${name}`, re.test(srv));
-  check('★ المراقبون الثلاثة محجوبون خارج النافذة', (srv.match(/if \(!periodicWorkAllowed\(\)\) \{ record\w+WatcherDeferral\(/g) || []).length >= 3);
+  check('★ المراقبون الثلاثة محجوبون خارج النافذة فقط (لا يتوقفون عند 95%)', (srv.match(/if \(!inboundReceptionAllowed\(\)\) \{ record\w+WatcherDeferral\(/g) || []).length >= 3);
   check('★ العقل التجاري محجوب خارج النافذة', /if \(!periodicWorkAllowed\(\)\) return;\s*\n\s*\/\/ Kill Switch/.test(srv));
   check('★ الحارس (canary/edge/storage) محجوب خارج النافذة', (srv.match(/if \(!periodicWorkAllowed\(\)\) return;/g) || []).length >= 2);
   check('★ دورة تنبيه المالك لا تبدأ خارج النافذة', /if \(!periodicWorkAllowed\(\)\) return;\s*\n\s*ownerAlertTimer = setInterval/.test(srv));

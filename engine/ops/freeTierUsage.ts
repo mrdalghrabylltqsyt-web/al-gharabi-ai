@@ -27,8 +27,13 @@ export const FREE_TIER_QUOTAS = {
   neonMonthlyComputeCuHours: 100,
   /** Google Drive: مساحة الحساب المجانية الموثّقة 15 GiB. */
   driveStorageBytes: 15 * 1024 * 1024 * 1024,
-  /** Google Drive API: حد ما قبل الفوترة اليومي الموثّق (400M وحدة حصّة). */
-  driveApiDailyQuotaUnits: 400_000_000,
+  /**
+   * Google Drive API: حد المشروع الموثّق **1,000,000 وحدة حصّة يومياً**
+   * (Standard Tier، لكل مشروع) — و10,000 طلب/يوم. المصدر (2026-12-21):
+   * https://developers.google.com/workspace/drive/api/guides/quotas
+   * القيمة القديمة 400,000,000 كانت مبالغة 400× فتُخفي الاقتراب من الحد.
+   */
+  driveApiDailyQuotaUnits: 1_000_000,
   /** Render Free: 750 ساعة تشغيل شهرياً **مشتركة** بين كل خدمات Workspace. */
   renderWorkspaceMonthlyHours: 750,
 } as const;
@@ -344,8 +349,8 @@ export function buildRenderUptimeIndicator(input: {
 
 /**
  * مؤشّر حصة طلبات Google Drive API. سخيّة جداً في حالتنا (نسخة كل 6 ساعات +
- * فحص ساعي)، لكنه موثّق صراحةً: الافتراضي ما قبل الفوترة 400M وحدة/يوم للمشروع
- * (list=100، get=5، download=200 وحدة). أساسه `measured` **لنداءاتنا وحدها**
+ * فحص ساعي)، لكنه موثّق صراحةً: **1,000,000 وحدة/يوم لكل مشروع** على Standard
+ * Tier (list=100، get=5، download=200 وحدة). أساسه `measured` **لنداءاتنا وحدها**
  * (عدّاد داخلي) مقابل الحدّ الموثّق، ويُعلن بوضوح أنه لا يمثّل كل استهلاك المشروع.
  */
 export function buildDriveApiIndicator(input: {
@@ -368,6 +373,6 @@ export function buildDriveApiIndicator(input: {
     warning,
     note:
       `قياس داخلي لنداءاتنا وحدها: ${Math.max(0, Math.floor(Number(input.callsToday) || 0))} نداء = ${units} وحدة اليوم، مقابل الحدّ الموثّق ` +
-      `${limit} وحدة/يوم للمشروع (list=100، get=5، download=200). هامشنا ضخم جداً (الافتراضي سخيّ)؛ الرقم لا يمثّل كل استهلاك المشروع، وقد تتغيّر السياسة عند بدء فوترة تجاوز الحصّة في 2026.`,
+      `${limit} وحدة/يوم للمشروع (list=100، get=5، download=200). الرقم لا يمثّل كل استهلاك المشروع، وقد تتغيّر السياسة عند بدء فوترة تجاوز الحصّة.`,
   };
 }
