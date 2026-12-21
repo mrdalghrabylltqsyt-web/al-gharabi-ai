@@ -259,7 +259,16 @@ async function run(): Promise<void> {
     let badFileCreated = false;
     try { badFileCreated = existsSync(join(badDbDir, '.gharabi-state.json')); } catch { badFileCreated = false; }
     check('★ لا رجوع لملف حالة محلي بديل', badFileCreated === false);
-    check('رسالة الصيانة صريحة ولا تسرّب نص الاتصال', /maintenance_mode/.test(badApp.log()) && !badApp.log().includes('postgresql://'));
+    // صيانة الإقلاع تُعلن `booting` قبل محاولة الاتصال؛ ننتظر سطر الفشل الحقيقي.
+    const maintenanceLogged = await (async () => {
+      const deadline = Date.now() + 60_000;
+      while (Date.now() < deadline) {
+        if (/maintenance_mode/.test(badApp.log())) return true;
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      return false;
+    })();
+    check('رسالة الصيانة صريحة ولا تسرّب نص الاتصال', maintenanceLogged && !badApp.log().includes('postgresql://'));
     killTree(badApp);
     rmSync(badDbDir, { recursive: true, force: true });
   } catch (error: any) {

@@ -201,6 +201,13 @@ async function scenarioRecovery(parts: ReturnType<typeof dbParts>): Promise<void
     const down = await getJson(`${base}/api/health`);
     check('(1) /api/health=503', down.status === 503, String(down.status));
     check('(1) mode=maintenance', down.body?.mode === 'maintenance', String(down.body?.mode));
+    // صيانة الإقلاع تسبق محاولة الاتصال؛ ننتظر استقرار فشل المحاولة الأولى قبل
+    // تغيير القاعدة، وإلا قرأ الإقلاع الأول قاعدةً عادت للتوّ.
+    const settled = await waitFor(async () => {
+      const s = await getJson(`${base}/api/maintenance/status`);
+      return s.body?.reason === 'database_unavailable' && Number(s.body?.attempts) >= 1;
+    }, 30_000);
+    check('(1) استقرت الصيانة بعد فشل المحاولة الأولى', settled, JSON.stringify((await getJson(`${base}/api/maintenance/status`)).body));
 
     // (2) القاعدة عادت لكن مفتاح الحالة محذوف: يبقى في الصيانة ولا يكتب حالة فارغة.
     await withClient(async (c) => { await c.query('DELETE FROM gharabi_state'); });

@@ -1012,13 +1012,20 @@ app.use((req, res, next) => {
 // تسجيل أي مسار. المنطق الصافي في engine/storage/bootRecovery.ts ومُختبَر هناك.
 let safeBootRecovery: SafeBootRecovery | null = null;
 let backgroundServicesStarted = false;
+/**
+ * صيانة الإقلاع: تُفعَّل لحظة الاستماع على Postgres وقبل أول محاولة اتصال،
+ * فتُفتح النافذة و/healthz=200 خلال ثوانٍ حتى لو كان اتصال Neon بطيئاً.
+ * تُرفع عند نجاح تحميل الحالة، أو تُستبدل بحالة الفشل الحقيقية وإعادة المحاولة.
+ */
+let bootMaintenance: MaintenanceSnapshot | null = null;
 
 function isMaintenanceActive(): boolean {
-  return safeBootRecovery?.snapshot().active === true;
+  return bootMaintenance !== null || safeBootRecovery?.snapshot().active === true;
 }
 
 function maintenanceSnapshot(): MaintenanceSnapshot {
   if (safeBootRecovery) return safeBootRecovery.snapshot();
+  if (bootMaintenance) return { ...bootMaintenance };
   return {
     mode: "ready",
     active: false,
@@ -1030,6 +1037,26 @@ function maintenanceSnapshot(): MaintenanceSnapshot {
     recoveredAt: null,
     lastFailure: null,
   };
+}
+
+/** يفتح بوابة الصيانة قبل أي محاولة اتصال — المنفذ يستجيب و/healthz=200 فوراً. */
+function beginBootMaintenance(): void {
+  bootMaintenance = {
+    mode: "maintenance",
+    active: true,
+    since: new Date().toISOString(),
+    reason: "booting",
+    attempts: 0,
+    lastAttemptAt: null,
+    nextRetryAt: null,
+    recoveredAt: null,
+    lastFailure: null,
+  };
+}
+
+/** يرفع بوابة صيانة الإقلاع فقط بعد تحميل حالة سليمة. */
+function endBootMaintenance(): void {
+  bootMaintenance = null;
 }
 
 app.use((req, res, next) => {
@@ -25806,9 +25833,12 @@ function startBackgroundServices(): void {
  */
 function enterMaintenanceMode(): void {
   const failure = bootFailure;
+  // نستبدل صيانة الإقلاع بحالة الفشل الحقيقية (سبب حقيقي + إعادة محاولة بتراجع).
+  bootMaintenance = null;
   // سطر واحد كامل التشخيص في سجل Render: code/message/detail/hint/severity/
   // routine/host (بلا كلمة مرور) والزمن وعدد المحاولات.
   console.error(`[boot] maintenance_mode reason=database_unavailable ${JSON.stringify({ ...failure, storageInitError, storageInitDurationMs })}`);
+  console.log(`[الغرابي AI Server] running in SAFE MAINTENANCE MODE — database unavailable, no writes/timers`);
   safeBootRecovery = new SafeBootRecovery(
     {
       initStorage: async () => {
@@ -25943,30 +25973,32 @@ function registerShutdown(httpServer: any): void {
 }
 
 async function startServer(): Promise<void> {
-  // تهيئة المخزن قبل الاستماع: Postgres يحتاج قراءة الحالة الفعلية أولاً،
-  // وإلا بدأ الخادم بلقطة فارغة (طمس للإبطال واتصالات المنصات ومساحة العمل).
-  await warmStorage();
-  const postgresUnavailable = storageAdapter.backend === "postgres" && !storageReady;
-  if (!storageReady && !postgresUnavailable) {
-    // F-17: ملف حالة محلي معطوب (موجود لكن لا يُقرأ/يُحلَّل) فشل قاتل صريح —
-    // لا نبني فوقه حالة فارغة تطمس بيانات قائمة، بنفس صرامة مسار Postgres.
-    if (String(storageInitError || "").startsWith("state_corrupt")) {
-      throw new Error(`فشل الإقلاع: ملف الحالة المحلي معطوب (${storageInitError}). لا إعادة بناء فوق بيانات قائمة — أصلح الملف أو استعده من النسخة الاحتياطية.`);
-    }
-    console.warn(`[الغرابي AI] storage not ready: ${storageInitError || "unknown"} — state writes are disabled until it recovers.`);
-  }
+  const postgresBackend = storageAdapter.backend === "postgres";
 
-  // نُفعّل بوابة الصيانة **قبل** الاستماع فلا تصل أي طلب في نافذة بلا حارس.
-  if (postgresUnavailable) enterMaintenanceMode();
+  // (هـ) على Postgres: نفتح المنفذ أولاً في «صيانة إقلاع» قبل أي محاولة اتصال
+  // بالقاعدة، فلا يرى Render خدمةً ميتة أثناء انتظار Neon. في هذه النافذة لا
+  // كتابة ولا مؤقتات، والحالة لا تُطبَّق إلا بعد قراءتها والتحقق من سلامتها.
+  if (postgresBackend) {
+    beginBootMaintenance();
+  } else {
+    // الملف المحلي متزامن وسريع: يُهيّأ قبل الاستماع كما كان، فيبقى الملف
+    // المعطوب فشلاً قاتلاً صريحاً بلا فتح منفذ فوق بيانات قائمة.
+    await warmStorage();
+    if (!storageReady) {
+      // F-17: ملف حالة محلي معطوب (موجود لكن لا يُقرأ/يُحلَّل) فشل قاتل صريح —
+      // لا نبني فوقه حالة فارغة تطمس بيانات قائمة، بنفس صرامة مسار Postgres.
+      if (String(storageInitError || "").startsWith("state_corrupt")) {
+        throw new Error(`فشل الإقلاع: ملف الحالة المحلي معطوب (${storageInitError}). لا إعادة بناء فوق بيانات قائمة — أصلح الملف أو استعده من النسخة الاحتياطية.`);
+      }
+      console.warn(`[الغرابي AI] storage not ready: ${storageInitError || "unknown"} — state writes are disabled until it recovers.`);
+    }
+  }
 
   await serveFrontend();
 
   const httpServer = app.listen(PORT, "0.0.0.0", () => {
-    if (postgresUnavailable) {
-      console.log(`[الغرابي AI Server] running in SAFE MAINTENANCE MODE on http://0.0.0.0:${PORT} — database unavailable, no writes/timers`);
-    } else {
-      console.log(`[الغرابي AI Server] running on http://0.0.0.0:${PORT}`);
-    }
+    const note = postgresBackend ? " — maintenance gate active until state is loaded" : "";
+    console.log(`[الغرابي AI Server] running on http://0.0.0.0:${PORT}${note}`);
   });
   // فشل ربط المنفذ (مثل EADDRINUSE) كان يُسقط العملية بانهيار غير مفسَّر. الآن
   // يُسجَّل السبب صراحةً ثم تُنهى العملية برمز فشل صحيح (لا استمرار بلا استماع).
@@ -25979,9 +26011,24 @@ async function startServer(): Promise<void> {
     process.exit(1);
   });
 
-  if (!postgresUnavailable) startBackgroundServices();
-
+  // الإغلاق يُسجَّل قبل أي تهيئة: SIGTERM أثناء الإقلاع لا يُترك بلا معالجة.
   registerShutdown(httpServer);
+
+  if (!postgresBackend) {
+    startBackgroundServices();
+    return;
+  }
+
+  await warmStorage();
+  // fail-closed محفوظ: تعذّر Postgres ⇒ صيانة آمنة، لا رجوع لملف محلي ولا كتابة فوق حالة.
+  const postgresUnavailable = storageAdapter.backend === "postgres" && !storageReady;
+  if (postgresUnavailable) {
+    enterMaintenanceMode();
+    return;
+  }
+  endBootMaintenance();
+  console.log(`[الغرابي AI Server] state loaded after listen — background services starting`);
+  startBackgroundServices();
 }
 
 // داخل Netlify Functions لا يوجد خادم دائم: يلتقط الطلب handler المُصدَّر من

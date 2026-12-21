@@ -73,6 +73,7 @@ async function main(): Promise<void> {
       },
     });
     delete env.GEMINI_API_KEY;
+    const spawnAt = Date.now();
     proc = spawn(process.execPath, [ENTRY], { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
     proc.stdout?.on('data', (d) => { log += String(d); });
     proc.stderr?.on('data', (d) => { log += String(d); });
@@ -81,9 +82,18 @@ async function main(): Promise<void> {
       const r = await fetch(`${base}/healthz`);
       return r.status === 200;
     });
+    const firstHealthzMs = Date.now() - spawnAt;
     check('(أ) الخدمة تقلع رغم تعذّر القاعدة', up, log.slice(0, 800));
     check('(أ) العملية لم تنهَر', proc.exitCode === null && proc.signalCode === null, `exit=${proc.exitCode} signal=${proc.signalCode}`);
     if (!up) throw new Error('الخادم لم يقلع في وضع الصيانة');
+
+    // صيانة الإقلاع تُعلن `booting` ثم تتحول لحالة الفشل الحقيقية بعد أول محاولة اتصال.
+    const settled = await waitFor(async () => {
+      const r = await fetch(`${base}/api/maintenance/status`);
+      const b: any = await r.json();
+      return b?.reason === 'database_unavailable' && Boolean(b?.failure?.code) && typeof b?.nextRetryAt === 'string';
+    }, 60_000);
+    check('(أ) صيانة الإقلاع تتحول لحالة الفشل الحقيقية', settled, log.slice(0, 800));
 
     // ── liveness ──
     const hzRes = await fetch(`${base}/healthz`);
@@ -103,6 +113,14 @@ async function main(): Promise<void> {
     check('(أ) التشخيص يحمل الرمز', typeof health?.database?.failure?.code === 'string' && health.database.failure.code.length > 0, String(health?.database?.failure?.code));
     check('(أ) التشخيص يحمل المضيف بلا كلمة مرور', health?.database?.failure?.target?.host === '127.0.0.1', JSON.stringify(health?.database?.failure?.target));
     check('(أ) التشخيص يحمل عدد المحاولات', Number(health?.database?.failure?.connectAttempts) >= 1, String(health?.database?.failure?.connectAttempts));
+
+    // ── (هـ) المنفذ يُفتح قبل أي محاولة اتصال بالقاعدة ──
+    const connectDurationMs = Number(health?.database?.failure?.durationMs || 0);
+    check('(هـ) /healthz استجاب 200 قبل انتهاء محاولة الاتصال بالقاعدة', up && firstHealthzMs < connectDurationMs, `${firstHealthzMs}ms < ${connectDurationMs}ms`);
+    check('(هـ) المنفذ استجاب خلال ثوانٍ من الإقلاع', firstHealthzMs < 10_000, `${firstHealthzMs}ms`);
+    const listenIdx = log.indexOf('running on http://0.0.0.0:');
+    const bootIdx = log.indexOf('[boot] maintenance_mode');
+    check('(هـ) سجل: الاستماع سبق محاولة الاتصال', listenIdx >= 0 && bootIdx > listenIdx, `listen@${listenIdx} boot@${bootIdx}`);
 
     // ── status العامة للمالك ──
     const stRes = await fetch(`${base}/api/maintenance/status`);
