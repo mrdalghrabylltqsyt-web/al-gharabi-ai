@@ -158,7 +158,7 @@ function run(): void {
     check('driveApi provider', ind.provider === 'driveApi');
     check('measured basis (our calls only)', ind.basis === 'measured');
     check('units used', ind.usedBytes === 4200);
-    check('limit 400M', ind.limitBytes === 400_000_000);
+    check('limit 1M units/day', ind.limitBytes === 1_000_000);
     check('percent tiny', ind.usedPercent === 0, String(ind.usedPercent));
     check('note honest about partial scope', ind.note.includes('نداءاتنا وحدها'));
 
@@ -185,7 +185,7 @@ function run(): void {
     check('neon transfer 5 GiB', FREE_TIER_QUOTAS.neonMonthlyTransferBytes === 5 * 1024 * 1024 * 1024);
     check('neon compute 100 CU-h', FREE_TIER_QUOTAS.neonMonthlyComputeCuHours === 100);
     check('drive storage 15 GiB', FREE_TIER_QUOTAS.driveStorageBytes === 15 * 1024 * 1024 * 1024);
-    check('drive api 400M units/day', FREE_TIER_QUOTAS.driveApiDailyQuotaUnits === 400_000_000);
+    check('drive api 1M units/day (official Standard Tier)', FREE_TIER_QUOTAS.driveApiDailyQuotaUnits === 1_000_000);
     check('render 750 shared hours', FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours === 750);
     check('recovery allowance 60h documented', RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS === 60);
     check('dayKey + monthKey', dayKey('2026-10-13T09:00:00Z') === '2026-10-13' && monthKey('2026-10-13T09:00:00Z') === '2026-10');

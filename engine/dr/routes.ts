@@ -128,6 +128,11 @@ export interface DriveRoutesDeps {
    * يصطدم النظام بحدّ المزوّد عند الاقتراب منه. غيابها = لا تأجيل (سلوك سابق).
    */
   pressureDeferTick?: () => boolean;
+  /**
+   * حارس العمل غير الحرج (ميزانية Neon 90%+): يؤجّل دورة المطابقة الساعية
+   * (فحص اتساق، ليست نسخة) بينما تبقى النسخة الاحتياطية الحرجة تعمل حتى 95%.
+   */
+  nonCriticalDeferTick?: () => boolean;
 }
 
 /** هل التفويض جاهز فعلاً (اعتماد + رمز تجديد مشفّر)؟ بلا كشف قيم. */
@@ -1569,6 +1574,8 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     reconciliationTimer = setInterval(() => {
       // لا نبدأ دورة إن كانت هناك دورة جارية أو نسخة/مزامنة قيد التنفيذ.
       if (reconciliationRunning || backupRunning) return;
+      // 90%+ من ميزانية Neon: المطابقة الساعية عمل غير حرج — تُؤجَّل.
+      if (deps.nonCriticalDeferTick?.()) return;
       reconciliationInFlight = runReconciliationCycle('hourly').catch(() => { /* لا يُسقط العملية */ });
     }, RECONCILE_INTERVAL_MS);
     if (typeof (reconciliationTimer as any).unref === 'function') (reconciliationTimer as any).unref();
@@ -1688,9 +1695,10 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
   async function runAutoBackupCycle(trigger: string = 'scheduled'): Promise<any> {
     const startedMs = Date.now();
     const state = control().driveAutoBackup;
-    // حارس ضغط الاستهلاك يُؤجّل المجدول فقط، وبسقف 24 ساعة منذ آخر نسخة ناجحة؛
-    // وبعد الفشل تُعاد المحاولة بعد 30 دقيقة بدل 6 ساعات (decideAutoBackupRun).
-    const pressure = trigger === 'scheduled' && Boolean(deps.pressureDeferTick && deps.pressureDeferTick());
+    // حارس ضغط الاستهلاك يُؤجّل المجدول **وفحص الإقلاع** فقط، وبسقف 24 ساعة منذ
+    // آخر نسخة ناجحة؛ النسخة اليدوية للمالك لا تُؤجَّل أبداً. بعد الفشل تُعاد
+    // المحاولة بعد 30 دقيقة بدل 6 ساعات (decideAutoBackupRun).
+    const pressure = (trigger === 'scheduled' || trigger === 'boot') && Boolean(deps.pressureDeferTick && deps.pressureDeferTick());
     const tokenFingerprint = driveTokenFingerprint();
     const decision = decideAutoBackupRun({ state, nowMs: startedMs, intervalMs: autoBackupIntervalMs, trigger, pressureDefer: pressure, tokenFingerprint });
     if (!decision.run && decision.reason === 'not_due') {
