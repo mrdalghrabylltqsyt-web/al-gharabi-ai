@@ -19780,17 +19780,17 @@ async function finishBootAfterStateLoad(origin: "bootstrap" | "recovery"): Promi
   // الجهوزية تُعلن قبل مزامنة البصمة كي تُحفظ حالة التحكّم فعلاً عند أول إقلاع.
   storageReady = true;
   bootFailure = null;
+  // بعد تحميل الحالة: أي publishing انقطع يُعلَن unknown — لا نشر ثانٍ أعمى.
+  await reconcilePublishAttemptsOnStartup(origin);
+  reconcilePreviewTokenEpoch();
+  // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
+  hydrateAiLiveVerificationFromDurable();
   // B4 fail-closed: إن كان المفتاح مفعّلاً في اللقطة المحفوظة فقد أُوقف عند القراءة.
   // تُكتب حالة التحكّم مرة واحدة الآن (نفس نافذة الإقلاع) فلا يعود مفعّلاً بعد restart.
   if (jobAutomationDisarmedNeedsPersist) {
     jobAutomationDisarmedNeedsPersist = false;
     try { saveControlState(); } catch { /* يُعلن عبر حالة الحفظ العامة */ }
   }
-  // بعد تحميل الحالة: أي publishing انقطع يُعلَن unknown — لا نشر ثانٍ أعمى.
-  await reconcilePublishAttemptsOnStartup(origin);
-  reconcilePreviewTokenEpoch();
-  // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
-  hydrateAiLiveVerificationFromDurable();
 }
 
 /**
