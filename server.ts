@@ -125,6 +125,7 @@ import { inspectDriveAuthEnv, createRefreshTokenProvider } from "./tools/dr/driv
 import { DriveClient, createGaxiosTransport } from "./tools/dr/drive-client.mjs";
 import { settleWithTimeout, envTimeoutMs, DRIVE_PUBLIC_HOST_TIMEOUT_MS } from "./tools/dr/drive-timeouts.mjs";
 import { publishVideoPublicly } from "./engine/social/videoPublicHosting";
+import { guardedFetch } from "./engine/social/urlSafety";
 import { resolveProductLink, hasGenderedOpener } from "./engine/social/replyQuality";
 import { classifyHttpError, shouldExposeErrorMessage, safeErrorMessage, redactSecretsFromText } from "./engine/runtime/errorSafety";
 import { enforceRateWindowCap, RATE_WINDOW_TTL_MS } from "./engine/runtime/rateWindow";
@@ -14030,7 +14031,13 @@ async function resolveYouTubeBytes(body: any): Promise<{ ok: boolean; videoBase6
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), YOUTUBE_UNIFIED_DOWNLOAD_TIMEOUT_MS);
   try {
-    const resp = await fetch(url, { method: "GET", redirect: "follow", signal: controller.signal });
+    // SSRF: لا `fetch` مباشر على رابط المستخدم. كل وجهة (بما فيها تحويلات 3xx)
+    // تُفحص أولاً فلا يُقرأ 169.254.169.254 أو شبكة Render الداخلية ثم تُرفع بايتاتها.
+    const fetched = await guardedFetch(url, { signal: controller.signal, maxRedirects: 3 });
+    if (!fetched.ok || !fetched.response) {
+      return { ok: false, mediaRef, mimeType, error: `رابط الفيديو مرفوض: ${fetched.reason || 'رابط غير صالح.'}`, code: fetched.code === 'ADDRESS_BLOCKED' || fetched.code === 'HOST_BLOCKED' ? 'MEDIA_URL_BLOCKED' : 'MEDIA_URL_INVALID' };
+    }
+    const resp = fetched.response;
     if (!resp.ok) return { ok: false, mediaRef, mimeType, error: `تعذّر تنزيل الفيديو من الرابط العام (HTTP ${resp.status}).`, code: "MEDIA_DOWNLOAD_FAILED" };
     const len = Number(resp.headers.get("content-length") || 0);
     if (Number.isFinite(len) && len > YOUTUBE_UNIFIED_DOWNLOAD_MAX_BYTES) {
