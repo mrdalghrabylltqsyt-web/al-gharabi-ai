@@ -751,6 +751,7 @@ import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publi
 import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
 import { detectIncidents, decideNext, trackIncidents, closeRecovered, closureReportAr, addReport, withTimeout, emptyEngineerState, normalizeEngineerState, incidentsFromPatrol, incidentsFromDefects, ENGINEER_POLICY, type EngineerState, type EngineerSnapshot, type Incident, type ReportStep, type EngineerReport } from "./engine/ops/siteEngineer";
+import { fetchPublicUrl } from "./engine/ops/urlGuard";
 import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, slopePerHour, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
@@ -14027,29 +14028,23 @@ async function resolveYouTubeBytes(body: any): Promise<{ ok: boolean; videoBase6
   const url = typeof body?.videoUrl === "string" ? body.videoUrl.trim() : "";
   if (!url) return { ok: false, mediaRef, mimeType, error: "نشر YouTube يحتاج بايتات الفيديو (mediaRef أو videoBase64 أو رابط فيديو عام).", code: "MEDIA_REQUIRED" };
   if (!/^https?:\/\//i.test(url)) return { ok: false, mediaRef, mimeType, error: "رابط الفيديو غير صالح (يلزم http/https عام).", code: "MEDIA_URL_INVALID" };
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), YOUTUBE_UNIFIED_DOWNLOAD_TIMEOUT_MS);
-  try {
-    const resp = await fetch(url, { method: "GET", redirect: "follow", signal: controller.signal });
-    if (!resp.ok) return { ok: false, mediaRef, mimeType, error: `تعذّر تنزيل الفيديو من الرابط العام (HTTP ${resp.status}).`, code: "MEDIA_DOWNLOAD_FAILED" };
-    const len = Number(resp.headers.get("content-length") || 0);
-    if (Number.isFinite(len) && len > YOUTUBE_UNIFIED_DOWNLOAD_MAX_BYTES) {
-      return { ok: false, mediaRef, mimeType, error: `ملف الفيديو يتجاوز الحد المسموح للرفع عبر الرابط (${Math.round(len / 1e6)}MB).`, code: "MEDIA_TOO_LARGE" };
+  // SSRF: كل طلب وكل إعادة توجيه تُفحص (مضيف عام فقط، بلا عناوين داخلية).
+  const fetched = await fetchPublicUrl(url, { timeoutMs: YOUTUBE_UNIFIED_DOWNLOAD_TIMEOUT_MS, maxBytes: YOUTUBE_UNIFIED_DOWNLOAD_MAX_BYTES });
+  if (!fetched.ok) {
+    if (fetched.code === "URL_BLOCKED" || fetched.code === "REDIRECT_BLOCKED") {
+      return { ok: false, mediaRef, mimeType, error: `رابط الفيديو غير آمن (${String(fetched.reason || "عنوان داخلي")}).`, code: "MEDIA_URL_INVALID" };
     }
-    const buf = Buffer.from(await resp.arrayBuffer());
-    if (!buf.length) return { ok: false, mediaRef, mimeType, error: "الرابط العام أعاد ملفاً فارغاً.", code: "MEDIA_DOWNLOAD_FAILED" };
-    if (buf.length > YOUTUBE_UNIFIED_DOWNLOAD_MAX_BYTES) {
-      return { ok: false, mediaRef, mimeType, error: `ملف الفيديو يتجاوز الحد المسموح للرفع عبر الرابط (${Math.round(buf.length / 1e6)}MB).`, code: "MEDIA_TOO_LARGE" };
+    if (fetched.code === "TOO_LARGE") {
+      return { ok: false, mediaRef, mimeType, error: "ملف الفيديو يتجاوز الحد المسموح للرفع عبر الرابط.", code: "MEDIA_TOO_LARGE" };
     }
-    const ct = String(resp.headers.get("content-type") || "");
-    const resolvedMime = /^video\//i.test(ct) ? ct.split(";")[0] : mimeType;
-    return { ok: true, videoBase64: buf.toString("base64"), mediaRef, mimeType: resolvedMime };
-  } catch (e: any) {
-    const aborted = e?.name === "AbortError" || e?.code === "ABORT_ERR";
-    return { ok: false, mediaRef, mimeType, error: aborted ? "انتهت مهلة تنزيل الفيديو من الرابط العام (لا يُختلق فيديو)." : `تعذّر تنزيل الفيديو من الرابط العام: ${String(e?.message || e).slice(0, 150)}`, code: "MEDIA_DOWNLOAD_FAILED" };
-  } finally {
-    clearTimeout(timer);
+    if (fetched.code === "TIMEOUT") return { ok: false, mediaRef, mimeType, error: "انتهت مهلة تنزيل الفيديو من الرابط العام (لا يُختلق فيديو).", code: "MEDIA_DOWNLOAD_FAILED" };
+    return { ok: false, mediaRef, mimeType, error: `تعذّر تنزيل الفيديو من الرابط العام (${String(fetched.reason || "fetch_failed")}).`, code: "MEDIA_DOWNLOAD_FAILED" };
   }
+  const buf = fetched.body || Buffer.alloc(0);
+  if (!buf.length) return { ok: false, mediaRef, mimeType, error: "الرابط العام أعاد ملفاً فارغاً.", code: "MEDIA_DOWNLOAD_FAILED" };
+  const ct = String(fetched.contentType || "");
+  const resolvedMime = /^video\//i.test(ct) ? ct.split(";")[0] : mimeType;
+  return { ok: true, videoBase64: buf.toString("base64"), mediaRef, mimeType: resolvedMime };
 }
 
 async function executePlatformPublishInner(platform: string, body: any, actor: string): Promise<{ status: number; body: any }> {
