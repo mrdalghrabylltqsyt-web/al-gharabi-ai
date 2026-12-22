@@ -106,6 +106,31 @@ export class PeriodicFlushScheduler {
     return { flushed: list.length };
   }
 
+  /**
+   * يُفرّغ كل المصارف **وينتظر انتهاءها** بمهلة لكل مصرف. للإغلاق: `flushNow`
+   * لا ينتظر، فقد تُغلق قاعدة البيانات قبل أن تكتمل كتابة مصرف جارية.
+   */
+  async flushAll(_reason = 'manual', timeoutMs = 5_000): Promise<{ flushed: number; failed: string[] }> {
+    this.flushes += 1;
+    this.lastFlushAt = this.now();
+    const list = [...this.sinks.values()];
+    const failed: string[] = [];
+    await Promise.all(list.map(async (s) => {
+      let timer: any = null;
+      let timedOut = false;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => s.flush()),
+          new Promise<void>((resolve) => { timer = setTimeout(() => { timedOut = true; resolve(); }, Math.max(100, timeoutMs)); }),
+        ]);
+        if (timedOut) failed.push(s.id);
+      } catch { failed.push(s.id); }
+      finally { if (timer) clearTimeout(timer); }
+    }));
+    this.dirty.clear();
+    return { flushed: list.length, failed };
+  }
+
   stats(): PeriodicFlushStats {
     return {
       intervalMs: this.intervalMs,

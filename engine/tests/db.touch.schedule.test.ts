@@ -149,7 +149,7 @@ group('5) الخادم موصول فعلاً (حراسة ضد التراجع)');
   check('★ recordYouTubeQuota يحفظ فوراً عند العتبة/الاستنفاد', /thresholdJustReached \|\| exhaustedJustReached\) flushYouTubeQuotaNow\(\)/.test(srv));
   check('★ تبدّل اليوم يحفظ فوراً', /youtubeQuotaAlertSent = false;\s*\n\s*flushYouTubeQuotaNow\(\);/.test(srv));
   check('★ الإغلاق يحفظ الحصة فوراً', /function markCleanShutdown\(\)[\s\S]{0,400}writeYouTubeQuotaNow\(\)/.test(srv));
-  check('★ flush المركزي يُفرَّغ ويُوقف عند الإغلاق', srv.includes("periodicFlushScheduler.flushNow('shutdown')") && srv.includes('periodicFlushScheduler.stop()'));
+  check('★ flush المركزي يُفرَّغ (بانتظار) ويُوقف عند الإغلاق', /await periodicFlushScheduler\.flushAll\('shutdown'/.test(srv) && srv.includes('periodicFlushScheduler.stop()'));
   // إصلاح إبطال مضاعف watch: getRemainingMs الثلاثة تضرب في مضاعف الاستقبال.
   check('★ مضاعف watch يعمل الآن في getRemainingMs (YouTube)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = watcherCadenceMs\(\) \* usagePressureIngestIntervalMultiplier/.test(srv));
   check('★ مضاعف watch يعمل الآن في getRemainingMs (Meta)', /getRemainingMs: \(\) => \{\s*\n\s*const cadence = metaPollingCadenceMs\(\) \* usagePressureIngestIntervalMultiplier/.test(srv));
