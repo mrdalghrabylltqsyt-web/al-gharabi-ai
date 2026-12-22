@@ -758,6 +758,7 @@ import { edgeTargets, judgeEdge, edgeRound, edgeFailureLine, edgeRemedy, EDGE_PO
 import { judgePlans, judgeStorage, bytesGrowthPerDay, PLAN_LABELS, type PlanQuota, type StorageSizeReport } from "./engine/ops/resourceWatch";
 import { judgePace, pacedAllows, paceAllowedPercent, catchUpInMs, type PacePeriod } from "./engine/ops/quotaPacing";
 import { PeriodicFlushScheduler, FLUSH_INTERVAL_MS as PERIODIC_FLUSH_INTERVAL_MS } from "./engine/ops/periodicFlush";
+import { FixedWindowRateLimiter, createRateLimitMiddleware } from "./engine/ops/requestRateLimit";
 import { PendingFlushQueue } from "./engine/ops/pendingFlush";
 import tls from "tls";
 import { recordFailure, sweepLedger, markDefect, openDefects, ledgerSummary, normalizeLedger, emptyLedger, defectLogLine, repairPlanFor, backupSpeedVerdict, recordRepair, recentlyRepaired, countsAsRegression, isDeployOverlapCrash, normalizeRoute, LEDGER_POLICY, type DefectLedger, type FailureEvent, type RepairPlan } from "./engine/ops/defectLedger";
@@ -1205,6 +1206,7 @@ app.use((req, res, next) => {
   let id: ClientIdentity;
   try { id = requestIdentity(req); } catch { return next(); }
   sentinelSight[id.internal ? "internal" : id.viaProxy ? "proxied" : "direct"] += 1;
+  (req as any).__clientIdentity = id;
   if (!id.internal && req.headers["user-agent"] !== EDGE_PROBE_UA) lastExternalTrafficAt = Date.now();
   if (id.internal) return next(); // فحوص المهندس الداخلية وفحص صحة المنصة
   if (req.path !== "/api/health" && securitySentinel.isBlocked(id, Date.now())) {
@@ -1223,6 +1225,13 @@ app.use((req, res, next) => {
   next();
 });
 
+// حدّ طلبات عام (SEC-05): لا سقف على أي مسار عام قبل هذا. webhook المزوّدين و/healthz
+// معفيان دائماً، والمصادر الداخلية معفاة — فلا تُحجب خدمة الزبائن ولا فحص المنصة.
+const globalRateLimiter = new FixedWindowRateLimiter();
+app.use(createRateLimitMiddleware({
+  limiter: globalRateLimiter,
+  identify: (req) => (req as any).__clientIdentity || requestIdentity(req),
+}));
 // SEC-01 (جذر السبب): مجلد dist/dr-source يحوي حزمة المصدر الكاملة، والـ
 // `esbuild --sourcemap` يُنتج dist/server.cjs.map الذي يحمل `sourcesContent`
 // (الكود المصدري الأصلي كاملاً)، و`express.static(dist)` كان يخدم الاثنين علناً.
