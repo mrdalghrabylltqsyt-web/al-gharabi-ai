@@ -1,9 +1,9 @@
 /**
  * منطق الإقلاع الآمن: تشخيص منقّى، حارس حالة، تراجع أسّي، بوابة صيانة،
- * ومتحكّم استعادة لا ينتقل إلا بعد نجاح القراءة وسلامة الحالة.
  * لا شبكة ولا قاعدة — كل الاعتماديات مُحقَنة.
  */
 
+import { readFileSync } from "node:fs";
 import { SafeBootRecovery, bootFailureReport, describeDatabaseTarget, isMaintenanceAllowedRequest, nextRetryDelayMs, validateStateSnapshotForBoot, type BootFailureReport } from '../storage/bootRecovery';
 
 let passed = 0;
@@ -51,6 +51,15 @@ const SECRET_URL = ['postgres', 'ql://', 'gharabi_user', ':', 'SuperSecretPassw0
   check('users غير مصفوفة => تالف', validateStateSnapshotForBoot({ users: {} }).ok === false);
   check('platformConnections غير مصفوفة => تالف', validateStateSnapshotForBoot({ platformConnections: 'x' }).ok === false);
   check('لقطة سليمة تُقبل', validateStateSnapshotForBoot({ users: [], workspace: { products: [] }, platformConnections: [] }).ok === true);
+  // قاعدة فيها مفاتيح أخرى بلا مفتاح الحالة = ليست جديدة (حذف/رابط خاطئ).
+  check('غياب الحالة مع وجود مفاتيح أخرى => مرفوض', validateStateSnapshotForBoot(null, { otherStatePresent: true }).ok === false);
+  check('سبب الرفض state_missing_partial', validateStateSnapshotForBoot(null, { otherStatePresent: true }).reason === 'state_missing_partial');
+  check('أول إقلاع بلا أي مفتاح يبقى مسموحاً', validateStateSnapshotForBoot(null, { otherStatePresent: false }).ok === true);
+  {
+    const src = readFileSync(new URL('../../server.ts', import.meta.url), 'utf8');
+    const fn = src.slice(src.indexOf('async function loadPostgresState'), src.indexOf('async function finishBootAfterStateLoad'));
+    check('الإقلاع يفحص وجود مفاتيح أخرى قبل قبول حالة غائبة', /otherStatePresent/.test(fn) && /validateStateSnapshotForBoot\(snapshot, \{ requireExisting: options\.requireExisting, otherStatePresent \}\)/.test(fn));
+  }
 }
 
 // ── 4) التراجع الأسّي بسقف ──
