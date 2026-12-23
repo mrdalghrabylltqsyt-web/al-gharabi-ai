@@ -1,8 +1,8 @@
 export type AgentResponse =
   | { kind: 'task'; task: any }
-  | { kind: 'report'; report: any; source: string; toolsExecutedForReport: number }
-  | { kind: 'tasks'; tasks: any[]; source: string }
-  | { kind: 'status'; status: any; source: string };
+  | { kind: 'report'; task?: never; report: any; source: string; toolsExecutedForReport: number }
+  | { kind: 'tasks'; task?: never; tasks: any[]; source: string }
+  | { kind: 'status'; task?: never; status: any; source: string };
 
 export function classifyAgentResponse(response: any): AgentResponse {
   if (!response || response.success !== true) throw new Error('لم يؤكد الخادم نجاح الطلب.');
