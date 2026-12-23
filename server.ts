@@ -752,6 +752,7 @@ import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publi
 import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
 import { detectIncidents, decideNext, trackIncidents, closeRecovered, closureReportAr, addReport, withTimeout, emptyEngineerState, normalizeEngineerState, incidentsFromPatrol, incidentsFromDefects, ENGINEER_POLICY, type EngineerState, type EngineerSnapshot, type Incident, type ReportStep, type EngineerReport } from "./engine/ops/siteEngineer";
+import { engineerSafetyGate, recordEngineerSafetyOutcome, buildOwnerProposal, addOwnerProposal, summarizeEngineerSafety, detectErrorSpike } from "./engine/ops/engineerSelfHeal";
 import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, slopePerHour, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
@@ -837,6 +838,9 @@ let defectPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let defectIntakeBusy = false;
 const defectNotifyTimes: number[] = [];
 const defectTimes = new Map<string, number[]>();
+// معدل الأخطاء الكلي: نافذة دقيقة + خط أساس من الساعة السابقة (لكشف الارتفاع المفاجئ العام).
+const defectEventTimes: number[] = [];
+let errorSpikeNotifiedAt = 0;
 const defectSpikeNotified = new Map<string, number>();
 function defectIntake(ev: FailureEvent): void {
   if (defectIntakeBusy) return; // سطر يكتبه السجل نفسه لا يُعاد تسجيله
@@ -845,6 +849,16 @@ function defectIntake(ev: FailureEvent): void {
     const nowMs = Date.now();
     const r = recordFailure(defectLedger, ev, { nowMs, version: DEFECT_VERSION });
     if (!r) return;
+    // ارتفاع عام في الأخطاء (لا عطل واحد): يُنذر المالك مرة كل ساعة على الأكثر.
+    defectEventTimes.push(nowMs);
+    while (defectEventTimes.length && nowMs - defectEventTimes[0] > 3_600_000) defectEventTimes.shift();
+    const lastMinute = defectEventTimes.filter((t) => nowMs - t <= 60_000).length;
+    const baseline = Math.max(1, Math.round(defectEventTimes.filter((t) => nowMs - t > 60_000).length / 59));
+    const spike = detectErrorSpike({ errorsLastMinute: lastMinute, baselinePerMinute: baseline });
+    if (spike.spike && nowMs - errorSpikeNotifiedAt > 3_600_000) {
+      errorSpikeNotifiedAt = nowMs;
+      setTimeout(() => { try { pushNotification("owner", "engineer_error_spike", "ارتفاع مفاجئ في الأخطاء", spike.detail.slice(0, 300), spike.severity === "critical" ? "critical" : "warning", "live_room"); } catch { /* */ } }, 0).unref?.();
+    }
     // عطل يتصاعد (5 مرات في 10 دقائق): ليس حادثة عابرة — يُرفع حرجاً ويُنذر المالك مرة كل ساعة.
     const times = (defectTimes.get(r.group.fp) || []).filter((t) => nowMs - t <= PROACTIVE_POLICY.spikeWindowMs);
     times.push(nowMs); defectTimes.set(r.group.fp, times);
@@ -16678,6 +16692,40 @@ async function engineerRepair(inc: Incident): Promise<void> {
   const t0 = Date.now();
   const cycle = engineerCycleFor(inc, repairDescriptorFor(inc));
   const mem = engineerMem(inc.key);
+  // ضوابط المرحلة 2: القائمة البيضاء أولاً، ثم مفتاح الإيقاف/القاطع/السقوف. لا خطوة
+  // إصلاح تُنفَّذ قبل هذه البوابة — وما يحتاج المالك يبقى اقتراحاً صريحاً.
+  const safety = engineerSafetyGate(engineerState.safety, {
+    action: cycle.action,
+    incidentKey: inc.key,
+    heavy: inc.heavy,
+    pressureCritical: (() => { try { return Boolean(currentUsagePressure().deferNonCritical); } catch { return false; } })(),
+    nowMs: t0,
+  });
+  if (!safety.allow) {
+    const gateSteps: ReportStep[] = [{ at: new Date().toISOString(), label: "بوابة ضوابط الإصلاح", ok: false, detail: safety.reason }];
+    if (safety.mode === "propose") {
+      const added = addOwnerProposal(engineerState.safety, buildOwnerProposal({
+        action: cycle.action, title: inc.title, detail: cycle.actionDetail || safety.reason, evidence: inc.evidence, nowMs: t0, id: workspaceId("proposal"),
+      }));
+      if (added) pushNotification("owner", "engineer_proposal", `اقتراح بانتظار موافقتك: ${inc.title}`, `${cycle.actionDetail || safety.reason}. لا يُنفَّذ أي إجراء من هذا النوع آلياً.`.slice(0, 300), "warning", "live_room", `engineer_proposal:${inc.key}`);
+      engineerEscalate(inc, gateSteps, safety.reason, t0, cycle);
+      persistEngineerState();
+      return;
+    }
+    if (safety.mode === "deny") {
+      engineerEscalate(inc, gateSteps, safety.reason, t0, cycle);
+      persistEngineerState();
+      return;
+    }
+    // مفتاح إيقاف/قاطع/سقف: لا محاولة الآن، ويُعلن السبب (بلا حلقة).
+    addReport(engineerState, engineerReport(inc, {
+      status: "retrying", steps: gateSteps, verification: safety.reason,
+      summary: `لن أتحرك في «${inc.title}»: ${safety.reason}`, startedMs: t0, nextAction: safety.reason,
+      rootCause: cycle.rootCause.summary, action: cycle.actionDetail, verificationResult: safety.reason,
+    }));
+    persistEngineerState();
+    return;
+  }
   const gate = canAttempt(cycle, t0);
   if (!gate.ok) {
     // لا محاولة جديدة: بيد المالك/الكود أو انتهى السقف/التباعد. يُصعَّد أو يُنتظر بصراحة.
@@ -16748,6 +16796,8 @@ async function engineerRepair(inc: Incident): Promise<void> {
     }));
     liveEvent({ module: inc.module as any, level: "warn", title: `⏳ المهندس سيعيد المحاولة: ${inc.title}`, text: `بعد ${waitMin} د — ${v.detail}`.slice(0, 150) });
   }
+  recordEngineerSafetyOutcome(engineerState.safety, { ok: v.ok, action: cycle.action, incidentKey: inc.key, nowMs: Date.now() });
+  persistEngineerState();
 }
 
 /** ما يحتاج المالك لحادثة ليست من سجل الأعطال (نسخة/تخزين/منصة). */
@@ -17494,6 +17544,7 @@ function engineerView(full = true) {
     reports: engineerState.reports.slice(0, 15),
     stats: { checks: engineerState.checks, lastCheckAt: engineerState.lastCheckAt, resolved24h: day.filter((r) => r.status === "resolved").length, escalated24h: day.filter((r) => r.status === "escalated").length, actionsLastHour: engineerState.actions.filter((t) => nowMs - t < 3600000).length },
     policy: { maxAttempts: ENGINEER_POLICY.maxAttempts, maxActionsPerHour: ENGINEER_POLICY.maxActionsPerHour, cooldownHours: ENGINEER_POLICY.cooldownAfterEscalateMs / 3600000 },
+    safety: (() => { try { return summarizeEngineerSafety(engineerState.safety, nowMs); } catch { return null; } })(),
     patrol: (() => { try { return patrolView(full); } catch { return null; } })(),
     // الأعطال الحقيقية المرصودة (500/استثناء/انهيار شاشة/رفض مزوّد/بطء) — هي ما يهم فعلاً.
     defects: (() => { try { return { summary: ledgerSummary(defectLedger), open: openDefects(defectLedger).slice(0, full ? 40 : 12), repaired: recentlyRepaired(defectLedger, Date.now()).slice(0, 10), closed: engineerClosures(Date.now()).slice(0, 25), version: DEFECT_VERSION }; } catch { return null; } })(),
@@ -18073,9 +18124,25 @@ app.post("/api/engineer/check", requireOwner, async (req, res) => {
 app.post("/api/engineer/toggle", requireOwner, (req, res) => {
   const enabled = req.body?.enabled === true;
   engineerState.enabled = enabled;
+  // مفتاح الإيقاف واحد: إيقاف المهندس يوقف كل إجراء تلقائي حتى لو بقي علم داخلي.
+  engineerState.safety.killSwitch = !enabled;
   audit(((req as any).user as ServerUser)?.id || "owner", "engineer_toggled", enabled ? "on" : "off");
   persistEngineerState();
   res.json({ success: true, engineer: engineerView() });
+});
+
+// اقتراحات بيد المالك: لا تُنفَّذ آلياً أبداً؛ قرار المالك يُسجَّل ويُزال من القائمة.
+app.post("/api/engineer/proposals/:id/decision", requireOwner, (req, res) => {
+  const decision = String(req.body?.decision || "");
+  if (!["approved", "rejected"].includes(decision)) return res.status(400).json({ success: false, error: "القرار يجب أن يكون approved أو rejected." });
+  const id = String(req.params.id || "").slice(0, 60);
+  const proposal = engineerState.safety.proposals.find((p) => p.id === id);
+  if (!proposal) return res.status(404).json({ success: false, error: "الاقتراح غير موجود." });
+  engineerState.safety.proposals = engineerState.safety.proposals.filter((p) => p.id !== id);
+  audit(((req as any).user as ServerUser)?.id || "owner", "engineer_proposal_decision", `${id}:${decision}`);
+  persistEngineerState();
+  // الموافقة تعني «نفّذها أنت» — لا تعني أن المهندس ينفّذ إجراءً خارج القائمة البيضاء.
+  res.json({ success: true, decision, proposal, executed: false, note: "قرارك مسجّل؛ الإجراء خارج القائمة البيضاء ولا ينفّذه المهندس آلياً." });
 });
 
 app.get("/api/workspace/snapshot", authenticateToken, (req, res) => {
