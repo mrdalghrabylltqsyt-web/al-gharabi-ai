@@ -3,16 +3,54 @@ import { useApp } from '../../context/AppContext';
 import { apiService } from '../../services/api';
 import { Bot, Play, RefreshCw, Wrench, History, Loader2, ShieldCheck } from 'lucide-react';
 import { classifyAgentResponse, type AgentResponse } from './agentResponse';
+import { fmtDateTime } from '../../utils/displayTime';
 
-type AgentTask = { id: string; task: string; status: string; verified?: boolean; error?: string | null; createdAt?: string; plan?: { summary?: string; steps?: Array<{ toolId: string; label: string }> } | null; journal?: Array<{ label: string; summary: string; ok: boolean; error?: string; toolId?: string }>; result?: { summary?: string; data?: Array<{ toolId: string; summary: string; output?: unknown }> } | null };
+type AgentResultItem = { toolId: string; ok: boolean; summary: string; output?: any };
+type AgentTask = { id: string; task: string; status: string; verified?: boolean; error?: string | null; createdAt?: string; plan?: { summary?: string; steps?: Array<{ toolId: string; label: string }> } | null; journal?: Array<{ label: string; summary: string; ok: boolean; error?: string; toolId?: string }>; result?: { summary?: string; data?: AgentResultItem[] } | null };
 const suggestions = ['حلل نتائج آخر مهمة ولا تشغل أي أداة', 'اعرض المهام المعلقة فقط', 'افحص حالة النظام', 'ما حالة المنصات وما ينقص للربط؟'];
+
+/** Render evidence from stored tool outputs only; never infer delivery from a suggested reply. */
+function CommentAnalysisPanel({ data }: { data: AgentResultItem[] }) {
+  const commentsItem = data.find(d => d.toolId === 'youtube_comments' && d.ok && d.output);
+  const aiItem = data.find(d => d.toolId === 'ai_draft' && d.ok && d.output);
+  const replyItem = data.find(d => d.toolId === 'youtube_reply');
+  const verifyItem = data.find(d => d.toolId === 'youtube_reply_verify');
+  if (!commentsItem && !(aiItem && aiItem.output?.kind === 'comment_analysis') && !replyItem) return null;
+  const latest = commentsItem?.output?.latestComment || null;
+  const comments: any[] = Array.isArray(commentsItem?.output?.comments) ? commentsItem.output.comments : [];
+  const analyzed: any[] = Array.isArray(aiItem?.output?.analyzed) ? aiItem.output.analyzed : [];
+  const latestAnalysis = aiItem?.output?.latestAnalysis || analyzed[0] || null;
+  const videos: any[] = data.find(d => d.toolId === 'youtube_videos' && d.ok && d.output)?.output?.videos || [];
+  const videoId = latest?.videoId ?? latestAnalysis?.videoId ?? null;
+  const videoTitle = videoId ? videos.find(v => v?.videoId === videoId)?.title : null;
+  const typeAr = latestAnalysis?.typeAr ?? latestAnalysis?.type ?? null;
+  const sentimentAr = latestAnalysis?.sentimentAr ?? latestAnalysis?.sentiment ?? null;
+  const reply = latestAnalysis?.iraqiSuggestedReply ?? null;
+  const externalReplyId = replyItem?.ok ? replyItem.output?.externalReplyId : null;
+  const deliveredReal = Boolean(replyItem?.ok && replyItem.output?.delivered === true && externalReplyId);
+  const verifiedReal = Boolean(verifyItem?.ok && verifyItem.output?.verified === true);
+  const replyBlocked = Boolean(replyItem && !replyItem.ok);
+  return <section className="mt-3 rounded-xl border border-emerald-900/40 bg-slate-950/60 p-3 space-y-2 text-xs text-slate-300">
+    <h4 className="font-bold text-emerald-300">تحليل أحدث تعليق (بيانات حقيقية من المصدر)</h4>
+    <p>نص التعليق: {latest?.text ?? latestAnalysis?.text ?? 'غير متاح'}</p>
+    {videoTitle && <p>الفيديو: {videoTitle}</p>}
+    {latest?.authorName && <p>الكاتب: {latest.authorName}</p>}
+    {latest?.publishedAt && <p>التاريخ: {fmtDateTime(latest.publishedAt)}</p>}
+    {typeAr && <p>النوع: {typeAr}</p>}
+    {sentimentAr && <p>المشاعر: {sentimentAr}</p>}
+    {deliveredReal ? <p className="text-emerald-300">الرد مُسلَّم فعلياً {verifiedReal ? 'ومُتحقَّق' : '(لم يُتحقق بعد)'}</p> : <p className="text-amber-300">{replyBlocked ? 'حُجب الإرسال' : 'لم يُرسل'}</p>}
+    {reply && <p>الرد {deliveredReal ? 'المُرسل' : 'المقترح'} باللهجة العراقية: {reply}</p>}
+    {externalReplyId && <p>معرّف الرد من YouTube: {externalReplyId}</p>}
+    {comments.length > 1 && <p>تعليقات تم تحليلها: {analyzed.length || comments.length}</p>}
+  </section>;
+}
 function TaskCard({ task, replay, busy }: { key?: React.Key; task: AgentTask; replay: (id: string) => void; busy: boolean }) {
   return <article className="rounded-2xl glass p-4 space-y-2 text-xs text-slate-200">
     <div className="flex justify-between gap-3"><h3 className="text-sm font-bold text-white">{task.task}</h3><span className="text-purple-300">{task.status}</span></div>
     {task.verified && <span className="inline-flex items-center gap-1 text-emerald-300"><ShieldCheck className="w-3 h-3" /> موثقة</span>}
     {task.plan && <div className="rounded-lg bg-slate-950/60 p-2"><p>{task.plan.summary}</p>{task.plan.steps?.map((step, i) => <p key={i}>{step.label} ({step.toolId})</p>)}</div>}
     {task.journal?.map((entry, i) => <div key={i} className="rounded-lg border border-slate-700 p-2"><b>{entry.label}: {entry.ok ? 'نجحت' : 'فشلت'}</b><p>{entry.summary}</p>{entry.error && <p className="text-rose-300">{entry.error}</p>}</div>)}
-    {task.result && <div className="rounded-lg bg-slate-950/60 p-2"><p className="text-emerald-300">النتيجة: {task.result.summary}</p>{task.result.data?.map((item, i) => <div key={i}><p>{item.toolId}: {item.summary}</p>{item.output != null && <pre className="whitespace-pre-wrap break-words text-slate-400">{JSON.stringify(item.output, null, 2)}</pre>}</div>)}</div>}
+    {task.result && <div className="rounded-lg bg-slate-950/60 p-2"><p className="text-emerald-300">النتيجة: {task.result.summary}</p>{task.result.data?.map((item, i) => <div key={i}><p>{item.toolId}: {item.summary}</p>{item.output != null && <pre className="whitespace-pre-wrap break-words text-slate-400">{JSON.stringify(item.output, null, 2)}</pre>}</div>)}<CommentAnalysisPanel data={Array.isArray(task.result.data) ? task.result.data : []} /></div>}
     {task.error && <p className="text-rose-300">{task.error}</p>}
     <button type="button" disabled={busy} onClick={() => replay(task.id)} className="rounded-lg bg-slate-800 px-3 py-2 disabled:opacity-50">إعادة التشغيل (تخضع للتفويض)</button>
   </article>;
@@ -50,8 +88,8 @@ export const CentralAgentConsole: React.FC = () => {
     const query = (text ?? taskText).trim(); if (!query || submitting) return;
     setSubmitting(true);
     try {
-      const raw = await apiService.agentCreateTask(query, { idempotencyKey: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` });
-      const response = classifyAgentResponse(raw);
+      const res = await apiService.agentCreateTask(query, { idempotencyKey: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` });
+      const response = classifyAgentResponse(res);
       setTaskText('');
       if (response.kind === 'task') {
         const created: AgentTask = response.task; setReadOnly(null); setCurrent(created);
@@ -89,7 +127,7 @@ export const CentralAgentConsole: React.FC = () => {
     </section>
     {readOnly && <ReadOnlyPanel response={readOnly} />}
     {current && <section className="space-y-2"><h3 className="text-sm font-bold text-white">أحدث مهمة</h3><TaskCard task={current} replay={replay} busy={replayingId === current.id} /></section>}
-    <section className="space-y-2"><h3 className="flex items-center gap-2 text-sm font-bold text-white"><History className="w-4 h-4" /> سجل المهام</h3>{tasks.length === 0 && <p className="text-xs text-slate-400">لا توجد مهام محفوظة.</p>}{tasks.map(t => <TaskCard key={t.id} task={t} replay={replay} busy={replayingId === t.id} />)}</section>
+    <section className="space-y-2"><h3 className="flex items-center gap-2 text-sm font-bold text-white"><History className="w-4 h-4" /> سجل المهام السابقة</h3>{tasks.length === 0 && <p className="text-xs text-slate-400">لا توجد مهام محفوظة.</p>}{tasks.map(t => <TaskCard key={t.id} task={t} replay={replay} busy={replayingId === t.id} />)}</section>
     <section className="rounded-2xl glass p-4"><h3 className="flex items-center gap-2 text-sm font-bold text-white"><Wrench className="w-4 h-4" /> الأدوات ({tools.length})</h3><div className="grid gap-2 md:grid-cols-2 mt-3">{tools.map(t => <div key={t.id} className="rounded-lg bg-slate-950/60 p-3 text-xs text-slate-300"><b>{t.name} ({t.permission})</b><p>{t.description}</p></div>)}</div></section>
   </div>;
 };
