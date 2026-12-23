@@ -1,0 +1,26 @@
+name: agent-response-ui
+on:
+  pull_request:
+    paths:
+      - 'src/components/agent/**'
+      - 'engine/tests/agent.response-ui.test.ts'
+      - '.github/workflows/agent-response-ui.yml'
+  push:
+    paths:
+      - 'src/components/agent/**'
+      - 'engine/tests/agent.response-ui.test.ts'
+      - '.github/workflows/agent-response-ui.yml'
+permissions:
+  contents: read
+jobs:
+  agent-response-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx engine/tests/agent.response-ui.test.ts
+      - run: npm run lint
