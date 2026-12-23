@@ -1,8 +1,4 @@
-/**
- * Agent tool permissions. Role access is necessary but never sufficient for
- * sensitive or external side effects. The orchestrator enforces an additional
- * explicit approval/delegation gate before invoking these tools.
- */
+/** Agent tool permissions. Sensitive actions require a separate owner-confirmed route. */
 export type ToolPermission = 'READ' | 'WRITE' | 'EXECUTE' | 'EXTERNAL_ACTION' | 'SENSITIVE';
 export type AgentOperator = 'staff' | 'owner' | 'system';
 export interface PermissionDecision {
@@ -12,10 +8,18 @@ export interface PermissionDecision {
 }
 const OPERATOR_PERMISSIONS: Record<AgentOperator, ReadonlyArray<ToolPermission>> = {
   staff: ['READ', 'EXECUTE'],
-  owner: ['READ', 'WRITE', 'EXECUTE', 'EXTERNAL_ACTION', 'SENSITIVE'],
+  owner: ['READ', 'WRITE', 'EXECUTE', 'EXTERNAL_ACTION'],
   system: ['READ', 'WRITE', 'EXECUTE'],
 };
+/** Fail closed: an external delegation, including YouTube, is not approval for a sensitive action. */
 export function canUseTool(operator: AgentOperator, permission: ToolPermission): PermissionDecision {
+  if (permission === 'SENSITIVE') {
+    return {
+      allowed: false,
+      code: 'OPERATOR_NOT_ALLOWED',
+      reason: 'العمليات الحساسة محجوبة من مسار الوكيل التلقائي وتحتاج تأكيد المالك عبر مسار مستقل.',
+    };
+  }
   const allowed = OPERATOR_PERMISSIONS[operator] || [];
   if (allowed.includes(permission)) return { allowed: true };
   return {
@@ -24,12 +28,7 @@ export function canUseTool(operator: AgentOperator, permission: ToolPermission):
     reason: `صلاحية ${permission} مطلوبة لهذه الأداة، والمُشغّل (${operator}) لا يملكها.`,
   };
 }
-/**
- * Fail closed: owner role alone is not approval to execute a sensitive tool.
- * The orchestrator checks delegationCheck for both classes; absent an explicit
- * server-side authorization it must leave the task waiting, not run the tool.
- * A YouTube delegation must never authorize unrelated sensitive tools.
- */
+/** External actions require scoped delegation; sensitive actions are denied earlier. */
 export function toolRequiresApproval(permission: ToolPermission): boolean {
   return permission === 'EXTERNAL_ACTION' || permission === 'SENSITIVE';
 }
