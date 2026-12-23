@@ -1,0 +1,27 @@
+name: Boot recovery callback regression
+on:
+  pull_request:
+    paths:
+      - 'engine/storage/bootRecovery.ts'
+      - 'engine/tests/boot.recovery.callback.test.ts'
+      - '.github/workflows/boot-recovery-callback.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/storage/bootRecovery.ts'
+      - 'engine/tests/boot.recovery.callback.test.ts'
+      - '.github/workflows/boot-recovery-callback.yml'
+permissions:
+  contents: read
+jobs:
+  callback-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx --test engine/tests/boot.recovery.callback.test.ts
