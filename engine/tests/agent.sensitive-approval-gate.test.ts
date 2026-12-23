@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { canUseTool, toolRequiresApproval } from '../agent/permissions';
-assert.equal(canUseTool('owner', 'SENSITIVE').allowed, true, 'owner role is necessary');
-assert.equal(canUseTool('staff', 'SENSITIVE').allowed, false);
-assert.equal(canUseTool('system', 'SENSITIVE').allowed, false);
-assert.equal(toolRequiresApproval('SENSITIVE'), true, 'owner role alone must not execute sensitive tools');
+for (const operator of ['owner', 'staff', 'system'] as const) {
+  assert.equal(canUseTool(operator, 'SENSITIVE').allowed, false, `${operator} must not execute sensitive actions via automatic agent`);
+}
+assert.equal(canUseTool('owner', 'EXTERNAL_ACTION').allowed, true);
+assert.equal(canUseTool('staff', 'EXTERNAL_ACTION').allowed, false);
+assert.equal(toolRequiresApproval('SENSITIVE'), true);
 assert.equal(toolRequiresApproval('EXTERNAL_ACTION'), true);
 for (const permission of ['READ', 'WRITE', 'EXECUTE'] as const) {
   assert.equal(toolRequiresApproval(permission), false);
