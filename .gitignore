@@ -1,4 +1,6 @@
 node_modules/
+# بلا شرطة أخيرة: يمنع أيضاً ملفاً/رابطاً اسمه node_modules (ليس مجلداً) من الدخول بالخطأ.
+node_modules
 build/
 dist/
 coverage/

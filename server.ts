@@ -108,6 +108,7 @@ import {
   normalizeJobAutomationState,
   setJobAutoExecute,
   decideAutoExecute,
+  disarmJobAutomationOnBoot,
   jobAutomationPublicBlock,
 } from "./engine/social/jobAutomation";
 import { CONVERSATION_STATE_MAX, conversationLimitsPublicBlock } from "./engine/social/conversationLimits";
@@ -19877,6 +19878,12 @@ async function finishBootAfterStateLoad(origin: "bootstrap" | "recovery"): Promi
   reconcilePreviewTokenEpoch();
   // نتيجة آخر تحقق حي من Gemini تُطبَّق على الحالة الحيّة بعد استرجاع مفتاح التحكّم.
   hydrateAiLiveVerificationFromDurable();
+  // B4 fail-closed: إن كان المفتاح مفعّلاً في اللقطة المحفوظة فقد أُوقف عند القراءة.
+  // تُكتب حالة التحكّم مرة واحدة الآن (نفس نافذة الإقلاع) فلا يعود مفعّلاً بعد restart.
+  if (jobAutomationDisarmedNeedsPersist) {
+    jobAutomationDisarmedNeedsPersist = false;
+    try { saveControlState(); } catch { /* يُعلن عبر حالة الحفظ العامة */ }
+  }
 }
 
 /**
@@ -20057,6 +20064,16 @@ function applyControlSnapshot(control: any): void {
   ownerAlertState = normalizeOwnerAlertState(control.ownerAlerts);
   // B4: مفتاح التنفيذ التلقائي للمهام المعتمدة + عدّاداته — تصمد بعد restart (بلا سرّ).
   jobAutomationState = normalizeJobAutomationState(control.jobAutomation);
+  // fail-closed: المفتاح المفعّل لا يعبر إعادة التشغيل/عودة القاعدة. يُوقَف الآن
+  // في الذاكرة، ويُحفظ مرة واحدة بعد جهوزية المخزن (finishBootAfterStateLoad).
+  {
+    const disarmed = disarmJobAutomationOnBoot(jobAutomationState, new Date().toISOString());
+    jobAutomationState = disarmed.state;
+    if (disarmed.changed) {
+      jobAutomationDisarmedNeedsPersist = true;
+      console.log('[automation] auto_execute_disarmed_on_boot — owner must re-enable explicitly');
+    }
+  }
   // جاهزية البيع: آخر فشل ربط OAuth لكل منصة (نص منقّى بلا أسرار) — يصمد بعد restart.
   oauthFailures = normalizeOAuthFailures(control.oauthFailures);
   // ربط Telegram المالك بالرمز — يصمد بعد restart (رقم محادثة + بصمة رمز، بلا سرّ).
@@ -21455,6 +21472,8 @@ const OWNER_ALERT_TICK_MS = 60 * 1000;
 // لا تنفيذ لأي مهمة غير معتمدة/غير جاهزة، ولا إعادة لمهمة نُفّذت أو فشلت نهائياً.
 // -----------------------------------------------------------------------------
 let jobAutomationState: JobAutomationState = defaultJobAutomationState();
+/** صار المفتاح معطَّلاً عند الإقلاع ويحتاج كتابة تحكّم واحدة بعد الجهوزية. */
+let jobAutomationDisarmedNeedsPersist = false;
 
 /** يُدرج حدث تنبيه جديد (يُحفظ لاحقاً مع دورة الإرسال). */
 function recordOwnerAlert(item: OwnerAlertItem): void {
