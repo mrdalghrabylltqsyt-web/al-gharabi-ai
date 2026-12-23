@@ -1,0 +1,26 @@
+name: installment-numeric-safety
+on:
+  pull_request:
+    paths:
+      - 'src/utils/installmentPrice.ts'
+      - 'engine/tests/product.installment.numeric-safety.test.ts'
+      - '.github/workflows/installment-numeric-safety.yml'
+  push:
+    paths:
+      - 'src/utils/installmentPrice.ts'
+      - 'engine/tests/product.installment.numeric-safety.test.ts'
+      - '.github/workflows/installment-numeric-safety.yml'
+permissions:
+  contents: read
+jobs:
+  numeric-safety:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx engine/tests/product.installment.numeric-safety.test.ts
