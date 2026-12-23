@@ -18,6 +18,14 @@ export function registerAgentRoutes(app: express.Express, deps: AgentRoutesDeps)
   app.get('/api/agent/providers', authenticateToken, (_req, res) => res.json({ success: true, providers: describeProviders(env), councilEnabled: shouldUseCouncil(env), councilPipeline: COUNCIL_PIPELINE, note: 'المزوّد غير المضبوط يظهر configured=false.' }));
   app.get('/api/agent/tasks', authenticateToken, (req, res) => { const user = (req as any).user; const tasks = orchestrator.listTasks(user.id, operatorOf(user)); res.json({ success: true, count: tasks.length, tasks: tasks.slice(0, 50).map(taskView) }); });
   app.get('/api/agent/tasks/:id', authenticateToken, (req, res) => { const user = (req as any).user; const task = orchestrator.getTask(req.params.id); if (!task) return res.status(404).json({ success: false, error: 'مهمة غير موجودة.' }); if (user.role !== 'owner' && task.userId !== user.id) return res.status(403).json({ success: false, error: 'صلاحية مرفوضة.' }); res.json({ success: true, task: taskView(task) }); });
+  // Stored evidence only: this endpoint never invokes the planner, orchestrator.run, or any tool.
+  app.get('/api/agent/tasks/:id/report', authenticateToken, (req, res) => {
+    const user = (req as any).user;
+    const task = orchestrator.getTask(req.params.id);
+    if (!task) return res.status(404).json({ success: false, error: 'مهمة غير موجودة.' });
+    if (user.role !== 'owner' && task.userId !== user.id) return res.status(403).json({ success: false, error: 'صلاحية مرفوضة.' });
+    return res.json({ success: true, source: 'stored_task_only', toolsExecutedForReport: 0, report: { taskId: task.id, requestedTask: task.task, status: task.status, verified: task.verified, failureCode: task.failureCode, error: task.error, plannedSteps: task.plan?.steps?.map((s: any) => ({ toolId: s.toolId, label: s.label })) || [], journal: task.journal || [], result: task.result ?? null, limitation: 'هذا عرض لسجل المهمة المحفوظ فقط؛ لا يتضمن فحصاً جديداً أو استنتاجات غير مثبتة.' } });
+  });
   function preflight(task: string, mode: string, policyInput: unknown): { code: string; error: string; status: number } | null {
     let policy;
     try { policy = requestedPolicy(task, policyInput); } catch { return { status: 400, code: 'INVALID_EXECUTION_POLICY', error: 'سياسة التنفيذ غير معروفة.' }; }
