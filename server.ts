@@ -759,6 +759,7 @@ import { edgeTargets, judgeEdge, edgeRound, edgeFailureLine, edgeRemedy, EDGE_PO
 import { judgePlans, judgeStorage, bytesGrowthPerDay, PLAN_LABELS, type PlanQuota, type StorageSizeReport } from "./engine/ops/resourceWatch";
 import { judgePace, pacedAllows, paceAllowedPercent, catchUpInMs, type PacePeriod } from "./engine/ops/quotaPacing";
 import { PeriodicFlushScheduler, FLUSH_INTERVAL_MS as PERIODIC_FLUSH_INTERVAL_MS } from "./engine/ops/periodicFlush";
+import { decidePersistRetry } from "./engine/ops/persistRetry";
 import { PendingFlushQueue } from "./engine/ops/pendingFlush";
 import tls from "tls";
 import { recordFailure, sweepLedger, markDefect, openDefects, ledgerSummary, normalizeLedger, emptyLedger, defectLogLine, repairPlanFor, backupSpeedVerdict, recordRepair, recentlyRepaired, countsAsRegression, isDeployOverlapCrash, normalizeRoute, LEDGER_POLICY, type DefectLedger, type FailureEvent, type RepairPlan } from "./engine/ops/defectLedger";
@@ -22065,6 +22066,34 @@ const persistStats = {
   lastSuccessfulPersistAt: null as string | null,
 };
 function notePersistAttempt(): void { persistStats.attempted += 1; }
+// إعادة محاولة فشل الحفظ (بتراجع أسّي، سقف محاولات، ولا استيقاظ ليلي).
+let persistRetryTimer: any = null;
+let persistRetryAttempt = 0;
+let persistRetryDisabled = false;
+function clearPersistRetry(): void {
+  if (persistRetryTimer) { try { clearTimeout(persistRetryTimer); } catch { /* */ } persistRetryTimer = null; }
+  persistRetryAttempt = 0;
+}
+function schedulePersistRetry(): void {
+  if (persistRetryDisabled || persistRetryTimer) return;
+  const decision = decidePersistRetry({
+    attempt: persistRetryAttempt,
+    storageReady,
+    withinActiveWindow: periodicWorkAllowed(),
+    lastExternalTrafficAt,
+    nowMs: Date.now(),
+  });
+  if (!decision.retry) { persistRetryAttempt = 0; return; }
+  persistRetryAttempt += 1;
+  const t = setTimeout(() => {
+    persistRetryTimer = null;
+    if (persistRetryDisabled || !storageReady) { persistRetryAttempt = 0; return; }
+    console.log(`[storage] state_write retry attempt=${persistRetryAttempt}`);
+    persistState();
+  }, decision.delayMs);
+  (t as any).unref?.();
+  persistRetryTimer = t;
+}
 function notePersistSuccess(): void {
   const at = new Date().toISOString();
   persistStats.succeeded += 1;
@@ -22075,6 +22104,7 @@ function notePersistSuccess(): void {
   persistStats.failStreak = 0;
   persistStats.failingSince = null;
   lastPersistError = null;
+  clearPersistRetry();
 }
 function notePersistFailure(error: any): void {
   lastPersistError = String(error?.code || error?.name || "persist_failed").slice(0, 60);
@@ -22082,6 +22112,7 @@ function notePersistFailure(error: any): void {
   persistStats.failStreak += 1;
   if (!persistStats.failingSince) persistStats.failingSince = new Date().toISOString();
   console.warn("Could not persist server state:", lastPersistError, `streak=${persistStats.failStreak}`);
+  schedulePersistRetry();
 }
 function persistState(): void {
   // لا كتابة قبل جهوزية المخزن: كتابة لقطة فارغة فوق حالة قائمة أسوأ من عدم الكتابة.
@@ -26188,6 +26219,9 @@ function registerShutdown(httpServer: any): void {
       t.unref?.();
     });
     const drainAndExit = async (): Promise<void> => {
+      // لا إعادة محاولة حفظ جديدة أثناء الإغلاق: نُفرّغ ما لدينا ثم نخرج.
+      persistRetryDisabled = true;
+      try { clearPersistRetry(); } catch { /* تجاهل */ }
       try { safeBootRecovery?.stop(); } catch { /* تجاهل */ }
       try { watcherScheduler?.stop(); } catch { /* تجاهل */ }
       try { metaPollingScheduler?.stop(); } catch { /* تجاهل */ }
@@ -26203,7 +26237,9 @@ function registerShutdown(httpServer: any): void {
       // flush المركزي: أوقف المؤقّت ثم اكتب المصارف مرة أخيرة قبل علامة الإغلاق النظيف
       // (markCleanShutdown يكتب نبضة clean=true بعدها فتكون الأخيرة).
       try { periodicFlushScheduler.stop(); } catch { /* تجاهل */ }
-      try { periodicFlushScheduler.flushNow('shutdown'); } catch { /* تجاهل */ }
+      // انتظار المصارف فعلياً قبل إغلاق القاعدة: `flushNow` لا ينتظر، فقد تُقطع
+      // كتابة مصرف جارية عند `closeStorage` فتُفقد حصة/نبضة/حالة مراقب.
+      try { await periodicFlushScheduler.flushAll('shutdown', 4_000); } catch { /* تجاهل */ }
       // اكتب ما تبقّى في طابور حالات المراقبين قبل الكتابات القسرية (لا يُفقد معلّق).
       try { await watcherStateFlushQueue.flush(Date.now()); } catch { /* تجاهل */ }
       try { await brainControlFlushQueue.flush(Date.now()); } catch { /* تجاهل */ }
