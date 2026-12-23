@@ -69,8 +69,9 @@ export const CentralAgentConsole: React.FC = () => {
     try {
       const response = classifyAgentResponse(await apiService.agentReplay(id));
       if (response.kind !== 'task') throw new Error('إعادة التشغيل لم تُرجع مهمة');
-      setReadOnly(null); setCurrent(response.task); setTasks(prev => [response.task, ...prev.filter(t => t.id !== response.task.id)]);
-      showToast(`حالة إعادة التشغيل: ${response.task.status}`);
+      const created: AgentTask = response.task;
+      setReadOnly(null); setCurrent(created); setTasks(prev => [created, ...prev.filter(t => t.id !== created.id)]);
+      showToast(`حالة إعادة التشغيل: ${created.status}`);
     } catch (e: any) { showToast(e?.message || 'تعذر إعادة التشغيل'); }
     finally { setReplayingId(null); }
   };
