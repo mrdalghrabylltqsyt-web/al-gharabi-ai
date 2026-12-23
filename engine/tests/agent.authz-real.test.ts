@@ -16,7 +16,7 @@ const users = [
   { id: 'staff-1', name: 'Staff', email: 'staff@example.invalid', role: 'staff', active: true, createdAt: new Date().toISOString() },
 ];
 writeFileSync(join(stateDir, '.gharabi-state.json'), JSON.stringify({ schemaVersion: 16, savedAt: new Date().toISOString(), users, revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [], workspace: { showroom: {}, products: [], posts: [], socialComments: [], socialReplies: [], socialApprovals: [] } }));
-const env = { ...process.env, PORT: String(port), NODE_ENV: 'production', APP_URL: base, STATE_DIR: stateDir, SESSION_SECRET: secret };
+const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(port), NODE_ENV: 'production', APP_URL: base, STATE_DIR: stateDir, SESSION_SECRET: secret };
 delete env.GEMINI_API_KEY;
 delete env.DATABASE_URL;
 delete env.GHARABI_PREVIEW_TOKEN;
