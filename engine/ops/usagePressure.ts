@@ -62,8 +62,13 @@ export interface UsagePressureDecision {
    * الاستقبال الخفيف يبقى يعمل حتى عند critical؛ التأجيل يقع على الثقيل فقط.
    */
   deferIngest: boolean;
-  /** المتطلّب: تأجيل نبضة النسخ الاحتياطي الحرجة (لا تعطيلها كلياً). */
+  /** هل تُؤجَّل نبضة النسخ الاحتياطي الحرجة (لا تعطيلها كلياً)؟ */
   deferCriticalTick: boolean;
+  /**
+   * مضاعف إيقاع **الاستقبال** (تعليقات/رسائل الزبائن): 1 عادي، 2 عند 90%، 4 عند 95%.
+   * الاستقبال لا يتوقف أبداً — يُبطَّأ فقط (2026-12-21).
+   */
+  ingestSlowdownFactor: number;
   note: string;
   /** حكم الإيقاع لكل إشارة ذات مدة (للعرض والمهندس). */
   pace?: Array<{ provider: string | null } & PaceVerdict>;
@@ -103,7 +108,7 @@ export function resolveUsagePressure(
   if (!top) {
     return {
       level: 'normal', provider: null, usedPercent: null,
-      slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false,
+      slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false, ingestSlowdownFactor: 1,
       note: 'لا مؤشر استهلاك مُقاس بعد — لا ضغط.',
     };
   }
@@ -112,20 +117,20 @@ export function resolveUsagePressure(
   if (used >= critical) {
     return {
       level: 'critical', provider, usedPercent: used,
-      slowDown: true, deferNonCritical: true, deferIngest: false, deferCriticalTick: true,
-      note: `بلغ أعلى مؤشر استهلاك ${used}% (${provider ?? 'غير معروف'}) ≥ العتبة الحرجة ${critical}% — تُؤجَّل **الأعمال الثقيلة** (نسخة احتياطية/تحليل كبير) وتُضاعف فواصلها، بينما **تستمر دورات الاستقبال الخفيفة** (قراءة التعليقات/الرسائل/الزبائن) بلا توقّف، وتُؤجَّل نبضة النسخ الاحتياطي (لا تُعطَّل).`,
+      slowDown: true, deferNonCritical: true, deferIngest: false, deferCriticalTick: true, ingestSlowdownFactor: 4,
+      note: `بلغ أعلى مؤشر استهلاك ${used}% (${provider ?? 'غير معروف'}) ≥ العتبة الحرجة ${critical}% — تُؤجَّل **الأعمال الثقيلة** (نسخة احتياطية/تحليل كبير) وتُضاعف فواصلها، بينما **يستمر استقبال التعليقات/الرسائل بإيقاع أبطأ (×4) ولا يتوقف**، وتُؤجَّل نبضة النسخ الاحتياطي (لا تُعطَّل).`,
     };
   }
   if (used >= watch) {
     return {
       level: 'watch', provider, usedPercent: used,
-      slowDown: true, deferNonCritical: false, deferIngest: false, deferCriticalTick: false,
+      slowDown: true, deferNonCritical: false, deferIngest: false, deferCriticalTick: false, ingestSlowdownFactor: 2,
       note: `بلغ أعلى مؤشر استهلاك ${used}% (${provider ?? 'غير معروف'}) ≥ عتبة التحذير ${watch}% — تُضاعف فواصل الدورات الثقيلة والخفيفة معاً (لا تأجيل).`,
     };
   }
   return {
     level: 'normal', provider, usedPercent: used,
-    slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false,
+    slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false, ingestSlowdownFactor: 1,
     note: `أعلى مؤشر استهلاك ${used}% — بلا ضغط؛ الإيقاع الطبيعي.`,
   };
 }
@@ -136,11 +141,18 @@ export function usagePressureIntervalMultiplier(level: UsagePressureLevel): numb
 }
 
 /**
- * مضاعف فاصل **دورات الاستقبال الخفيفة** — لا يتضاعف أبداً عند critical (كي لا
- * تتوقف القراءة الفعلية)، ويتضاعف عند watch فقط (توفير بلا توقّف).
+ * مضاعف فاصل **دورات الاستقبال الخفيفة** — الاستقبال لا يتوقف أبداً، لكنه يُبطَّأ:
+ * ×2 عند watch، ×4 عند critical. (كان 1 عند critical؛ صُحّح 2026-12-21: الإبطاء
+ * أرخص من الإيقاف، ووارد الزبائن أولوية لا تُقطع.)
  */
 export function usagePressureIngestIntervalMultiplier(level: UsagePressureLevel): number {
-  return level === 'watch' ? 2 : 1;
+  return level === 'critical' ? 4 : level === 'watch' ? 2 : 1;
+}
+
+/** مضاعف الاستقبال الفعلي من القرار (يشمل إبطاء حارس ميزانية Neon عند 90%/95%). */
+export function ingestIntervalMultiplier(decision: UsagePressureDecision): number {
+  const byLevel = usagePressureIngestIntervalMultiplier(decision.level);
+  return Math.max(byLevel, Math.max(1, Number(decision.ingestSlowdownFactor) || 1));
 }
 
 const LEVEL_RANK: Record<UsagePressureLevel, number> = { normal: 0, watch: 1, critical: 2 };
@@ -174,17 +186,17 @@ function resolvePacedPressure(
     if (!worst || LEVEL_RANK[level] > LEVEL_RANK[worst.level] || (LEVEL_RANK[level] === LEVEL_RANK[worst.level] && used > worst.used)) worst = { level, provider: s.provider ?? null, used, why };
   }
   if (!worst) {
-    return { level: 'normal', provider: null, usedPercent: null, slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false, note: `لا مؤشر استهلاك مُقاس بعد — لا ضغط.${unmeasuredNote}`, pace, unmeasured, allMeasured };
+    return { level: 'normal', provider: null, usedPercent: null, slowDown: false, deferNonCritical: false, deferIngest: false, deferCriticalTick: false, ingestSlowdownFactor: 1, note: `لا مؤشر استهلاك مُقاس بعد — لا ضغط.${unmeasuredNote}`, pace, unmeasured, allMeasured };
   }
   const base = { provider: worst.provider, usedPercent: worst.used, deferIngest: false, pace, unmeasured, allMeasured };
   if (worst.level === 'critical') {
-    return { ...base, level: 'critical', slowDown: true, deferNonCritical: true, deferCriticalTick: true,
+    return { ...base, level: 'critical', slowDown: true, deferNonCritical: true, deferCriticalTick: true, ingestSlowdownFactor: 4,
       note: `${worst.provider ?? 'حصة'}: ${worst.why} — تُؤجَّل **الأعمال الثقيلة** حتى يلحقها الوقت، والاستقبال الخفيف مستمر بلا توقّف.${unmeasuredNote}` };
   }
   if (worst.level === 'watch') {
-    return { ...base, level: 'watch', slowDown: true, deferNonCritical: false, deferCriticalTick: false,
+    return { ...base, level: 'watch', slowDown: true, deferNonCritical: false, deferCriticalTick: false, ingestSlowdownFactor: 2,
       note: `${worst.provider ?? 'حصة'}: ${worst.why} — تُضاعف فواصل الدورات حتى يعود الاستهلاك إلى خطه (لا تأجيل).${unmeasuredNote}` };
   }
-  return { ...base, level: 'normal', slowDown: false, deferNonCritical: false, deferCriticalTick: false,
+  return { ...base, level: 'normal', slowDown: false, deferNonCritical: false, deferCriticalTick: false, ingestSlowdownFactor: 1,
     note: `كل الحصص على إيقاعها أو تحته (الأعلى ${worst.provider ?? ''} ${worst.used}%) — الإيقاع الطبيعي كاملاً.${unmeasuredNote}` };
 }

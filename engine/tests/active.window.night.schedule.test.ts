@@ -99,7 +99,7 @@ function main(): void {
   check('★ preflight يقارن الموعد بلحظة UTC حقيقية', /const when = wallClockToEpoch\(scheduledFor\);[\s\S]{0,120}when > now\) continue;/.test(srv));
   check('★ التنفيذ يحجز idempotency قبل أي نداء مزود', /beginExternalOperation\(\{ platform, operation: "job_execute", targetId: String\(job\.id \|\| ""\) \}\)/.test(srv));
   check('★ publishing يُثبَّت قبل الإرسال', srv.includes('markJobPublishing(job)') && srv.includes('JOB_STATE_NOT_PERSISTED'));
-  check('★ دورة المراقبة (التي تتحقق من المجدول) محجوبة خارج النافذة', /runCycle: \(\) => \{\s*\n\s*if \(!periodicWorkAllowed\(\)\) \{ recordYouTubeWatcherDeferral/.test(srv));
+  check('★ دورة المراقبة (التي تتحقق من المجدول) محجوبة خارج النافذة', /runCycle: \(\) => \{\s*\n\s*if \(!inboundReceptionAllowed\(\)\) \{ recordYouTubeWatcherDeferral/.test(srv));
   check('★ التحقق من المجدول لا ينشر — يقرأ الحالة ويحدّثها فقط', srv.includes('async function verifyDueScheduledContent') && srv.includes('youtubeClient().getVideos(') && !/verifyDueScheduledContent[\s\S]{0,800}executePlatformPublish/.test(srv));
 
   console.log('\n' + '='.repeat(64));

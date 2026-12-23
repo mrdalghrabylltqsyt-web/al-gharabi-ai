@@ -733,7 +733,7 @@ import {
 import {
   resolveUsagePressure,
   usagePressureIntervalMultiplier,
-  usagePressureIngestIntervalMultiplier,
+  ingestIntervalMultiplier,
   type UsagePressureDecision,
 } from "./engine/ops/usagePressure";
 import {
@@ -746,7 +746,7 @@ import {
 import { driveApiAccountingSnapshot, recordDriveApiCall, type DriveApiCallKind } from "./engine/dr/driveApiAccounting";
 import { neonUsageApiConfig, fetchNeonActualUsage, NEON_USAGE_POLL_MIN_INTERVAL_MS, computeCuHours } from "./engine/ops/neonUsage";
 import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, activeWindowSnapshot, baghdadClock, describeActiveWindow, type ActiveWindowConfig } from "./engine/ops/activeWindow";
-import { evaluateNeonBudget, neonBudgetLimitCuHours, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
+import { evaluateNeonBudget, neonBudgetLimitCuHours, neonBudgetUsd, neonCuHourUsd, billingCycleBounds, resetCycleNotifications, computeCuHoursInCycle, NEON_BUDGET_DEFAULTS, NEON_BUDGET_THRESHOLDS, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
 import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult } from "./engine/dr/autoBackup";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
@@ -1650,33 +1650,73 @@ const ACTIVE_WINDOW: ActiveWindowConfig = activeWindowConfig(process.env);
 let activeWindowOpen = isWithinActiveWindow(Date.now(), ACTIVE_WINDOW);
 let activeWindowBoundaryTimer: ReturnType<typeof setTimeout> | null = null;
 let activeWindowTransitionAt: string | null = null;
-/** هل يُسمح بالعمل الدوري الآن (قاعدة/منصات)؟ الوارد اليدوي لا يمرّ بهذا الحارس. */
-function periodicWorkAllowed(): boolean { return activeWindowOpen; }
+/**
+ * هل يُسمح بالعمل الدوري الآن (قاعدة/منصات)؟ الوارد اليدوي لا يمرّ بهذا الحارس.
+ * خارج النافذة أو عند 95% من ميزانية Neon ⇒ لا عمل دوري؛ الوارد وردود الزبائن
+ * لا تمرّ من هنا فتبقى تعمل.
+ */
+function periodicWorkAllowed(): boolean { return activeWindowOpen && !budgetStopActive(); }
 
-// حارس ميزانية Neon (7$ ≈ 66 CU-ساعة/شهر): 60%/80% تنبيه، 90% تقليل غير الحرجة.
+/**
+ * هل يُسمح باستقبال تعليقات/رسائل الزبائن الآن؟ **نعم ما دامت النافذة مفتوحة**،
+ * حتى عند 95% من ميزانية Neon: المراقب هو المستقبِل، فيُبطَّأ إيقاعه
+ * (`ingestIntervalMultiplier`) ولا يُوقف. خارج النافذة يتوقف الاستقبال الدوري
+ * ويبقى webhook الوارد يعمل.
+ */
+function inboundReceptionAllowed(): boolean { return activeWindowOpen; }
+
+// حارس ميزانية Neon (7$ لكل دورة فوترة: 21 كانون الأول → 1 كانون الثاني ثم شهور
+// ميلادية): 60%/80% تنبيه، 90% تقليل غير الحرجة، 95% إيقاف كل دوري غير ضروري.
 let neonBudgetNotified: number[] = [];
+let neonBudgetNotifiedCycle: number | null = null;
 function neonBudgetDecision(): NeonBudgetDecision {
-  const cu = neonActualUsage ? computeCuHours(neonActualUsage.computeSeconds) : null;
-  return evaluateNeonBudget({ computeCuHours: cu, limitCuHours: neonBudgetLimitCuHours(process.env), notified: neonBudgetNotified });
+  const nowMs = Date.now();
+  const cycle = billingCycleBounds(nowMs, process.env.NEON_BILLING_CYCLE_ANCHOR || NEON_BUDGET_DEFAULTS.cycleAnchorIso);
+  // لا يُحمل رقم دورة سابقة: تصفير العدّاد عند 1 كانون الثاني (وبداية كل شهر).
+  const cu = neonActualUsage
+    ? computeCuHoursInCycle({ computeCuHours: computeCuHours(neonActualUsage.computeSeconds), fetchedAt: neonActualUsage.fetchedAt }, cycle)
+    : null;
+  // عتبات التنبيه تخص الدورة: عند تبدّلها يُصفَّر السجل فلا يمنع تنبيه الدورة الجديدة.
+  const reset = resetCycleNotifications(neonBudgetNotifiedCycle, cycle, neonBudgetNotified);
+  neonBudgetNotifiedCycle = reset.cycleStart;
+  neonBudgetNotified = reset.notified;
+  return evaluateNeonBudget({
+    computeCuHours: cu,
+    limitCuHours: neonBudgetLimitCuHours(process.env),
+    budgetUsd: neonBudgetUsd(process.env),
+    cuHourUsd: neonCuHourUsd(process.env),
+    cycleAnchorIso: process.env.NEON_BILLING_CYCLE_ANCHOR || NEON_BUDGET_DEFAULTS.cycleAnchorIso,
+    nowMs,
+    notified: neonBudgetNotified,
+  });
 }
-/** يُنبّه المالك مرة واحدة لكل عتبة (60/80/90) في الشهر عند تجاوزها فعلياً. */
+/** هل بلغنا 95% (إيقاف كل عمل دوري غير ضروري)؟ */
+function budgetStopActive(): boolean {
+  try { return neonBudgetDecision().stopNonEssential === true; } catch { return false; }
+}
+/** يُنبّه المالك مرة واحدة لكل عتبة (60/80/90/95) في الدورة عند تجاوزها فعلياً. */
 function checkNeonBudgetAlerts(): void {
-  // خارج النافذة لا تنبيه (يكتب القاعدة/يرسل). يُعاد التقييم عند الفتح من الذاكرة.
-  if (!periodicWorkAllowed()) return;
+  // خارج النافذة لا تنبيه (يكتب القاعدة/يرسل). عند 95% يبقى التنبيه مسموحاً
+  // (كتابة حرجة واحدة) وإلا لم يعرف المالك أن الدوري توقف.
+  if (!activeWindowOpen) return;
   let decision: NeonBudgetDecision;
   try { decision = neonBudgetDecision(); } catch { return; }
   if (!decision.measured || !decision.alertsToFire.length) return;
-  const month = monthKeyOf(new Date().toISOString()) || '';
+  // مفتاح الدورة لا الشهر: دورتان قد تتعاقبان داخل شهر ميلادي واحد (21→20)،
+  // فمفتاح شهري كان يمنع تنبيه الدورة الثانية.
+  const cycleKey = (decision.cycleStartAt || '').slice(0, 10) || String(decision.cycleStartAt || '');
   for (const threshold of decision.alertsToFire) {
     neonBudgetNotified = [...neonBudgetNotified, threshold];
     recordOwnerAlert({
-      key: ownerAlertKey('quota_pressure', 'neon', `cu${threshold}:${month}`),
+      key: ownerAlertKey('quota_pressure', 'neon', `cu${threshold}:${cycleKey}`),
       kind: 'quota_pressure',
       platform: 'neon',
-      title: threshold >= 90
-        ? `ميزانية Neon: ${decision.usedPercent}% — تقليل المهام غير الحرجة`
-        : `ميزانية Neon: ${decision.usedPercent}% من ${decision.limitCuHours} CU-ساعة`,
-      snippet: `${decision.note} (${decision.computeCuHours}/${decision.limitCuHours} CU-ساعة، ${month}).`,
+      title: threshold >= NEON_BUDGET_THRESHOLDS.stop
+        ? `ميزانية Neon: ${decision.usedPercent}% — إيقاف كل عمل دوري غير ضروري`
+        : threshold >= NEON_BUDGET_THRESHOLDS.reduce
+          ? `ميزانية Neon: ${decision.usedPercent}% — تقليل المهام غير الحرجة`
+          : `ميزانية Neon: ${decision.usedPercent}% من ${decision.limitCuHours} CU-ساعة`,
+      snippet: `${decision.note} (${decision.computeCuHours}/${decision.limitCuHours} CU-ساعة، دورة ${decision.cycleStartAt} → ${decision.cycleEndAt}).`,
       at: new Date().toISOString(),
     });
   }
@@ -1720,9 +1760,11 @@ async function applyActiveWindowState(open: boolean, reason: string): Promise<vo
   if (changed) activeWindowTransitionAt = new Date().toISOString();
   if (open) {
     if (changed) console.log(`[window] OPEN at ${baghdadClock(Date.now(), ACTIVE_WINDOW)} Baghdad (${reason}) — resuming periodic work`);
-    try { if (periodicFlushStarted) periodicFlushScheduler.start(); } catch { /* */ }
-    try { (app as any).drAutoBackup?.start?.(); } catch { /* */ }
-    try { (app as any).drReconciliation?.start?.(); } catch { /* */ }
+    try { if (periodicWorkAllowed()) periodicFlushScheduler.start(); } catch { /* */ }
+    if (periodicWorkAllowed()) {
+      try { (app as any).drAutoBackup?.start?.(); } catch { /* */ }
+      try { (app as any).drReconciliation?.start?.(); } catch { /* */ }
+    }
     try { startYouTubeWatcher(); } catch { /* */ }
     try { startYouTubeQuotaRetryTimer(); } catch { /* */ }
     try { startMetaPollingWatcher(); } catch { /* */ }
@@ -1845,19 +1887,25 @@ async function refreshNeonActualUsage(): Promise<void> {
   const cfg = neonUsageApiConfig();
   if (!cfg.configured) return;
   const nowMs = Date.now();
+  const cycle = billingCycleBounds(nowMs, process.env.NEON_BILLING_CYCLE_ANCHOR || NEON_BUDGET_DEFAULTS.cycleAnchorIso);
   if (neonActualUsage) {
     const last = Date.parse(neonActualUsage.fetchedAt);
-    if (Number.isFinite(last) && nowMs - last < NEON_USAGE_POLL_MIN_INTERVAL_MS) return;
+    // رقم دورة سابقة لا يمنع قراءة الدورة الحالية: نقرأ فوراً عند تبدّل الدورة.
+    const sameCycle = Number.isFinite(last) && last >= cycle.start;
+    if (sameCycle && nowMs - last < NEON_USAGE_POLL_MIN_INTERVAL_MS) return;
   }
   const toIso = new Date(nowMs).toISOString();
-  const fromIso = new Date(Date.UTC(new Date(nowMs).getUTCFullYear(), new Date(nowMs).getUTCMonth(), 1)).toISOString();
+  // من بداية الدورة المدفوعة (21→20) لا من بداية الشهر الميلادي ولا من استهلاك
+  // الخطة المجانية السابق.
+  const fromIso = new Date(cycle.start).toISOString();
   const usage = await fetchNeonActualUsage(cfg, { fromIso, toIso });
   if (!usage) return; // fail-safe: يبقى التقدير
   neonActualUsage = { transferBytes: usage.transferBytes, computeSeconds: usage.computeSeconds, fetchedAt: toIso, source: 'neon_api' };
-  // حارس الميزانية: 60%/80% تنبيه و90% تقليل غير الحرجة — من الرقم الفعلي فقط.
+  // حارس الميزانية: 60%/80% تنبيه، 90% تقليل غير الحرجة، 95% إيقاف الدوري غير الضروري.
   checkNeonBudgetAlerts();
-  // حفظ مؤجّل (نفس نمط مؤشرات الحصص) فلا يضيف كتابةً لكل قراءة.
-  if (storageReady) {
+  // حفظ مؤجّل (نفس نمط مؤشرات الحصص) فلا يضيف كتابةً لكل قراءة. عند 95% لا
+  // نكتب القاعدة إطلاقاً: القياس يبقى في الذاكرة (خارجي لا يوقظ Neon) حتى التجدد.
+  if (storageReady && !budgetStopActive()) {
     void storageAdapter.write(STORAGE_KEY_USAGE_INDICATORS, { ...freeTierUsageState, renderUptime: { ...renderUptimeState }, neonActual: neonActualUsage }).catch(() => { /* مؤشر عرض */ });
   }
 }
@@ -1894,9 +1942,10 @@ function usagePressureSignals(): { usedPercent: number | null; provider?: string
     { usedPercent: driveApi.usedPercent, provider: 'driveApi', period: 'day_pacific' },
     { usedPercent: render.usedPercent == null ? null : Math.round(renderPaced * 10) / 10, provider: 'render', period: 'month_utc' },
   ];
-  // حوسبة Neon (100 CU-ساعة/شهر) — أشد حصص Neon المجانية؛ تُقاس حين يُضبط NEON_API_KEY.
-  if (backend === "postgres" && neonActualUsage) out.push({ usedPercent: Math.round((computeCuHours(neonActualUsage.computeSeconds) / FREE_TIER_QUOTAS.neonMonthlyComputeCuHours) * 1000) / 10, provider: 'neonCompute', period: 'month_utc' });
-  // بلا اعتماد Neon لا تُقاس الحوسبة: نُعلنها صراحةً «غير مقاسة» (لا سليمة)، ولا تدخل حكم المستوى.
+  // حوسبة Neon (ميزانية 7$ لكل دورة فوترة 21→20 على 0.25 CU) — يحكمها
+  // `applyNeonBudgetToPressure` أدناه بالإيقاع والعتبات 60/80/90/95، فلا نضيفها
+  // هنا كإشارة شهرية ميلادية (كانت تقيس 100 CU-ساعة المجانية وتضاعف التقليص).
+  // بلا اعتماد Neon لا تُقاس الحوسبة: نُعلنها صراحةً «غير مقاسة» (لا سليمة).
   if (backend === "postgres" && !neonActualUsage) out.push({ usedPercent: null, provider: 'neonCompute', period: 'month_utc', unmeasured: true });
   return out;
 }
@@ -12435,11 +12484,11 @@ function startYouTubeWatcher(): void {
       (t as any).unref?.();
       return { clear: () => clearTimeout(t) };
     },
-    getCadenceMs: () => Math.max(1, watcherCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
+    getCadenceMs: () => Math.max(1, watcherCadenceMs() * ingestIntervalMultiplier(currentUsagePressure())),
     // C7: المتبقية حتى موعد الفحص الفعلي (نفس إيقاع `watcherPollDue`) فلا يتجاوز
     // الإيقاع المضبوط بسبب محاذاة النبضة.
     getRemainingMs: () => {
-      const cadence = watcherCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
+      const cadence = watcherCadenceMs() * ingestIntervalMultiplier(currentUsagePressure());
       if (cadence <= 0) return 0;
       const t = watcherState.lastPollAt ? Date.parse(watcherState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12450,7 +12499,7 @@ function startYouTubeWatcher(): void {
     // (`deferIngest` دائماً false) — كانت تُؤجَّل عند critical فتتوقف القراءة ~32 ساعة.
     // (الشرط يبقى دفاعياً: إن أُجِّلت لاحقاً يُسجَّل السبب صراحةً، لا تخطٍّ صامت.)
     runCycle: () => {
-      if (!periodicWorkAllowed()) { recordYouTubeWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
+      if (!inboundReceptionAllowed()) { recordYouTubeWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordYouTubeWatcherDeferral("تأجيل دورة استقبال YouTube بسبب ضغط الاستهلاك."); return; }
       runYouTubeWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -12483,10 +12532,10 @@ function startMetaPollingWatcher(): void {
   metaPollingScheduler = createWatcherScheduler({
     setTimer: (fn, ms) => { const t = setInterval(fn, ms); (t as any).unref?.(); return { clear: () => clearInterval(t) }; },
     setTimeoutOnce: (fn, ms) => { const t = setTimeout(fn, ms); (t as any).unref?.(); return { clear: () => clearTimeout(t) }; },
-    getCadenceMs: () => Math.max(1, metaPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
+    getCadenceMs: () => Math.max(1, metaPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure())),
     // C7: المتبقية حتى موعد الاستقبال الفعلي (نفس إيقاع `metaPollingDue`).
     getRemainingMs: () => {
-      const cadence = metaPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
+      const cadence = metaPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure());
       if (cadence <= 0) return 0;
       const t = metaPollingState.lastPollAt ? Date.parse(metaPollingState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12495,7 +12544,7 @@ function startMetaPollingWatcher(): void {
     isDue: () => metaPollingDue(),
     // إصلاح 2026-10-20: دورة استقبال Meta الخفيفة **لا تُؤجَّل** بسبب ضغط الاستهلاك.
     runCycle: () => {
-      if (!periodicWorkAllowed()) { recordMetaWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
+      if (!inboundReceptionAllowed()) { recordMetaWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordMetaWatcherDeferral("تأجيل دورة استقبال Meta بسبب ضغط الاستهلاك."); return; }
       runMetaWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -12512,10 +12561,10 @@ function startTelegramPollingWatcher(): void {
   telegramPollingScheduler = createWatcherScheduler({
     setTimer: (fn, ms) => { const t = setInterval(fn, ms); (t as any).unref?.(); return { clear: () => clearInterval(t) }; },
     setTimeoutOnce: (fn, ms) => { const t = setTimeout(fn, ms); (t as any).unref?.(); return { clear: () => clearTimeout(t) }; },
-    getCadenceMs: () => Math.max(1, telegramPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level)),
+    getCadenceMs: () => Math.max(1, telegramPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure())),
     // C7: المتبقية حتى موعد الاستقبال الفعلي (نفس إيقاع `telegramPollingDue`).
     getRemainingMs: () => {
-      const cadence = telegramPollingCadenceMs() * usagePressureIngestIntervalMultiplier(currentUsagePressure().level);
+      const cadence = telegramPollingCadenceMs() * ingestIntervalMultiplier(currentUsagePressure());
       if (cadence <= 0) return 0;
       const t = telegramPollingState.lastPollAt ? Date.parse(telegramPollingState.lastPollAt) : NaN;
       if (!Number.isFinite(t)) return 0;
@@ -12524,7 +12573,7 @@ function startTelegramPollingWatcher(): void {
     isDue: () => telegramPollingDue(),
     // إصلاح 2026-10-20: دورة استقبال Telegram الخفيفة **لا تُؤجَّل** بسبب ضغط الاستهلاك.
     runCycle: () => {
-      if (!periodicWorkAllowed()) { recordTelegramWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
+      if (!inboundReceptionAllowed()) { recordTelegramWatcherDeferral("خارج نافذة العمل: لا استقبال دوري؛ الوارد عبر webhook يُعالج ويُحفظ."); return; }
       if (currentUsagePressure().deferIngest) { recordTelegramWatcherDeferral("تأجيل دورة استقبال Telegram بسبب ضغط الاستهلاك."); return; }
       runTelegramWatcherCycle("schedule").catch(() => { /* الخطأ مسجَّل داخل الدورة */ });
     },
@@ -25806,6 +25855,8 @@ registerDriveRoutes(app, {
   pressureDeferTick: () => currentUsagePressure().deferCriticalTick,
   // فحص الاستعادة الأسبوعي لا يعمل ليلاً (إلا إن تأخّر 24 ساعة).
   withinActiveWindow: () => periodicWorkAllowed(),
+  // المطابقة الساعية غير حرجة: تُؤجَّل عند 90%+ من ميزانية Neon (النسخة تبقى حتى 95%).
+  nonCriticalDeferTick: () => currentUsagePressure().deferNonCritical,
 });
 
 // مسارات العقل المركزي (Central Brain) — قراءة/تحليل فقط، بلا أي تنفيذ خارجي.
@@ -26125,20 +26176,23 @@ function startBackgroundServices(): void {
   // الفحص الساعي لمنظومة DR: مؤقّت داخلي مستقل عن المتصفح (لا يعتمد على تفاعل
   // المستخدم). يقارن مصدر المشروع مع CURRENT ويزامن عند التغيّر فقط. `.unref()`
   // داخلياً فلا يمنع الإغلاق النظيف، والقفل يمنع التشغيل المتوازي.
-  try {
-    (app as any).drReconciliation?.start?.();
-  } catch (e: any) {
-    console.error("[الغرابي AI] failed to start DR hourly reconciliation:", String(e?.message || e).slice(0, 120));
-  }
+  // لا يبدأ خارج نافذة العمل ولا عند 95% من ميزانية Neon (وإلا أوقظ القاعدة ليلاً).
+  if (activeWindowOpen && periodicWorkAllowed()) {
+    try {
+      (app as any).drReconciliation?.start?.();
+    } catch (e: any) {
+      console.error("[الغرابي AI] failed to start DR hourly reconciliation:", String(e?.message || e).slice(0, 120));
+    }
 
-  // النسخة الاحتياطية الكاملة التلقائية كل 6 ساعات: Recovery Point كامل (مصدر + DB
-  // مشفّرة + secrets.enc + خزنة المفاتيح) عبر نفس المسار الرسمي. مؤقّت داخلي على
-  // الخادم، مستقل عن المتصفح، ولا يُنشئ نسخة عند كل إعادة تشغيل (قرار بالزمن المنقضي)،
-  // ويستخدم نفس قفل النسخ فيمنع التشغيل المتوازي.
-  try {
-    (app as any).drAutoBackup?.start?.();
-  } catch (e: any) {
-    console.error("[الغرابي AI] failed to start DR full auto-backup:", String(e?.message || e).slice(0, 120));
+    // النسخة الاحتياطية الكاملة التلقائية كل 6 ساعات: Recovery Point كامل (مصدر + DB
+    // مشفّرة + secrets.enc + خزنة المفاتيح) عبر نفس المسار الرسمي. مؤقّت داخلي على
+    // الخادم، مستقل عن المتصفح، ولا يُنشئ نسخة عند كل إعادة تشغيل (قرار بالزمن المنقضي)،
+    // ويستخدم نفس قفل النسخ فيمنع التشغيل المتوازي.
+    try {
+      (app as any).drAutoBackup?.start?.();
+    } catch (e: any) {
+      console.error("[الغرابي AI] failed to start DR full auto-backup:", String(e?.message || e).slice(0, 120));
+    }
   }
 
   // العقل المركزي 24/7 (Batch 5): مُشغِّل داخلي يبني العقل من بيانات الإنتاج
@@ -26156,7 +26210,9 @@ function startBackgroundServices(): void {
   // نبضة داخلية كل ساعة (حدّ أدنى صريح) — لا استعلام متكرر، ولا يعتمد على المتصفح.
   try { void refreshNeonActualUsage(); } catch { /* مؤشر عرض */ }
   try {
-    const neonUsageTimer = setInterval(() => { if (!periodicWorkAllowed()) return; void refreshNeonActualUsage(); }, NEON_USAGE_POLL_MIN_INTERVAL_MS);
+    // قياس الميزانية يبقى حتى عند 95% (نداء Neon API لا يوقظ حوسبة القاعدة)،
+    // لكن لا يُكتب في القاعدة عند الإيقاف (انظر refreshNeonActualUsage).
+    const neonUsageTimer = setInterval(() => { if (!activeWindowOpen) return; void refreshNeonActualUsage(); }, NEON_USAGE_POLL_MIN_INTERVAL_MS);
     (neonUsageTimer as any).unref?.();
     (app as any).neonUsageTimer = neonUsageTimer;
   } catch { /* الجدولة لا تُسقط الإقلاع */ }

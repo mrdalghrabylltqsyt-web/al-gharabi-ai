@@ -130,7 +130,7 @@ async function main(): Promise<void> {
     check('★ حالات المراقبين تُؤجَّل إلى flush المركزي', /watcherStateFlushQueue\.enqueue\(key, value\)/.test(srv) && srv.includes("periodicFlushScheduler.register({ id: \"states\""));
     check('★ طابور flush يُفرَّغ عند الإغلاق', srv.includes('await watcherStateFlushQueue.flush(Date.now())'));
     check('★ الطابور يحتفظ بالمعلّق (PendingFlushQueue)', /class PendingFlushQueue/.test(read('engine/ops/pendingFlush.ts')));
-    check('★ جدولة الخادم تستخدم getRemainingMs بالمضاعف (YouTube/Meta/Telegram)', (srv.match(/usagePressureIngestIntervalMultiplier\(currentUsagePressure\(\)\.level\)/g) || []).length >= 6);
+    check('★ جدولة الخادم تستخدم getRemainingMs بالمضاعف (YouTube/Meta/Telegram)', (srv.match(/ingestIntervalMultiplier\(currentUsagePressure\(\)\)/g) || []).length >= 6);
     // العقل المركزي كان يكتب عند ~90 ثانية فيكسر الخمول؛ الآن مؤجَّل إلى flush واحد.
     check('★ العقل المركزي مؤجَّل (لا كتابة عند 90 ثانية)', /if \(!force && periodicFlushStarted\) \{ brainControlFlushQueue\.enqueue/.test(srv) && srv.includes('periodicFlushScheduler.register({ id: "control"'));
     check('★ flush العقل المركزي عند الإغلاق', srv.includes('await brainControlFlushQueue.flush(Date.now())'));

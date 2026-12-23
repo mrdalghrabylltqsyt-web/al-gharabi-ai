@@ -4997,7 +4997,7 @@ add('watcher-advisory-not-authority',
     'حصة Drive API تُقاس فعلياً من نداءات DriveClient عبر خطّاف onRequest');
   add('free-tier-quotas-documented',
     freeTierUsageSrc.includes('neonMonthlyComputeCuHours: 100') &&
-    freeTierUsageSrc.includes('driveApiDailyQuotaUnits: 400_000_000') &&
+    freeTierUsageSrc.includes('driveApiDailyQuotaUnits: 1_000_000') &&
     freeTierUsageSrc.includes('neonStorageBytes: 1024 * 1024 * 1024'),
     'الحدود المجانية موثّقة من وثائق المزوّدين (Neon compute/storage، Drive API)');
   add('free-tier-hardening-test',
@@ -5079,7 +5079,7 @@ add('watcher-advisory-not-authority',
   add('usage-pressure-ingest-separation',
     usagePressureSrc.includes('deferIngest') &&
     usagePressureSrc.includes('usagePressureIngestIntervalMultiplier') &&
-    server.includes('usagePressureIngestIntervalMultiplier(currentUsagePressure().level)') &&
+    server.includes('ingestIntervalMultiplier(currentUsagePressure())') &&
     usagePressureSrc.includes('deferIngest: false'),
     'الفصل صريح: الاستقبال الخفيف لا يُؤجَّل عند critical (deferIngest=false دائماً)');
   add('usage-pressure-defer-noncritical-only',
