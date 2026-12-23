@@ -22,6 +22,12 @@ export interface JobAutomationState {
   /** إجمالي التنفيذ التلقائي الناجح/الفاشل منذ بدء القياس. */
   autoExecutedCount: number;
   autoFailedCount: number;
+  /**
+   * متى أُوقف المفتاح تلقائياً عند الإقلاع (fail-closed). المفتاح المفعّل لا يعبر
+   * إعادة التشغيل: كل إقلاع/عودة قاعدة يبدأ معطَّلاً حتى يفعّله المالك في الجلسة.
+   */
+  disarmedAt?: string | null;
+  disarmReason?: 'boot' | null;
 }
 
 export function defaultJobAutomationState(): JobAutomationState {
@@ -32,6 +38,8 @@ export function defaultJobAutomationState(): JobAutomationState {
     lastAutoJobId: null,
     autoExecutedCount: 0,
     autoFailedCount: 0,
+    disarmedAt: null,
+    disarmReason: null,
   };
 }
 
@@ -48,7 +56,23 @@ export function normalizeJobAutomationState(raw: unknown): JobAutomationState {
     lastAutoJobId: typeof r.lastAutoJobId === 'string' ? r.lastAutoJobId : null,
     autoExecutedCount: Number.isFinite(r.autoExecutedCount) ? Math.max(0, Number(r.autoExecutedCount)) : 0,
     autoFailedCount: Number.isFinite(r.autoFailedCount) ? Math.max(0, Number(r.autoFailedCount)) : 0,
+    disarmedAt: typeof r.disarmedAt === 'string' ? r.disarmedAt : null,
+    disarmReason: r.disarmReason === 'boot' ? 'boot' : null,
   };
+}
+
+/**
+ * fail-closed عند الإقلاع: المفتاح المفعّل لا يعبر إعادة التشغيل/عودة القاعدة.
+ * يعيد الحالة الجديدة وهل تغيّر شيء (لكي تُحفظ مرة واحدة عند الإقلاع).
+ */
+export function disarmJobAutomationOnBoot(
+  state: JobAutomationState,
+  nowIso: string,
+): { state: JobAutomationState; changed: boolean } {
+  if (state.autoExecuteApproved !== true) {
+    return { state: { ...state, disarmedAt: nowIso, disarmReason: 'boot' }, changed: false };
+  }
+  return { state: { ...state, autoExecuteApproved: false, disarmedAt: nowIso, disarmReason: 'boot' }, changed: true };
 }
 
 /** يبدّل مفتاح التنفيذ التلقائي (للمالك). */
@@ -92,6 +116,8 @@ export function jobAutomationPublicBlock(state: JobAutomationState) {
     lastAutoJobId: state.lastAutoJobId,
     autoExecutedCount: state.autoExecutedCount,
     autoFailedCount: state.autoFailedCount,
+    disarmedAt: state.disarmedAt ?? null,
+    disarmReason: state.disarmReason ?? null,
     note: 'تنفيذ المهام المعتمدة تلقائياً عند حلول موعدها — معطَّل افتراضياً حتى يفعّله المالك صراحةً.',
   };
 }

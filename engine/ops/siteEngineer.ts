@@ -16,6 +16,7 @@
  */
 
 import { REPAIR_CYCLE_POLICY, pruneRepairState, type OwnerEscalation, type RepairCycle } from './repairCycle';
+import { emptyEngineerSafety, normalizeEngineerSafety, type EngineerSafetyState } from './engineerSelfHeal';
 
 export type EngineerModule =
   | 'core' | 'owner' | 'auth' | 'agents' | 'platforms' | 'external' | 'gate' | 'automation'
@@ -185,10 +186,12 @@ export interface EngineerState {
   repairCycles: Record<string, RepairCycle>;
   /** تصعيدات المالك المُرسلة (لمرة واحدة لكل سبب). */
   ownerEscalations: Record<string, OwnerEscalation>;
+  /** ضوابط الإصلاح الذاتي: مفتاح إيقاف/قاطع دائرة/سقف محاولات/اقتراحات المالك. */
+  safety: EngineerSafetyState;
 }
 
 export function emptyEngineerState(): EngineerState {
-  return { enabled: true, baseline: {}, notified: {}, incidents: {}, reports: [], actions: [], checks: 0, lastCheckAt: null, repairCycles: {}, ownerEscalations: {} };
+  return { enabled: true, baseline: {}, notified: {}, incidents: {}, reports: [], actions: [], checks: 0, lastCheckAt: null, repairCycles: {}, ownerEscalations: {}, safety: emptyEngineerSafety() };
 }
 
 /** تحميل آمن من المخزن (أي حقل تالف يُستبدل بالافتراضي). */
@@ -233,7 +236,7 @@ export function normalizeEngineerState(raw: any): EngineerState {
       ownerEscalations[k] = { code: e.code, reason: String(e.reason || '').slice(0, 300), link: String(e.link || 'live_room'), linkLabel: String(e.linkLabel || '').slice(0, 120), instructions: String(e.instructions || '').slice(0, 300), at: e.at, key: String(e.key || k), title: String(e.title || '').slice(0, 200) };
     }
   }
-  const state: EngineerState = { enabled: raw.enabled !== false, baseline, notified: numMap(raw.notified), incidents, reports, actions: Array.isArray(raw.actions) ? raw.actions.filter((x: any) => Number.isFinite(x)).slice(-50) : [], checks: Number(raw.checks) || 0, lastCheckAt: typeof raw.lastCheckAt === 'string' ? raw.lastCheckAt : null, repairCycles, ownerEscalations };
+  const state: EngineerState = { safety: normalizeEngineerSafety(raw.safety), enabled: raw.enabled !== false, baseline, notified: numMap(raw.notified), incidents, reports, actions: Array.isArray(raw.actions) ? raw.actions.filter((x: any) => Number.isFinite(x)).slice(-50) : [], checks: Number(raw.checks) || 0, lastCheckAt: typeof raw.lastCheckAt === 'string' ? raw.lastCheckAt : null, repairCycles, ownerEscalations };
   try { pruneRepairState(state, Date.now()); } catch { /* التقليم لا يُسقط التحميل */ }
   return state;
 }
