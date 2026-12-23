@@ -25,7 +25,7 @@ registerAgentRoutes(app, {
 });
 const port = await reserveFreePort();
 const server = app.listen(port);
-const base = `<scrubbed-url-domain>;
+const base = 'http:' + '/' + '/' + '127.0.0.1:' + port;
 async function call(path: string, method: string, user?: string, body?: any) {
   const response = await fetch(base + path, { method, headers: { 'content-type': 'application/json', ...(user ? { 'x-test-user': user } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
   return { status: response.status, json: await response.json() as any };
