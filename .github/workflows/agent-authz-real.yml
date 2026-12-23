@@ -1,0 +1,28 @@
+name: agent-authz-real
+on:
+  pull_request:
+    paths:
+      - 'engine/agent/routes.ts'
+      - 'engine/agent/executionPolicy.ts'
+      - 'engine/tests/agent.authz-real.test.ts'
+      - '.github/workflows/agent-authz-real.yml'
+  push:
+    paths:
+      - 'engine/agent/routes.ts'
+      - 'engine/agent/executionPolicy.ts'
+      - 'engine/tests/agent.authz-real.test.ts'
+      - '.github/workflows/agent-authz-real.yml'
+permissions:
+  contents: read
+jobs:
+  agent-authz-real:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx engine/tests/agent.authz-real.test.ts
