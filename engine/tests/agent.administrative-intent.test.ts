@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import { administrativeIntent, administrativePlan } from '../agent/administrativeIntent';
+assert.equal(administrativeIntent('حلل نتائج آخر مهمة ولا تشغل أي أداة'), 'previous_task');
+assert.equal(administrativeIntent('اعرض المهام المعلقة فقط'), 'jobs_read');
+assert.equal(administrativeIntent('شنو المهام المفتوحة؟'), 'jobs_read');
+assert.equal(administrativeIntent('افحص حالة النظام'), 'system_read');
+assert.equal(administrativeIntent('حلل التسويق'), null);
+assert.equal(administrativeIntent('اكتب خطة محتوى'), null);
+assert.equal(administrativeIntent('أنشئ مهمة جديدة'), null);
+assert.equal(administrativePlan('previous_task'), null);
+assert.deepEqual(administrativePlan('jobs_read')?.steps.map(s => s.toolId), ['jobs_list']);
+assert.deepEqual(administrativePlan('system_read')?.steps.map(s => s.toolId), ['system_health']);
+console.log('PASS Iraqi administrative intent routing');
