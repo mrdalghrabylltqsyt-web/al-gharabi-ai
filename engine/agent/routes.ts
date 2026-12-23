@@ -1,7 +1,7 @@
 import type express from 'express';
 import { AgentOrchestrator } from './orchestrator';
 import { AGENT_TOOLS } from './tools';
-import { describeToolParameters } from './planner';
+import { buildAgentPlan, describeToolParameters } from './planner';
 import { describeProviders, shouldUseCouncil, COUNCIL_PIPELINE, hasPrimaryProvider } from './providerRouter';
 import type { AgentOperator } from './permissions';
 import { requestedPolicy, isPlanAllowed } from './executionPolicy';
@@ -26,24 +26,28 @@ export function registerAgentRoutes(app: express.Express, deps: AgentRoutesDeps)
   app.get('/api/agent/providers', authenticateToken, (_req, res) => res.json({ success: true, providers: describeProviders(env), councilEnabled: shouldUseCouncil(env), councilPipeline: COUNCIL_PIPELINE, note: 'لا تُضاف أي مفاتيح وهمية؛ المزوّد غير المضبوط يظهر configured=false بلا اتصال.' }));
   app.get('/api/agent/tasks', authenticateToken, (req, res) => { const user = (req as any).user; const tasks = orchestrator.listTasks(user.id, operatorOf(user)); res.json({ success: true, count: tasks.length, tasks: tasks.slice(0, 50).map(taskView) }); });
   app.get('/api/agent/tasks/:id', authenticateToken, (req, res) => { const user = (req as any).user; const task = orchestrator.getTask(req.params.id); if (!task) return res.status(404).json({ success: false, error: 'مهمة غير موجودة.' }); if (user.role !== 'owner' && task.userId !== user.id) return res.status(403).json({ success: false, error: 'صلاحية مرفوضة: لا تملك الوصول لهذه المهمة.' }); res.json({ success: true, task: taskView(task) }); });
+  function preflight(task: string, mode: string, policyInput: unknown): { code: string; error: string; status: number } | null {
+    let policy;
+    try { policy = requestedPolicy(task, policyInput); }
+    catch { return { status: 400, code: 'INVALID_EXECUTION_POLICY', error: 'سياسة التنفيذ غير معروفة.' }; }
+    if (policy === 'no_tools') return { status: 409, code: 'NO_TOOLS_UNSUPPORTED', error: 'طلبت عدم تشغيل الأدوات. لن ننفذ خطة جديدة؛ راجع نتيجة المهمة المحفوظة.' };
+    const plan = buildAgentPlan(task, { explicitKind: mode !== 'auto' ? mode as any : undefined });
+    if (!isPlanAllowed(plan, policy)) return { status: 409, code: 'READ_ONLY_PLAN_REJECTED', error: 'الخطة تتضمن أدوات ليست للقراءة فقط؛ لم تُنشأ مهمة ولم تُنفذ أي أداة.' };
+    return null;
+  }
   app.post('/api/agent/tasks', authenticateToken, async (req, res) => {
     const user = (req as any).user; const operator = operatorOf(user);
     const task = typeof req.body?.task === 'string' ? req.body.task : '';
     if (!task.trim()) return res.status(400).json({ success: false, error: 'نص المهمة مطلوب.' });
-    let policy;
-    try { policy = requestedPolicy(task, req.body?.executionPolicy); }
-    catch { return res.status(400).json({ success: false, code: 'INVALID_EXECUTION_POLICY', error: 'سياسة التنفيذ غير معروفة.' }); }
-    // A no-tools request must never silently become a tool-executing plan.
-    // A separate authenticated result-analysis endpoint is needed to fulfil it.
-    if (policy === 'no_tools') return res.status(409).json({ success: false, code: 'NO_TOOLS_UNSUPPORTED', error: 'طلبت عدم تشغيل الأدوات. لن ننفذ خطة جديدة؛ استخدم عرض نتيجة المهمة السابقة حتى تتوفر آلية تحليل محفوظة.' });
     const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'auto';
+    const rejection = preflight(task, mode, req.body?.executionPolicy);
+    if (rejection) return res.status(rejection.status).json({ success: false, code: rejection.code, error: rejection.error });
     const headerKey = typeof req.headers['x-idempotency-key'] === 'string' ? req.headers['x-idempotency-key'].trim() : '';
     const idempotencyKey = (typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '') || headerKey || undefined;
     if (idempotencyKey) { const existing = orchestrator.findIdempotent(user.id, idempotencyKey); if (existing) return res.json({ success: true, duplicate: true, task: taskView(existing) }); }
     let record;
     try { record = orchestrator.createTask({ task, mode: mode as any, idempotencyKey, context: req.body?.context, operator, userId: user.id }); }
     catch (e: any) { return res.status(400).json({ success: false, error: String(e?.message || 'تعذر إنشاء المهمة.') }); }
-    if (!isPlanAllowed(record.plan, policy)) return res.status(409).json({ success: false, code: 'READ_ONLY_PLAN_REJECTED', error: 'الخطة تتضمن أدوات ليست للقراءة فقط؛ لم تُنفذ أي أداة.' });
     persistState(); const finished = await orchestrator.run(record.id, toolContextFor(operator, user.id)); persistState();
     res.status(201).json({ success: true, task: taskView(finished) });
   });
@@ -52,6 +56,8 @@ export function registerAgentRoutes(app: express.Express, deps: AgentRoutesDeps)
     const original = orchestrator.getTask(req.params.id);
     if (!original) return res.status(404).json({ success: false, error: 'مهمة غير موجودة.' });
     if (user.role !== 'owner' && original.userId !== user.id) return res.status(403).json({ success: false, error: 'صلاحية مرفوضة.' });
+    const rejection = preflight(original.task, original.mode, req.body?.executionPolicy);
+    if (rejection) return res.status(rejection.status).json({ success: false, code: rejection.code, error: rejection.error });
     const record = orchestrator.createTask({ task: original.task, mode: original.mode as any, operator, userId: user.id, context: original.contextSnapshot || undefined });
     persistState(); const finished = await orchestrator.run(record.id, toolContextFor(operator, user.id)); persistState();
     res.status(201).json({ success: true, task: taskView(finished) });
