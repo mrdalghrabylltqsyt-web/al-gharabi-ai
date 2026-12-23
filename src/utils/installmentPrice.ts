@@ -74,11 +74,13 @@ export function resolveInstallmentMonths(value: unknown): number | null {
 
 /**
  * الحساب الحتمي الكامل: سعر كاش صالح + مدة صالحة ⇒ سعر تقسيط + قسط شهري.
- * لا تُقبل قيم NaN ولا سالبة، ولا مدة < 1.
+ * لا تُقبل قيم NaN ولا سالبة، ولا مدة < 1، ولا ناتج خارج دقة الأعداد الصحيحة.
  */
 export function computeInstallmentPrice(input: InstallmentInput): InstallmentComputation {
   const cashPrice = Number(input?.cashPrice);
-  if (!Number.isFinite(cashPrice) || cashPrice <= 0) return { ok: false, error: 'cashPrice_invalid' };
+  if (!Number.isFinite(cashPrice) || cashPrice <= 0 || cashPrice > Number.MAX_SAFE_INTEGER) {
+    return { ok: false, error: 'cashPrice_invalid' };
+  }
 
   const markupRaw = input?.installmentMarkupPercent;
   const markup = markupRaw === undefined || markupRaw === null ? INSTALLMENT_MARKUP_PERCENT_DEFAULT : Number(markupRaw);
@@ -87,8 +89,16 @@ export function computeInstallmentPrice(input: InstallmentInput): InstallmentCom
   const months = resolveInstallmentMonths(input?.installmentMonths);
   if (months === null) return { ok: false, error: 'installmentMonths_invalid' };
 
-  const installmentPrice = Math.round(cashPrice * (1 + markup / 100));
+  const rawPrice = cashPrice * (1 + markup / 100);
+  // Never persist Infinity, NaN or imprecise integers as a customer quotation.
+  if (!Number.isFinite(rawPrice) || rawPrice > Number.MAX_SAFE_INTEGER) {
+    return { ok: false, error: 'installmentMarkup_invalid' };
+  }
+  const installmentPrice = Math.round(rawPrice);
   const monthlyInstallment = Math.ceil(installmentPrice / months);
+  if (!Number.isSafeInteger(installmentPrice) || !Number.isSafeInteger(monthlyInstallment)) {
+    return { ok: false, error: 'installmentMarkup_invalid' };
+  }
 
   return {
     ok: true,
