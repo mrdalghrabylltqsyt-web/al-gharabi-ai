@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { apiService } from '../../services/api';
 import { VoiceCommandInput } from './VoiceCommandInput';
+import { VoiceResponsePlayer } from './VoiceResponsePlayer';
 
 /** Brain analysis view: provider credentials remain on the server. */
 export const BrainCommandView: React.FC = () => {
@@ -89,7 +90,7 @@ export const BrainCommandView: React.FC = () => {
           {generatedBy && <span className="text-[10px] text-emerald-400 font-bold">{generatedBy}</span>}
         </div>
         {loading && <p className="text-xs text-blue-400 font-bold">جاري استدعاء المحرك الموحد لجميع المنصات...</p>}
-        {!loading && aiResponse && <div className="whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800 text-slate-200 text-xs">{aiResponse}</div>}
+        {!loading && aiResponse && <div className="space-y-3"><div className="whitespace-pre-wrap leading-relaxed bg-slate-950 p-4 rounded-xl border border-slate-800 text-slate-200 text-xs">{aiResponse}</div><VoiceResponsePlayer text={aiResponse} /></div>}
         {!loading && !aiResponse && <div className="text-center text-slate-500 py-10"><p className="text-sm">👈 قم بإدخال التفاصيل واضغط على الزر الأزرق لتوليد الاستراتيجية الموحدة لجميع وسائل التواصل الاجتماعي.</p></div>}
       </div>
     </div>
