@@ -8,10 +8,10 @@ export interface PermissionDecision {
 }
 const OPERATOR_PERMISSIONS: Record<AgentOperator, ReadonlyArray<ToolPermission>> = {
   staff: ['READ', 'EXECUTE'],
-  owner: ['READ', 'WRITE', 'EXECUTE', 'EXTERNAL_ACTION'],
+  owner: ['READ', 'WRITE', 'EXECUTE', 'EXTERNAL_ACTION', 'SENSITIVE'],
   system: ['READ', 'WRITE', 'EXECUTE'],
 };
-/** Fail closed: an external delegation, including YouTube, is not approval for a sensitive action. */
+/** Role entitlement is not execution approval. Sensitive actions must never use external delegation. */
 export function canUseTool(operator: AgentOperator, permission: ToolPermission): PermissionDecision {
   if (permission === 'SENSITIVE') {
     return {
