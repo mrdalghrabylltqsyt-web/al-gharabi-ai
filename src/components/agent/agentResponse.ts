@@ -1,5 +1,5 @@
-export type AgentResponse =
-  | { kind: 'task'; task: any }
+export type AgentTaskResponse = { kind: 'task'; task: { id: string; status: string; [key: string]: any } };
+export type AgentResponse = AgentTaskResponse
   | { kind: 'report'; task?: never; report: any; source: string; toolsExecutedForReport: number }
   | { kind: 'tasks'; task?: never; tasks: any[]; source: string }
   | { kind: 'status'; task?: never; status: any; source: string };
