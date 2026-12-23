@@ -6,7 +6,7 @@ import { classifyAgentResponse, type AgentResponse } from './agentResponse';
 
 type AgentTask = { id: string; task: string; status: string; verified?: boolean; error?: string | null; createdAt?: string; plan?: { summary?: string; steps?: Array<{ toolId: string; label: string }> } | null; journal?: Array<{ label: string; summary: string; ok: boolean; error?: string; toolId?: string }>; result?: { summary?: string; data?: Array<{ toolId: string; summary: string; output?: unknown }> } | null };
 const suggestions = ['حلل نتائج آخر مهمة ولا تشغل أي أداة', 'اعرض المهام المعلقة فقط', 'افحص حالة النظام', 'ما حالة المنصات وما ينقص للربط؟'];
-function TaskCard({ task, replay, busy }: { task: AgentTask; replay: (id: string) => void; busy: boolean }) {
+function TaskCard({ task, replay, busy }: { key?: React.Key; task: AgentTask; replay: (id: string) => void; busy: boolean }) {
   return <article className="rounded-2xl glass p-4 space-y-2 text-xs text-slate-200">
     <div className="flex justify-between gap-3"><h3 className="text-sm font-bold text-white">{task.task}</h3><span className="text-purple-300">{task.status}</span></div>
     {task.verified && <span className="inline-flex items-center gap-1 text-emerald-300"><ShieldCheck className="w-3 h-3" /> موثقة</span>}
