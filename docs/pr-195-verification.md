@@ -1,5 +1,6 @@
 # PR #195 verification checkpoint
 
-The agent UI response-classification audit was updated in commit `9472cd20bb37f55837749280774dfd9dbdf32284`.
-
-This commit requests a fresh run of the existing PR CI quality gates (`build`, `test` with real PostgreSQL, `dr`, `final-audit`, `docker`). No tests or protections are disabled. Merge remains blocked until all required checks succeed and the PR is reviewed.
+- Audit guard updated and verified in `9472cd20bb37f55837749280774dfd9dbdf32284`.
+- Generated search index synchronized with current UI source by GitHub Actions in `183b97763d2c09faf25f7c19b4c3846d7cbb1bb8`.
+- This change requests a new full PR CI run after the generated index is committed, including `npm test` with PostgreSQL, `final-audit`, `dr`, build and Docker.
+- All test gates remain enabled. Merge is blocked until every required check is green and review is complete.
