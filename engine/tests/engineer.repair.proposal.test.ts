@@ -18,6 +18,12 @@ assert.equal(proposal.requiresOwnerApproval, false);
 assert.ok(proposal.rootCauseHypothesis.startsWith('فرضية غير مؤكدة'));
 assert.ok(proposal.verification.includes('npm test'));
 assert.ok(proposal.regressionTest.includes('code-1'));
+assert.equal(proposal.failureInjection.length, 4);
+assert.ok(proposal.failureInjection.some((x) => x.includes('الاعتمادية')));
+assert.ok(proposal.recurrenceGuard.includes('code-1'));
+assert.equal(proposal.verificationLayers.length, 3);
+assert.ok(proposal.verificationLayers.some((x) => x.layer.includes('ما بعد النشر')));
+assert.ok(proposal.dependsOnServices.includes('providers') && proposal.dependsOnServices.includes('database'));
 
 // sensitive paths always require explicit owner approval.
 const sensitive = buildRepairProposal(group({ fp: 'wf', frame: '.github/workflows/ci.yml:10' }));

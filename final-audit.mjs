@@ -6429,6 +6429,49 @@ add('watcher-advisory-not-authority',
     read('engine/ops/engineerRepairProposal.ts').includes('autoExecute: false'),
     'مقترحات إصلاح الكود مراجعة بشرية فقط: مسار مالك + واجهة + فحص استباقي + لا تنفيذ تلقائي');
 
+  // 11ص) Engineer v3 final: الارتباط السببي + الترتيب بالاعتماديات + جاهزية النشر.
+  add('engineer-correlation-wired',
+    server.includes('app.get("/api/engineer/correlation", requireOwner') &&
+    server.includes('engineerCorrelationView(full)') &&
+    server.includes('correlateIncident(inc, deploys, signals, dependencies, patterns, nowMs)') &&
+    read('engine/ops/engineerCorrelation.ts').includes('safeToAutoApply: false') &&
+    read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/correlation'") &&
+    read('src/components/live/LiveBrainRoom.tsx').includes("patrolTab === 'v3'") &&
+    read('engine/tests/engineer.correlation.test.ts').includes('عطل جديد بلا أي دليل') &&
+    read('engine/tests/engineer.failure.injection.test.ts').includes('محاكاة أعطال معقدة'),
+    'الارتباط السببي موصول بالمالك والواجهة والفحص الاستباقي، ومختبر على عطل جديد بلا دليل');
+
+  add('engineer-remediation-wired',
+    server.includes('app.get("/api/engineer/remediation-plan", requireOwner') &&
+    server.includes('engineerRemediationView()') &&
+    server.includes('planRemediation(tasks)') &&
+    read('engine/ops/engineerRemediation.ts').includes('autoExecute: false') &&
+    read('engine/ops/engineerRemediation.ts').includes('owner_gated_dependency') &&
+    read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/remediation-plan'") &&
+    read('engine/tests/engineer.remediation.test.ts').includes('بوابة المالك') &&
+    read('engine/tests/engineer.remediation.test.ts').includes('دورة اعتماديات'),
+    'خطة الإصلاح مرتبة بالاعتماديات: دورة/بوابة مالك/عيب كود لا تُتجاوز، ولا تنفيذ تلقائي');
+
+  add('engineer-readiness-wired',
+    server.includes('app.get("/api/engineer/readiness", requireOwner') &&
+    server.includes('engineerReadinessView()') &&
+    server.includes('evaluateDeployReadiness({') &&
+    read('engine/ops/engineerReadiness.ts').includes("case 'ready'") === false &&
+    read('engine/ops/engineerReadiness.ts').includes("canCloseDeployIncident: verdict === 'ready'") &&
+    read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/readiness'") &&
+    read('src/components/live/LiveBrainRoom.tsx').includes('تصعيدات المالك') &&
+    read('engine/tests/engineer.readiness.test.ts').includes('دليل فارغ لا يغلق التصعيد') &&
+    read('engine/tests/engineer.v3.integration.test.ts').includes("readiness?.verdict, 'unknown'"),
+    'جاهزية ما بعد النشر وتصعيدات المالك موصولة ومختبرة: لا إغلاق ولا ادعاء جاهزية بلا دليل');
+
+  add('engineer-v3-live-verifier',
+    fs.existsSync(path.join(root, 'tools/verify-engineer-v3-live.mjs')) &&
+    read('tools/verify-engineer-v3-live.mjs').includes("'/api/engineer/readiness'") &&
+    read('tools/verify-engineer-v3-live.mjs').includes('GHARABI_EXPECTED_COMMIT') &&
+    pkg.scripts['verify:engineer-v3-live'] === 'node tools/verify-engineer-v3-live.mjs' &&
+    fs.existsSync(path.join(root, '.github/workflows/engineer-v3-final.yml')),
+    'أداة تحقق حي (قراءة فقط) + عمل CI مستقل لزيادة Engineer v3 النهائية');
+
   // 12) AGENTS.md: عدد فحوصات final-audit مطابق للفعلي (يُعَدّ من نص الملف نفسه).
   const auditCount = (read('final-audit.mjs').match(/^\s*add\(/gm) || []).length;
   add('agents-audit-count-accurate',

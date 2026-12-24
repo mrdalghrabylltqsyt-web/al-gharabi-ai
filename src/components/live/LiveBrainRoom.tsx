@@ -733,7 +733,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   // ويعرض نتيجة الفحص الحقيقية لذلك القسم.
   const patrol: any = eng?.patrol || null;
   const patrolMod = (k: string) => patrol?.modules?.[k] || null;
-  const [patrolTab, setPatrolTab] = useState<'defects' | 'proactive' | 'guard' | 'gaps' | 'reports' | 'diagnosis' | 'knowledge' | 'sections'>('defects');
+  const [patrolTab, setPatrolTab] = useState<'defects' | 'proactive' | 'guard' | 'gaps' | 'reports' | 'diagnosis' | 'knowledge' | 'v3' | 'sections'>('defects');
   const guardian: any = eng?.guardian || null;
   const guardianAlerts = (guardian?.guards?.failed || 0) + ((guardian?.security?.activeBlocks || []).length) + (guardian?.edge && !['ok', 'slow'].includes(guardian.edge.worst) ? 1 : 0);
   const guardianAct = async (kind: 'run' | 'unblock') => {
@@ -752,6 +752,11 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const eff: any = know?.effectiveness || null;
   const knowSummary: any = know?.summary || null;
   const proposals: any[] = eng?.codeProposals || [];
+  const correlation: any = eng?.correlation || null;
+  const remediation: any = eng?.remediation || null;
+  const readiness: any = eng?.readiness || null;
+  const v3Issues = (readiness?.verdict === 'blocked' ? 1 : 0) + (correlation?.items || []).filter((x: any) => x.novelty === 'novel').length;
+  const intlDeps = (deps: string[]) => (deps && deps.length ? ` · يعتمد على ${deps.length}` : '');
   const engDefect = async (fp: string, action: 'resolved' | 'ignored') => {
     setEngBusy(true);
     try { await apiService.markEngineerDefect(fp, action); showToast(action === 'resolved' ? 'عُلّم العطل «عولج» — إن عاد سيُفتح تلقائياً' : 'تُجوهل العطل'); void poll(); }
@@ -1249,7 +1254,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, margin: '6px 0' }}>
-                    {([['defects', `الأعطال الحقيقية (${defects?.summary?.open ?? 0})`], ['proactive', `الاستباقي (${(pro?.forecasts || []).length + (pro?.lastRound?.failed || 0)})`], ['guard', `🛡 الحارس${guardianAlerts ? ` (${guardianAlerts})` : ''}`], ['gaps', `ثغرات الإعداد (${(patrol?.gaps || []).length})`], ['reports', `التقارير (${(eng.reports || []).length})`], ['diagnosis', `التشخيص (${diag?.total ?? 0})`], ['knowledge', `المعرفة (${knowSummary?.total ?? 0})`], ['sections', 'تفاصيل القسم']] as const).map(([k, t]) => (
+                    {([['defects', `الأعطال الحقيقية (${defects?.summary?.open ?? 0})`], ['proactive', `الاستباقي (${(pro?.forecasts || []).length + (pro?.lastRound?.failed || 0)})`], ['guard', `🛡 الحارس${guardianAlerts ? ` (${guardianAlerts})` : ''}`], ['gaps', `ثغرات الإعداد (${(patrol?.gaps || []).length})`], ['reports', `التقارير (${(eng.reports || []).length})`], ['diagnosis', `التشخيص (${diag?.total ?? 0})`], ['knowledge', `المعرفة (${knowSummary?.total ?? 0})`], ['v3', `الجاهزية والارتباط${v3Issues ? ` (${v3Issues})` : ''}`], ['sections', 'تفاصيل القسم']] as const).map(([k, t]) => (
                       <button key={k} type="button" className={'lbr-tab' + (patrolTab === k ? ' on' : '')} onClick={() => setPatrolTab(k)}>{t}</button>
                     ))}
                   </div>
@@ -1529,6 +1534,10 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                                       <div><b>السبب المحتمل:</b> {p.rootCauseHypothesis}</div>
                                       <div><b>التعديل المقترح:</b> {p.proposedChange}</div>
                                       <div style={{ color: '#A5B4FC' }}><b>اختبار الانحدار:</b> {p.regressionTest}</div>
+                                      {(p.failureInjection || []).length > 0 && <div style={{ color: '#FCD34D' }}><b>محاكاة الفشل المطلوبة:</b> {(p.failureInjection || []).join(' · ')}</div>}
+                                      {p.recurrenceGuard ? <div><b>حراسة التكرار:</b> {p.recurrenceGuard}</div> : null}
+                                      {(p.verificationLayers || []).length > 0 && <div style={{ color: '#A5B4FC' }}><b>طبقات التحقق:</b> {(p.verificationLayers || []).map((x: any) => `${x.layer} (${x.evidence})`).join(' · ')}</div>}
+                                      {(p.dependsOnServices || []).length > 0 && <div><b>يعتمد على:</b> {(p.dependsOnServices || []).join(' · ')}</div>}
                                       <div style={{ color: '#6EE7B7' }}><b>التحقق:</b> {p.verification}</div>
                                       <div style={{ color: '#FCA5A5' }}><b>التراجع:</b> {p.rollback}</div>
                                     </div>
@@ -1537,6 +1546,61 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                               </div>
                             )}
                           </>}
+                      </>
+                    )}
+                    {patrolTab === 'v3' && (
+                      <>
+                        <h3 className="lbr-h" style={{ fontSize: 13, margin: '2px 0' }}>الجاهزية والارتباط السببي</h3>
+                        {!readiness
+                          ? <div style={{ fontSize: 12, color: '#93A1C3' }}>لا تقييم جاهزية بعد — يظهر بعد أول فحص شاشات أو افتح «افحص الآن».</div>
+                          : <>
+                            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: '#C9D3EA' }}>
+                              <span>حكم النسخة: <b style={{ color: readiness.verdict === 'ready' ? '#6EE7B7' : readiness.verdict === 'unknown' ? '#FCD34D' : '#F87171' }}>{readiness.verdict === 'ready' ? 'جاهزة' : readiness.verdict === 'degraded' ? 'تعمل بتحذير' : readiness.verdict === 'blocked' ? 'غير جاهزة' : 'غير معلومة'}</b></span>
+                              <span>إغلاق حادثة النشر: <b style={{ color: readiness.canCloseDeployIncident ? '#6EE7B7' : '#F87171' }}>{readiness.canCloseDeployIncident ? 'مسموح بدليل' : 'ممنوع بلا دليل'}</b></span>
+                              <span>التراجع: <b style={{ color: readiness.rollbackRecommended ? '#F87171' : '#6EE7B7' }}>{readiness.rollbackRecommended ? 'مرجّح' : 'غير مطلوب'}</b></span>
+                              <span>فحص الشاشات: <b>{readiness.probe ? `${readiness.probe.total - readiness.probe.failed}/${readiness.probe.total}` : '—'}</b></span>
+                            </div>
+                            <div style={{ fontSize: 11.5, lineHeight: 1.7, color: '#C9D3EA', marginTop: 4 }}>{readiness.summaryAr}</div>
+                            {(readiness.blockers || []).map((b: string, i: number) => <div key={`b${i}`} style={{ fontSize: 11, color: '#FCA5A5', lineHeight: 1.6 }}>⛔ {b}</div>)}
+                            {(readiness.warnings || []).map((w: string, i: number) => <div key={`w${i}`} style={{ fontSize: 11, color: '#FCD34D', lineHeight: 1.6 }}>⚠ {w}</div>)}
+                            {(readiness.evidence || []).map((e: string, i: number) => <div key={`e${i}`} style={{ fontSize: 10.5, color: '#93A1C3', lineHeight: 1.6 }}>✓ {e}</div>)}
+                            <div style={{ fontSize: 11, color: '#A5B4FC', marginTop: 3 }}><b>تصعيدات المالك:</b> {readiness.owner?.summaryAr || 'لا تصعيدات.'}</div>
+                            {(readiness.owner?.open || []).slice(0, 5).map((x: any) => (
+                              <div key={`o${x.key}${x.code}`} style={{ fontSize: 11, color: x.severity === 'critical' ? '#F87171' : '#FCD34D', lineHeight: 1.6 }}>👤 {x.title} <span className="lbr-mono" style={{ fontSize: 10, color: '#7C89AD' }}>{x.code}</span> — لم يُثبت زواله بعد.</div>
+                            ))}
+                          </>}
+                        <h3 className="lbr-h" style={{ fontSize: 13, margin: '8px 0 2px' }}>الارتباط السببي — فرضيات بدليل فقط</h3>
+                        <div style={{ fontSize: 11, color: '#93A1C3', lineHeight: 1.7 }}>{correlation?.summaryAr || 'لا ارتباطات محسوبة بعد.'} لا سبب مؤكد من الارتباط وحده، ولا تنفيذ تلقائي.</div>
+                        {(correlation?.items || []).slice(0, 8).map((c: any) => (
+                          <details key={c.incidentKey} className="lbr-eng-rep" style={{ borderColor: c.novelty === 'novel' ? '#FCD34D55' : '#A78BFA55' }}>
+                            <summary>
+                              <span className="lbr-eng-badge" style={{ borderColor: c.novelty === 'novel' ? '#FCD34D' : '#A78BFA', color: c.novelty === 'novel' ? '#FCD34D' : '#A78BFA' }}>{c.novelty === 'novel' ? 'بلا دليل كافٍ' : 'مرتبط بدليل'}</span>
+                              <span style={{ flex: 1, minWidth: 0 }}>{c.title}</span>
+                              <span className="lbr-mono" style={{ fontSize: 10, color: '#7C89AD', flex: 'none' }}>{c.deployRelation === 'after_deploy' ? 'بعد نشر' : c.deployRelation === 'before_deploy' ? 'قبل نشر' : 'بلا نشر'}</span>
+                            </summary>
+                            <div style={{ fontSize: 11.5, lineHeight: 1.7, color: '#C9D3EA', padding: '6px 2px 2px' }}>
+                              {(c.hypotheses || []).map((h: any, i: number) => (
+                                <div key={i} style={{ marginBottom: 4 }}>
+                                  <div><b>{h.kind === 'unknown' ? 'مجهول' : 'فرضية'}:</b> {h.cause} <span style={{ color: '#7C89AD' }}>({h.confidence === 'unknown' ? 'غير معروفة' : 'محتملة'} · وزن {h.score})</span></div>
+                                  {(h.evidence || []).length > 0 && <div style={{ color: '#93A1C3', fontSize: 11 }}>الدليل: {(h.evidence || []).join(' · ')}</div>}
+                                  <div style={{ color: '#FCD34D', fontSize: 11 }}>{h.recommendedAction}</div>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        ))}
+                        <h3 className="lbr-h" style={{ fontSize: 13, margin: '8px 0 2px' }}>خطة الإصلاح المرتبة بالاعتماديات</h3>
+                        <div style={{ fontSize: 11, color: '#93A1C3', lineHeight: 1.7 }}>{remediation?.summaryAr || 'لا مهام إصلاح مفتوحة.'} الترتيب يحترم ما يعتمد على غيره؛ البوابات لا تُتجاوز.</div>
+                        {(remediation?.plan?.executable || []).map((t: any) => (
+                          <div key={t.id} style={{ fontSize: 11.5, color: '#6EE7B7', lineHeight: 1.7 }}>{t.order}. {t.title} <span style={{ color: '#7C89AD' }}>({t.service} · آمن · لا تنفيذ تلقائي{intlDeps(t.dependencies)})</span></div>
+                        ))}
+                        {(remediation?.plan?.gated || []).map((t: any) => (
+                          <div key={t.id} style={{ fontSize: 11.5, color: '#FCD34D', lineHeight: 1.7 }}>🚪 {t.title} <span style={{ color: '#7C89AD' }}>({t.requiresOwner ? 'يحتاج موافقتك' : 'مراجعة'})</span></div>
+                        ))}
+                        {(remediation?.plan?.blocked || []).slice(0, 8).map((t: any, i: number) => (
+                          <div key={`${t.id}${i}`} style={{ fontSize: 11, color: '#FCA5A5', lineHeight: 1.7 }}>⛔ {t.title}: {t.detail}</div>
+                        ))}
+                        {(remediation?.plan?.cycles || []).length > 0 && <div style={{ fontSize: 11, color: '#F87171' }}>دورات اعتماديات محجوبة: {(remediation.plan.cycles as string[][]).map((c) => c.join(' ← ')).join(' · ')}</div>}
                       </>
                     )}
                   </div>

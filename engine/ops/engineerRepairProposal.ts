@@ -15,6 +15,14 @@ export interface RepairProposal {
   rootCauseHypothesis: string;
   proposedChange: string;
   regressionTest: string;
+  /** محاكاة فشل مطلوبة قبل الإصلاح: اعتمادية معطّلة، مهلة، تكرار حدث، وعودة بعد نشر. */
+  failureInjection: string[];
+  /** حراسة التكرار: ما يمنع عودة البصمة نفسها. */
+  recurrenceGuard: string;
+  /** طبقات التحقق المطلوبة قبل الإغلاق (كلها بدليل مطلوب). */
+  verificationLayers: Array<{ layer: string; evidence: string }>;
+  /** الخدمات التي تعتمد عليها المنطقة المصابة — ترتيب الإصلاح يحترمها. */
+  dependsOnServices: string[];
   verification: string;
   rollback: string;
   requiresOwnerApproval: boolean;
@@ -44,6 +52,14 @@ function suspectedFiles(g: DefectGroup): string[] {
   return out.slice(0, 5);
 }
 
+function dependsOnServices(files: string[]): string[] {
+  const out = new Set<string>(['database']);
+  if (files.some((f) => /engine\/social|engine\/ai|provider/i.test(f))) { out.add('providers'); }
+  if (files.some((f) => /engine\/dr|backup/i.test(f))) { out.add('backup'); }
+  if (files.some((f) => /server\.ts$|engine\/runtime|middleware/i.test(f))) { out.add('runtime'); }
+  return [...out];
+}
+
 export function buildRepairProposal(g: DefectGroup): RepairProposal {
   const files = suspectedFiles(g);
   const sensitive = files.some(sensitiveRepairPath);
@@ -57,6 +73,19 @@ export function buildRepairProposal(g: DefectGroup): RepairProposal {
     rootCauseHypothesis: `فرضية غير مؤكدة: ${clean(g.diagnosis || 'لم يتوفر سبب جذري مثبت')}`,
     proposedChange: clean(g.fix || 'تشخيص إضافي قبل أي تعديل'),
     regressionTest: `أضف اختبار انحدار يثبت غياب العطل: ${clean(g.title)} (البصمة ${g.fp})`,
+    failureInjection: [
+      `أنتج العطل نفسه على نسخة الاختبار ثم أثبت أن الإصلاح يمنعه (البصمة ${g.fp})`,
+      'اعطّل الاعتمادية الأولى (قاعدة البيانات/المزوّد) وأثبت أن الفشل مُعلن لا صامت',
+      'كرّر الحدث/الطلب نفسه (webhook replay أو retry) وأثبت عدم إنشاء أثر مكرر',
+      'أعد الحالة على النسخة السابقة ثم انشر الجديدة وأثبت غياب البصمة',
+    ],
+    recurrenceGuard: `بصمة ثابتة ${g.fp}: أي عودة تُعلَّم regression وتُفتح تلقائياً من سجل الأعطال.`,
+    verificationLayers: [
+      { layer: 'اختبار انحدار محلي', evidence: 'npm test + اختبار البصمة يفشل قبل الإصلاح وينجح بعده' },
+      { layer: 'بوابات البناء', evidence: 'npm run lint + npm run build + npm run final-audit' },
+      { layer: 'ما بعد النشر', evidence: 'غياب البصمة 6 ساعات على النسخة الجديدة + فحص شاشات ناجح' },
+    ],
+    dependsOnServices: dependsOnServices(files),
     verification: 'شغّل npm run lint && npm run build && npm test && npm run final-audit، ثم تحقق من غياب البصمة 6 ساعات على النسخة الجديدة.',
     rollback: 'أغلق طلب الدمج أو ارجع الـcommit — لا تغيير مخطط أو أسرار أو إعدادات إنتاج ضمن المقترح.',
     requiresOwnerApproval: sensitive,
