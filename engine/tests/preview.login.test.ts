@@ -79,7 +79,7 @@ async function run(): Promise<void> {
 
   // ---- الحالة 2: المتغير مضبوط => حراسة صارمة ----
   const cwdOn = mkdtempSync(join(tmpdir(), 'gharabi-preview-on-'));
-  const onPort = offPort + 1;
+  const onPort = await reserveFreePort();
   const onBase = `http://127.0.0.1:${onPort}`;
   let on: { proc: ChildProcess; log: () => string } | null = null;
   try {
@@ -143,7 +143,7 @@ async function run(): Promise<void> {
 
   // ---- الحالة 3: حدّ المحاولات يمنع تخمين التوكن بلا نهاية ----
   const cwdRl = mkdtempSync(join(tmpdir(), 'gharabi-preview-rl-'));
-  const rlPort = onPort + 1;
+  const rlPort = await reserveFreePort();
   const rlBase = `http://127.0.0.1:${rlPort}`;
   let rl: { proc: ChildProcess; log: () => string } | null = null;
   try {

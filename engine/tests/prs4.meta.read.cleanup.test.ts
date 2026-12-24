@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createFacebookMock, startFacebookMockServer } from './helpers/facebookMock';
-import { reserveFreePort } from './helpers/freePort';
+import { reserveFreePorts } from './helpers/freePort';
 
 let passed = 0;
 const failures: string[] = [];
@@ -32,9 +32,8 @@ function group(title: string): void { console.log(`\n▸ ${title}`); }
 const REPO_ROOT = process.cwd();
 const tsxCli = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
 const serverEntry = join(REPO_ROOT, 'server.ts');
-const APP_PORT = await reserveFreePort();
+const [APP_PORT, FB_PORT] = await reserveFreePorts(2);
 const BASE = `http://127.0.0.1:${APP_PORT}`;
-const FB_PORT = await reserveFreePort();
 const PREVIEW_TOKEN = randomBytes(24).toString('hex');
 const SESSION_SECRET = 'batch-secret-not-real';
 const FB_APP_SECRET = 'fb_test_app_secret_not_real_batch_123';
@@ -194,8 +193,7 @@ async function main(): Promise<void> {
   // على الكود القديم كان الطلب المجمّع يُهدر نداءً ويسجّل خطأً كل دورة.
   // ---------------------------------------------------------------------------
   {
-    const FB_PORT2 = FB_PORT + 1;
-    const APP_PORT2 = APP_PORT + 1;
+    const [FB_PORT2, APP_PORT2] = await reserveFreePorts(2);
     const BASE2 = `http://127.0.0.1:${APP_PORT2}`;
     const mock2 = await startFacebookMockServer(FB_PORT2, createFacebookMock({
       feedPosts,

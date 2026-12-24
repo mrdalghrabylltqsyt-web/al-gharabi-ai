@@ -241,7 +241,7 @@ async function main(): Promise<void> {
 
     group('10) عقد: بلا قاعدة (معرض بلا عنوان/سعر) ⇒ لا رقم ولا اختراع');
     const emptyStateDir = mkdtempSync(join(tmpdir(), 'gharabi-phase45-empty-'));
-    const emptyPort = APP_PORT + 1;
+    const emptyPort = await reserveFreePort();
     writeFileSync(join(emptyStateDir, '.gharabi-state.json'), JSON.stringify({
       schemaVersion: 16, savedAt: new Date().toISOString(),
       users: [{ id: 'owner', name: 'مالك', email: 'owner@example.invalid', role: 'owner', active: true, createdAt: new Date().toISOString() }],

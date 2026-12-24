@@ -214,10 +214,11 @@ async function run(): Promise<void> {
 
     // غياب الحالة canonical => 503 صريح بلا قرار مستقل.
     const app2 = buildApp(workspace, () => null);
-    const server2 = app2.listen(PORT + 1, '127.0.0.1');
+    const port2 = await reserveFreePort();
+    const server2 = app2.listen(port2, '127.0.0.1');
     await new Promise((r) => server2.once('listening', r));
     try {
-      const r = await fetch(`http://127.0.0.1:${PORT + 1}/api/social/manager/brain/decision`);
+      const r = await fetch(`http://127.0.0.1:${port2}/api/social/manager/brain/decision`);
       check('بلا عقل canonical => 503 لا قرار مستقل', r.status === 503 && (await r.json()).code === 'CENTRAL_BRAIN_NOT_AVAILABLE');
     } finally {
       server2.close();

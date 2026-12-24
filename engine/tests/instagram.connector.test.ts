@@ -38,7 +38,7 @@ import {
 } from '../social/instagram';
 import { createInstagramMock, startInstagramMockServer } from './helpers/instagramMock';
 import { signSession } from '../auth/sessions';
-import { reserveFreePort } from './helpers/freePort';
+import { reserveFreePort, reserveFreePorts } from './helpers/freePort';
 
 let passed = 0;
 const failures: string[] = [];
@@ -54,7 +54,7 @@ const serverEntry = join(REPO_ROOT, 'server.ts');
 // نطاقات منفصلة عن Facebook/بقية الاختبارات، وتتجنّب منافذ fetch المحظورة.
 const APP_PORT = await reserveFreePort();
 const BASE = `http://127.0.0.1:${APP_PORT}`;
-const IG_PORT = await reserveFreePort();
+const IG_PORTS = await reserveFreePorts(11);
 const PREVIEW_TOKEN = randomBytes(24).toString('hex');
 const SESSION_SECRET = 'instagram-connector-test-secret-not-real';
 const IG_APP_SECRET = 'ig_test_app_secret_not_real_1234567890';
@@ -241,7 +241,7 @@ async function integrationTests(): Promise<void> {
     workspace: { showroom: {}, products: [], posts: [], socialComments: [], socialReplies: [], socialApprovals: [] },
   }), 'utf8');
 
-  const mock = await startInstagramMockServer(IG_PORT, createInstagramMock());
+  const mock = await startInstagramMockServer(IG_PORTS[0], createInstagramMock());
   let app = startApp(mock.base);
   let currentApp = app;
   const auth = { 'Content-Type': 'application/json' } as Record<string, string>;
@@ -634,7 +634,7 @@ async function integrationTests(): Promise<void> {
       revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
       workspace: { showroom: {}, products: [], posts: [], socialComments: [], socialReplies: [], socialApprovals: [] },
     }), 'utf8');
-    const multiMock = await startInstagramMockServer(IG_PORT + 1, createInstagramMock({
+    const multiMock = await startInstagramMockServer(IG_PORTS[1], createInstagramMock({
       accounts: [
         { pageId: 'PAGE_A', pageName: 'معرض الغرابي للتقسيط', pageAccessToken: 'PAGE_TOKEN_A', igAccountId: '17841400000000001', igUsername: 'algharabi.gallery' },
         { pageId: 'PAGE_B', pageName: 'صفحة ثانية', pageAccessToken: 'PAGE_TOKEN_B', igAccountId: '17841400000000002', igUsername: 'second.account' },
@@ -669,7 +669,7 @@ async function integrationTests(): Promise<void> {
       revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
       workspace: { showroom: {}, products: [], posts: [], socialComments: [], socialReplies: [], socialApprovals: [] },
     }), 'utf8');
-    const noIgMock = await startInstagramMockServer(IG_PORT + 2, createInstagramMock({
+    const noIgMock = await startInstagramMockServer(IG_PORTS[2], createInstagramMock({
       accounts: [{ pageId: 'PAGE_NO_IG', pageName: 'صفحة بلا إنستغرام', pageAccessToken: 'PAGE_TOKEN_X', igAccountId: null, igUsername: null }],
     }));
     currentApp = startApp(noIgMock.base);
@@ -688,7 +688,7 @@ async function integrationTests(): Promise<void> {
     // ألا يُرسَل المالك إلى «حدث خطأ ما» بل تُعلن السبب الدقيق.
     group('20) تكامل: فحص الحوار يمنع إرسال المالك إلى «حدث خطأ ما»');
     await stop(currentApp.proc);
-    const dlgMock = await startInstagramMockServer(IG_PORT + 3, createInstagramMock({ dialogOutcome: 'invalid_app_id' }));
+    const dlgMock = await startInstagramMockServer(IG_PORTS[3], createInstagramMock({ dialogOutcome: 'invalid_app_id' }));
     currentApp = startApp(dlgMock.base);
     check('الخادم يقلع لفحص الحوار', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -704,7 +704,7 @@ async function integrationTests(): Promise<void> {
     // حوار مقبول: لا حجب.
     group('21) تكامل: حوار مقبول لا يُحجب (Instagram)');
     await stop(currentApp.proc);
-    const okMock = await startInstagramMockServer(IG_PORT + 4, createInstagramMock({ dialogOutcome: 'consent' }));
+    const okMock = await startInstagramMockServer(IG_PORTS[4], createInstagramMock({ dialogOutcome: 'consent' }));
     currentApp = startApp(okMock.base);
     check('الخادم يقلع لحوار مقبول', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -718,7 +718,7 @@ async function integrationTests(): Promise<void> {
     // التطبيق. يُحجب بتشخيص آمن بدل إرسال المالك إلى الفشل العام.
     group('22) تكامل: رفض Meta بـHTTP 500 يُحجب (Instagram)');
     await stop(currentApp.proc);
-    const h5Mock = await startInstagramMockServer(IG_PORT + 5, createInstagramMock({ dialogOutcome: 'http_500' }));
+    const h5Mock = await startInstagramMockServer(IG_PORTS[5], createInstagramMock({ dialogOutcome: 'http_500' }));
     currentApp = startApp(h5Mock.base);
     check('الخادم يقلع لفحص 500', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -740,7 +740,7 @@ async function integrationTests(): Promise<void> {
     // ويبقى الحجب الصارم متاحاً بمفتاح `META_ALLOW_SCOPE_WITHOUT_CONFIG=false`.
     group('23) تكامل: علم Business Login لا يحجب افتراضياً، والحجب الصارم بمفتاح صريح (Instagram)');
     await stop(currentApp.proc);
-    const bizMock = await startInstagramMockServer(IG_PORT + 6, createInstagramMock({ dialogOutcome: 'business_login_surface' }));
+    const bizMock = await startInstagramMockServer(IG_PORTS[6], createInstagramMock({ dialogOutcome: 'business_login_surface' }));
     currentApp = startApp(bizMock.base);
     check('الخادم يقلع لكشف واجهة Business Login', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -771,7 +771,7 @@ async function integrationTests(): Promise<void> {
     // config_id في التدفّق العادي فقط (onboarding مُعطّل)، لأن تدفّق الإعداد
     // الموحّد يتجاهله (وإرساله مع extras يُنتج رابطاً هجيناً ترده Meta بـ500).
     await stop(currentApp.proc);
-    const clsMock = await startInstagramMockServer(IG_PORT + 7, createInstagramMock({ dialogOutcome: 'classic_login_surface' }));
+    const clsMock = await startInstagramMockServer(IG_PORTS[7], createInstagramMock({ dialogOutcome: 'classic_login_surface' }));
     currentApp = startApp(clsMock.base, { INSTAGRAM_LOGIN_CONFIG_ID: '1003753455711313', INSTAGRAM_OAUTH_ONBOARDING: 'false' });
     check('الخادم يقلع بواجهة كلاسيكية + config_id', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -784,7 +784,7 @@ async function integrationTests(): Promise<void> {
     // oauth/setup بلا config_id: يعلن أن Configuration مطلوب لتطبيق Business
     // ويوجّه المالك لإنشائه (config_id هو المخرج المُثبت لعطل «حدث خطأ ما»).
     await stop(currentApp.proc);
-    const setupMock = await startInstagramMockServer(IG_PORT + 8, createInstagramMock());
+    const setupMock = await startInstagramMockServer(IG_PORTS[8], createInstagramMock());
     currentApp = startApp(setupMock.base);
     check('الخادم يقلع لفحص oauth/setup', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -801,7 +801,7 @@ async function integrationTests(): Promise<void> {
     // Configuration ID مضبوط: oauth/setup يعلن config_idUsed ومصدر الصلاحيات من
     // الConfiguration، ولا يُعلن extras (الConfiguration تحدّد تجربة الدخول).
     await stop(currentApp.proc);
-    const cfgSetupMock = await startInstagramMockServer(IG_PORT + 10, createInstagramMock());
+    const cfgSetupMock = await startInstagramMockServer(IG_PORTS[10], createInstagramMock());
     currentApp = startApp(cfgSetupMock.base, { INSTAGRAM_LOGIN_CONFIG_ID: '1003753455711313' });
     check('الخادم يقلع لفحص oauth/setup مع config_id', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -815,7 +815,7 @@ async function integrationTests(): Promise<void> {
     // مفتاح البيئة INSTAGRAM_OAUTH_ONBOARDING=false يحوّل الرابط إلى التدفّق
     // العادي (response_type=code) بلا extras — مخرج عطل Meta 1850019 بلا كود جديد.
     await stop(currentApp.proc);
-    const offMock = await startInstagramMockServer(IG_PORT + 9, createInstagramMock());
+    const offMock = await startInstagramMockServer(IG_PORTS[9], createInstagramMock());
     currentApp = startApp(offMock.base, { INSTAGRAM_OAUTH_ONBOARDING: 'false' });
     check('الخادم يقلع بتدفّق الإعداد معطّلاً', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());

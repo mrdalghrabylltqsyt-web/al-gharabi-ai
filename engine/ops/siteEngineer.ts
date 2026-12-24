@@ -15,6 +15,7 @@
  *  6. مهمة واحدة في كل مرة (العنكبوت في مكان واحد)، بمهلة لكل خطوة.
  */
 
+import { diagnoseIncident, normalizeDiagnosis, type Diagnosis } from './engineerDiagnosis';
 import { REPAIR_CYCLE_POLICY, pruneRepairState, type OwnerEscalation, type RepairCycle } from './repairCycle';
 
 export type EngineerModule =
@@ -167,9 +168,11 @@ export interface EngineerReport {
   rootCause?: string;
   action?: string;
   verificationResult?: string;
+  /** تشخيص الحادثة لحظة التقرير — يبقى بعد حذف الحادثة من الذاكرة. */
+  diagnosis?: Diagnosis;
 }
 
-export interface IncidentMemory { attempts: number; lastAttemptAt: number | null; escalatedAt: number | null; firstSeenAt: number; title?: string; module?: string }
+export interface IncidentMemory { attempts: number; lastAttemptAt: number | null; escalatedAt: number | null; firstSeenAt: number; title?: string; module?: string; diagnosis?: Diagnosis }
 export interface EngineerState {
   enabled: boolean;
   /** خط أساس السعة: أول قياس لحجم كل مجموعة (لحساب معدل النمو اليومي). يُجدَّد كل 7 أيام. */
@@ -195,12 +198,17 @@ export function emptyEngineerState(): EngineerState {
 export function normalizeEngineerState(raw: any): EngineerState {
   const base = emptyEngineerState();
   if (!raw || typeof raw !== 'object') return base;
-  const reports = Array.isArray(raw.reports) ? raw.reports.filter((r: any) => r && typeof r.id === 'string').slice(0, ENGINEER_POLICY.maxReports) : [];
+  const reports = Array.isArray(raw.reports) ? raw.reports.filter((r: any) => r && typeof r.id === 'string').slice(0, ENGINEER_POLICY.maxReports).map((r: any) => {
+    const d = normalizeDiagnosis(r.diagnosis, String(r.incidentKey || r.id));
+    const rest = { ...r };
+    delete rest.diagnosis;
+    return d ? { ...rest, diagnosis: d } : rest;
+  }) : [];
   const incidents: Record<string, IncidentMemory> = {};
   if (raw.incidents && typeof raw.incidents === 'object') {
     for (const [k, v] of Object.entries(raw.incidents as Record<string, any>)) {
       if (!v || typeof v !== 'object') continue;
-      incidents[k] = { attempts: Number(v.attempts) || 0, lastAttemptAt: Number.isFinite(v.lastAttemptAt) ? v.lastAttemptAt : null, escalatedAt: Number.isFinite(v.escalatedAt) ? v.escalatedAt : null, firstSeenAt: Number(v.firstSeenAt) || Date.now(), ...(typeof v.title === 'string' ? { title: v.title.slice(0, 200) } : {}), ...(typeof v.module === 'string' ? { module: v.module } : {}) };
+      incidents[k] = { attempts: Number(v.attempts) || 0, lastAttemptAt: Number.isFinite(v.lastAttemptAt) ? v.lastAttemptAt : null, escalatedAt: Number.isFinite(v.escalatedAt) ? v.escalatedAt : null, firstSeenAt: Number(v.firstSeenAt) || Date.now(), ...(typeof v.title === 'string' ? { title: v.title.slice(0, 200) } : {}), ...(typeof v.module === 'string' ? { module: v.module } : {}), ...(() => { const d = normalizeDiagnosis(v.diagnosis, k); return d ? { diagnosis: d } : {}; })() };
     }
   }
   const numMap = (o: any) => Object.fromEntries(Object.entries(o && typeof o === 'object' ? o : {}).filter(([, v]) => Number.isFinite(v as number))) as Record<string, number>;
@@ -298,6 +306,7 @@ export function trackIncidents(state: EngineerState, incidents: Incident[], nowM
     const m = state.incidents[inc.key] || (state.incidents[inc.key] = { attempts: 0, lastAttemptAt: null, escalatedAt: null, firstSeenAt: nowMs });
     m.title = inc.title;
     m.module = inc.module;
+    m.diagnosis = diagnoseIncident(inc);
   }
 }
 

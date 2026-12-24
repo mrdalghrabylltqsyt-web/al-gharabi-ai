@@ -751,6 +751,8 @@ import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publi
 import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
 import { detectIncidents, decideNext, trackIncidents, closeRecovered, closureReportAr, addReport, withTimeout, emptyEngineerState, normalizeEngineerState, incidentsFromPatrol, incidentsFromDefects, ENGINEER_POLICY, type EngineerState, type EngineerSnapshot, type Incident, type ReportStep, type EngineerReport } from "./engine/ops/siteEngineer";
+import { diagnoseIncident, verifiedOutcome } from "./engine/ops/engineerDiagnosis";
+import { engineerDiagnosisReports, engineerDiagnosisSummaryAr } from "./engine/ops/engineerReport";
 import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, slopePerHour, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
@@ -16624,6 +16626,7 @@ function engineerReport(inc: Incident, partial: Partial<EngineerReport> & { stat
     attempt: engineerMem(inc.key).attempts, startedAt: new Date(partial.startedMs).toISOString(), endedAt: new Date(end).toISOString(), durationMs: end - partial.startedMs,
     status: partial.status, steps: partial.steps, verification: partial.verification, summary: partial.summary, nextAction: partial.nextAction ?? null,
     rootCause: partial.rootCause, action: partial.action, verificationResult: partial.verificationResult,
+    diagnosis: engineerState.incidents[inc.key]?.diagnosis || diagnoseIncident(inc),
   };
 }
 
@@ -16707,11 +16710,13 @@ async function engineerRepair(inc: Incident): Promise<void> {
   const v = (() => { try { return plan.verify(t0); } catch (e: any) { return { ok: false, detail: String(e?.message || "تعذّر التحقق").slice(0, 120) }; } })();
   steps.push({ at: new Date().toISOString(), label: "التحقق من زوال العطل", ok: v.ok, detail: v.detail });
   recordVerification(cycle, { ok: v.ok, method: "live_check", detail: v.detail }, Date.now());
-  const detail = { rootCause: cycle.rootCause.summary, action: cycle.actionDetail, verification: v.ok ? v.detail : `لم يتحقق: ${v.detail}` };
-  if (v.ok) {
+  const diagnosis = engineerState.incidents[inc.key]?.diagnosis || diagnoseIncident(inc);
+  const outcome = verifiedOutcome(diagnosis, { checked: true, ok: v.ok, evidence: v.detail });
+  const detail = { rootCause: cycle.rootCause.summary, action: cycle.actionDetail, verification: outcome.status === "resolved" ? v.detail : `لم يتحقق: ${v.detail}` };
+  if (outcome.status === "resolved") {
     clearOwnerEscalation(engineerState.ownerEscalations, inc.key);
     addReport(engineerState, engineerReport(inc, {
-      status: "resolved", steps, verification: v.detail, summary: `أُصلح «${inc.title}» في المحاولة ${mem.attempts} وتحقّقتُ من زوال العطل.`,
+      status: "resolved", steps, verification: v.detail, summary: `${outcome.summary} (المحاولة ${mem.attempts}).`,
       startedMs: t0, rootCause: detail.rootCause, action: detail.action, verificationResult: v.detail,
     }));
     if (inc.kind === "defect_fix") defectRepairOutcome(String(inc.target), "fixed", `أُصلح وتحقّقتُ: ${v.detail}`, steps, detail);
@@ -17483,6 +17488,8 @@ function engineerView(full = true) {
     proactive: (() => { try { return proactiveView(full); } catch { return null; } })(),
     // دورة الإصلاح: الجذر ← الإجراء ← التحقق، وما بقي بيد المالك (مرة واحدة برابط جاهز).
     repair: (() => { try { const s = summarizeRepairCycles(engineerState.repairCycles, nowMs); return full ? s : { ...s, records: s.records.slice(0, 6) }; } catch { return null; } })(),
+    // تشخيص كل حادثة: سبب محتمل/مؤكد + دليل منقّى + معيار تحقق + حالة الإغلاق.
+    diagnosis: (() => { try { const items = engineerDiagnosisReports(engineerState); return { items: full ? items : items.slice(0, 12), summaryAr: engineerDiagnosisSummaryAr(engineerState), total: items.length }; } catch { return null; } })(),
     // الحارس: الأمن + الحرّاس + الحافة + الخطط المجانية + الخزن.
     guardian: (() => { try { return guardianView(full); } catch { return null; } })(),
   };
@@ -18003,6 +18010,17 @@ function proactiveView(full = true) {
 
 app.get("/api/engineer", requireOwner, (_req, res) => {
   res.json({ success: true, engineer: { ...engineerView(), reports: engineerState.reports } });
+});
+// تشخيص الأعطال: قراءة فقط من الذاكرة الدائمة، لا إجراء ولا ادّعاء نجاح بلا دليل.
+app.get("/api/engineer/diagnosis", requireOwner, (_req, res) => {
+  const items = engineerDiagnosisReports(engineerState);
+  res.json({
+    success: true,
+    generatedAt: new Date().toISOString(),
+    total: items.length,
+    items,
+    summaryAr: engineerDiagnosisSummaryAr(engineerState),
+  });
 });
 // دورة الإصلاح: كل عطل بسبب جذري/إجراء/تحقق، وما يحتاج المالك مرة واحدة برابط جاهز.
 app.get("/api/engineer/repair-cycles", requireOwner, (_req, res) => {
