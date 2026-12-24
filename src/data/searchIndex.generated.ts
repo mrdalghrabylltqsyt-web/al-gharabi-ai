@@ -1,6 +1,6 @@
 /**
  * مُولَّد آلياً بواسطة scripts/build-search-index.mjs — لا تعدّله يدوياً.
- * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (257 عنصراً).
+ * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (261 عنصراً).
  */
 export interface GeneratedSearchEntry { title: string; tab: string; kind: 'panel' | 'tab'; file: string }
 export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
@@ -185,7 +185,31 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "file": "src/components/calendar/ScheduledJobsPanel.tsx"
  },
  {
+  "title": "أحدث مهمة",
+  "tab": "central_agent",
+  "kind": "panel",
+  "file": "src/components/agent/CentralAgentConsole.tsx"
+ },
+ {
+  "title": "الأدوات",
+  "tab": "central_agent",
+  "kind": "panel",
+  "file": "src/components/agent/CentralAgentConsole.tsx"
+ },
+ {
   "title": "العقل المركزي — Central AI Agent",
+  "tab": "central_agent",
+  "kind": "panel",
+  "file": "src/components/agent/CentralAgentConsole.tsx"
+ },
+ {
+  "title": "تحليل أحدث تعليق (بيانات حقيقية من المصدر)",
+  "tab": "central_agent",
+  "kind": "panel",
+  "file": "src/components/agent/CentralAgentConsole.tsx"
+ },
+ {
+  "title": "سجل المهام السابقة",
   "tab": "central_agent",
   "kind": "panel",
   "file": "src/components/agent/CentralAgentConsole.tsx"
