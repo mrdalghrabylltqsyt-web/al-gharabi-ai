@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import { emptyLedger, type DefectGroup } from '../ops/defectLedger';
+import { knowledgeFromDefectLedger, suggestHypotheses } from '../ops/engineerKnowledge';
+import { diagnoseIncident } from '../ops/engineerDiagnosis';
+const ledger = emptyLedger();
+const group = { fp: 'x', kind: 'provider', status: 'resolved', title: 'Provider failure', samples: ['token=abc'], fix: 'retry', lastAt: '2026-01-01', repair: { outcome: 'fixed', closure: 'repair', rootCause: 'provider unavailable', action: 'safe read', verification: 'probe passed', verifiedAt: '2026-01-02' } } as DefectGroup;
+ledger.groups.x = group;
+assert.equal(knowledgeFromDefectLedger(ledger).length, 1);
+assert.equal(knowledgeFromDefectLedger(ledger, 0).length, 0);
+assert.ok(!JSON.stringify(knowledgeFromDefectLedger(ledger)).includes('abc'));
+const d = diagnoseIncident({ key: 'p', kind: 'youtube_errors', module: 'external', severity: 'warning', title: 'provider', evidence: ['failed'] });
+assert.equal(suggestHypotheses(d, knowledgeFromDefectLedger(ledger)).length, 2);
+ledger.groups.x = { ...group, repair: { ...group.repair!, verification: '' } };
+assert.equal(knowledgeFromDefectLedger(ledger).length, 0);
+ledger.groups.x = { ...group, status: 'open' };
+assert.equal(knowledgeFromDefectLedger(ledger).length, 0);
+console.log('engineer knowledge ledger safeguards passed');
