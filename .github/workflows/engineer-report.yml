@@ -1,0 +1,27 @@
+name: Engineer report safeguards
+on:
+  pull_request:
+    paths:
+      - 'engine/ops/engineerReport.ts'
+      - 'engine/tests/engineer.report.test.ts'
+      - '.github/workflows/engineer-report.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/ops/engineerReport.ts'
+      - 'engine/tests/engineer.report.test.ts'
+      - '.github/workflows/engineer-report.yml'
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install tsx engine/tests/engineer.report.test.ts
+      - run: npx --no-install tsc --noEmit

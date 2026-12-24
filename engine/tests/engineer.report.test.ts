@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import { emptyEngineerState } from '../ops/siteEngineer';
+import { diagnoseIncident } from '../ops/engineerDiagnosis';
+import { engineerDiagnosisReports, engineerDiagnosisSummaryAr } from '../ops/engineerReport';
+const state = emptyEngineerState();
+assert.equal(engineerDiagnosisReports(state).length, 0);
+const diagnosis = diagnoseIncident({ key: 'storage_down', kind: 'storage_down', module: 'storage', severity: 'critical', title: 'فشل', evidence: ['database unavailable'], needsOwner: 'تحقق من الاتصال' });
+state.incidents.storage_down = { attempts: 0, lastAttemptAt: null, escalatedAt: null, firstSeenAt: Date.now(), title: 'قاعدة البيانات', diagnosis };
+const reports = engineerDiagnosisReports(state);
+assert.equal(reports.length, 1);
+assert.equal(reports[0].status, 'escalated');
+assert.equal(reports[0].verificationEvidence, null);
+assert.ok(engineerDiagnosisSummaryAr(state).includes('بانتظار المالك'));
+console.log('engineer report guard: passed');
