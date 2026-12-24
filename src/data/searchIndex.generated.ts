@@ -1,6 +1,6 @@
 /**
  * مُولَّد آلياً بواسطة scripts/build-search-index.mjs — لا تعدّله يدوياً.
- * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (267 عنصراً).
+ * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (271 عنصراً).
  */
 export interface GeneratedSearchEntry { title: string; tab: string; kind: 'panel' | 'tab'; file: string }
 export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
@@ -809,6 +809,18 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {
+  "title": "المبيعات والأرباح",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
+  "title": "المبيعات والأرباح والزبائن المؤهلون",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
   "title": "المخطط الحي",
   "tab": "live_room",
   "kind": "panel",
@@ -957,6 +969,18 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "tab": "live_room",
   "kind": "panel",
   "file": "src/components/live/LiveControlCenter.tsx"
+ },
+ {
+  "title": "قدرات المشروع — 13 قسماً افتح للتفاصيل ←",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
+  "title": "قدرات المشروع ووظائفه",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {
   "title": "ما أغلقه المهندس مؤخراً",

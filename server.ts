@@ -16167,7 +16167,13 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
   const platforms = SUPPORTED_PLATFORMS.map((p: any) => {
     const c: any = platformConnections.get(p.id);
     const connected = Boolean(c?.status === "connected" && c?.providerVerified === true);
-    return { id: p.id, connected, partial: connected ? partialOf(p.id) : null };
+    // القدرات من سجل الموصلات نفسه (لا ادعاء اتصال): تُعرض مع الحالة الحقيقية في الشاشة الحية.
+    return {
+      id: p.id, name: p.name, connected,
+      partial: connected ? partialOf(p.id) : null,
+      capabilities: Array.isArray(p.capabilities) ? p.capabilities : [],
+      realConnector: Boolean(p.realConnector),
+    };
   });
   const records = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated && (r?.providerPostId || r?.externalVideoId) && (r?.state === "published" || r?.state === "scheduled"));
   const metaFailing = Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>).filter(([, st]) => Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES).map(([p]) => p);
@@ -16328,6 +16334,34 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
         latest: useReady ? { platform: platformAr(String(latestReady!.platform || "")), text: String(latestReady!.text || "").slice(0, 140), at: latestReady!.at || null }
           : latest ? { platform: platformAr(String(latest.platform || "")), text: String(latest.text || "").slice(0, 140), at: latest.createdAt || null } : null,
       };
+    })(),
+    // المبيعات والأرباح والعملاء المؤهلون ومصادرهم — من السجلات الحقيقية فقط.
+    // قيمة المبيعات ليست ربحاً: netProfit يبقى null حتى تكتمل كل المدخلات (profitAccounting).
+    business: (() => {
+      try {
+        const month = monthKeyOf(new Date(nowMs).toISOString()) || "";
+        const stmt = buildProfitStatement({ monthKey: month, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
+        const terminal = ["WON", "LOST", "CLOSED"];
+        const openLeads = commercialLeads.filter((l: any) => !l.archived && !terminal.includes(String(l.stage || "")));
+        const qualifiedStages = ["QUALIFIED", "NEGOTIATING", "PROPOSAL_PENDING"];
+        const qualified = openLeads.filter((l: any) => qualifiedStages.includes(String(l.stage || ""))).length;
+        const monthSales = commercialSales.filter((s: any) => monthKeyOf(s.recordedAt) === month);
+        const countBy = (rows: any[], pick: (r: any) => unknown) => {
+          const m: Record<string, number> = {};
+          for (const r of rows) { const p = String(pick(r) || "unknown"); m[p] = (m[p] || 0) + 1; }
+          return Object.entries(m).map(([platform, count]) => ({ platform, label: platformAr(platform), count })).sort((a, b) => b.count - a.count);
+        };
+        const lastSaleAt = commercialSales.map((s: any) => String(s.recordedAt || "")).filter(Boolean).sort().slice(-1)[0] || null;
+        return {
+          month,
+          sales: { count: stmt.totals.salesCount, contractedSales: stmt.totals.contractedSales, netRevenue: stmt.totals.netRevenue, returns: stmt.totals.returns },
+          profit: { status: stmt.status, netProfit: stmt.totals.netProfit, grossProfitKnownScope: stmt.totals.grossProfitKnownScope, missingInputs: stmt.missingInputs.length, note: stmt.note },
+          leads: { open: openLeads.length, qualified, won: commercialLeads.filter((l: any) => String(l.stage || "") === "WON").length },
+          leadSources: countBy(openLeads, (l: any) => l.platform),
+          salesBySource: countBy(monthSales, (s: any) => s.sourcePlatform),
+          lastSaleAt,
+        };
+      } catch { return null; }
     })(),
   });
 });
