@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { createCommercialLead, mergeCommercialInteraction, defaultNegotiationLimits, evaluateNegotiation, buildCommercialProposal, confirmCommercialProposal, nextFollowUpAt } from '../commercial/commercialBrain';
+import { createCommercialLead, mergeCommercialInteraction, defaultNegotiationLimits, evaluateNegotiation, buildCommercialProposal, confirmCommercialProposal, nextFollowUpAt, type InboundInteraction } from '../commercial/commercialBrain';
 import { buildCommercialSaleRecord, buildMonthlyCommercialReport } from '../commercial/commercialSales';
 import { buildVerifiedLeadCohort } from '../commercial/verifiedCohort';
 
-// Synthetic fixture only: tests internal business logic, never contacts real customers or platforms.
+// Synthetic fixture only; no external publishing, messaging, or actual sale.
 const at = '2026-10-13T10:00:00Z';
-const first = { externalId: 'evt-1', platform: 'facebook', conversationId: 'thread-1', customerName: 'اختبار', text: 'كم قسط الثلاجة؟', at, fromCustomer: true, classification: { isBusinessInquiry: true, topic: 'price' } };
+const first: InboundInteraction = { externalId: 'evt-1', platform: 'facebook', conversationId: 'thread-1', customerName: 'اختبار', text: 'كم قسط الثلاجة؟', at, fromCustomer: true, classification: { isBusinessInquiry: true, intent: 'business_inquiry', topic: 'price', isSpam: false } };
 const lead = createCommercialLead(first);
 assert.equal(lead.stage, 'QUALIFIED');
-assert.equal(mergeCommercialInteraction(lead, first).touches, 1, 'duplicate inbound event');
-assert.equal(nextFollowUpAt(lead), null, 'no follow-up before business reply');
+assert.equal(mergeCommercialInteraction(lead, first).touches, 1);
+assert.equal(nextFollowUpAt(lead), null);
 const negotiation = evaluateNegotiation({ cashPrice: 1_000_000, requestedDiscountPercent: 3, installmentMonths: 10, limits: defaultNegotiationLimits() });
 assert.equal(negotiation.outcome, 'accept');
 const proposal = buildCommercialProposal({ id: 'proposal-1', product: { id: 'fridge-1', name: 'ثلاجة', cashPrice: 1_000_000 }, negotiation, installmentMonths: 10, at });
@@ -24,10 +24,10 @@ assert.ok(sale);
 assert.equal(buildCommercialSaleRecord({ id: 'bad', productName: 'ثلاجة', amount: 0, recordedBy: 'owner', recordedAt: at }), null);
 const monthly = buildMonthlyCommercialReport({ monthKey: '2026-11', leads: [lead], sales: [sale] });
 assert.equal(monthly.totals.sales, 1);
-assert.equal(monthly.totals.inquiries, 0, 'monthly inquiries do not imply same-month cohort');
+assert.equal(monthly.totals.inquiries, 0);
 const cohort = buildVerifiedLeadCohort('2026-10', [{ id: lead.id, platform: lead.platform, createdAt: lead.createdAt }], [sale, sale]);
 assert.equal(cohort[0].convertedLeads, 1);
-assert.equal(cohort[0].attributedSales, 1, 'duplicate sale must not inflate conversion');
+assert.equal(cohort[0].attributedSales, 1);
 assert.equal(cohort[0].attributedSalesValue, 970_000);
 assert.equal(cohort[0].conversionRate, 1);
 assert.equal(buildVerifiedLeadCohort('2026-10', [{ id: lead.id, platform: lead.platform, createdAt: lead.createdAt }], [{ ...sale, sourcePlatform: 'instagram' }])[0].convertedLeads, 0);
