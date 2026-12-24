@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import { createCommercialLead, mergeCommercialInteraction, defaultNegotiationLimits, evaluateNegotiation, buildCommercialProposal, confirmCommercialProposal, nextFollowUpAt } from '../commercial/commercialBrain';
+import { buildCommercialSaleRecord, buildMonthlyCommercialReport } from '../commercial/commercialSales';
+import { buildVerifiedLeadCohort } from '../commercial/verifiedCohort';
+
+// Synthetic fixture only: tests internal business logic, never contacts real customers or platforms.
+const at = '2026-10-13T10:00:00Z';
+const first = { externalId: 'evt-1', platform: 'facebook', conversationId: 'thread-1', customerName: 'اختبار', text: 'كم قسط الثلاجة؟', at, fromCustomer: true, classification: { isBusinessInquiry: true, topic: 'price' } };
+const lead = createCommercialLead(first);
+assert.equal(lead.stage, 'QUALIFIED');
+assert.equal(mergeCommercialInteraction(lead, first).touches, 1, 'duplicate inbound event');
+assert.equal(nextFollowUpAt(lead), null, 'no follow-up before business reply');
+const negotiation = evaluateNegotiation({ cashPrice: 1_000_000, requestedDiscountPercent: 3, installmentMonths: 10, limits: defaultNegotiationLimits() });
+assert.equal(negotiation.outcome, 'accept');
+const proposal = buildCommercialProposal({ id: 'proposal-1', product: { id: 'fridge-1', name: 'ثلاجة', cashPrice: 1_000_000 }, negotiation, installmentMonths: 10, at });
+assert.ok(proposal);
+const pending = { ...lead, stage: 'PROPOSAL_PENDING' as const, pendingProposal: proposal };
+assert.equal(confirmCommercialProposal({ lead: pending, proposalId: 'proposal-1', confirmedBy: 'unauthorized', allowed: false, at }).ok, false);
+const confirmation = confirmCommercialProposal({ lead: pending, proposalId: 'proposal-1', confirmedBy: 'owner', allowed: true, at });
+assert.equal(confirmation.leadStage, 'WON');
+assert.equal(confirmation.proposal?.status, 'confirmed');
+const sale = buildCommercialSaleRecord({ id: 'sale-1', leadId: lead.id, conversationId: lead.conversationId, sourcePlatform: lead.platform, productId: 'fridge-1', productName: 'ثلاجة', amount: negotiation.finalPrice, recordedBy: 'owner', recordedAt: '2026-11-01T10:00:00Z' });
+assert.ok(sale);
+assert.equal(buildCommercialSaleRecord({ id: 'bad', productName: 'ثلاجة', amount: 0, recordedBy: 'owner', recordedAt: at }), null);
+const monthly = buildMonthlyCommercialReport({ monthKey: '2026-11', leads: [lead], sales: [sale] });
+assert.equal(monthly.totals.sales, 1);
+assert.equal(monthly.totals.inquiries, 0, 'monthly inquiries do not imply same-month cohort');
+const cohort = buildVerifiedLeadCohort('2026-10', [{ id: lead.id, platform: lead.platform, createdAt: lead.createdAt }], [sale, sale]);
+assert.equal(cohort[0].convertedLeads, 1);
+assert.equal(cohort[0].attributedSales, 1, 'duplicate sale must not inflate conversion');
+assert.equal(cohort[0].attributedSalesValue, 970_000);
+assert.equal(cohort[0].conversionRate, 1);
+assert.equal(buildVerifiedLeadCohort('2026-10', [{ id: lead.id, platform: lead.platform, createdAt: lead.createdAt }], [{ ...sale, sourcePlatform: 'instagram' }])[0].convertedLeads, 0);
+console.log('sales funnel simulated business-logic acceptance passed');
