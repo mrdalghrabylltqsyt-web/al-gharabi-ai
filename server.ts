@@ -102,6 +102,7 @@ import {
   buildMonthlyCommercialReport,
   monthKeyOf,
 } from "./engine/commercial/commercialSales";
+import { buildProfitStatement, buildProfitExpense, buildProfitReturn, normalizeProfitExpense, normalizeProfitReturn, type ProfitExpense, type ProfitReturnRecord } from "./engine/commercial/profitAccounting";
 import {
   type JobAutomationState,
   defaultJobAutomationState,
@@ -10388,6 +10389,10 @@ let commercialOwnerDecisions: CommercialOwnerDecision[] = [];
  * نفسه (بلا جدول جديد — قرار المالك). لا يُخترع سجل: يلزم مبلغ موجب + اسم منتج.
  */
 let commercialSales: CommercialSaleRecord[] = [];
+/** مصروفات ومرتجعات مسجّلة من المالك لحساب الربح الصادق (داخل نفس مفتاح الحالة، بلا جدول). */
+let commercialExpenses: ProfitExpense[] = [];
+let commercialReturns: ProfitReturnRecord[] = [];
+const COMMERCIAL_MAX_PROFIT_ROWS = 2000;
 const COMMERCIAL_MAX_SALES = 5000;
 
 /**
@@ -10561,6 +10566,8 @@ async function persistCommercialLeads(): Promise<void> {
       ownerDecisions: commercialOwnerDecisions.slice(0, COMMERCIAL_MAX_DECISIONS),
       // B8: سجل المبيعات المرتبط بالمحادثة (بلا جدول جديد — نفس المفتاح).
       sales: commercialSales.slice(0, COMMERCIAL_MAX_SALES),
+      profitExpenses: commercialExpenses.slice(-COMMERCIAL_MAX_PROFIT_ROWS),
+      profitReturns: commercialReturns.slice(-COMMERCIAL_MAX_PROFIT_ROWS),
       // PR-A: طلبات الموافقة على الإرسال الآلي (بلا إرسال) — تصمد بعد restart.
       outboundApprovals: outboundApprovals.slice(0, OUTBOUND_APPROVALS_MAX),
       // N2: قفل دورة العقل التجاري يُحفظ هنا (بلا سرّ) فيصمد/يُبطل صراحةً عند الإغلاق.
@@ -10587,6 +10594,13 @@ function applyCommercialStateSnapshot(raw: any): void {
   // B8: سجل المبيعات المرتبط بالمحادثة (توافق خلفي: غيابه ⇒ لا سجلات).
   commercialSales = Array.isArray(raw.sales)
     ? (raw.sales as unknown[]).map(normalizeCommercialSaleRecord).filter((x): x is CommercialSaleRecord => x !== null).slice(0, COMMERCIAL_MAX_SALES)
+    : [];
+  // مصروفات/مرتجعات الربح (توافق خلفي: غيابها ⇒ لا سجلات، فلا يُعلن ربح).
+  commercialExpenses = Array.isArray(raw.profitExpenses)
+    ? (raw.profitExpenses as unknown[]).map(normalizeProfitExpense).filter((x): x is ProfitExpense => x !== null).slice(-COMMERCIAL_MAX_PROFIT_ROWS)
+    : [];
+  commercialReturns = Array.isArray(raw.profitReturns)
+    ? (raw.profitReturns as unknown[]).map(normalizeProfitReturn).filter((x): x is ProfitReturnRecord => x !== null).slice(-COMMERCIAL_MAX_PROFIT_ROWS)
     : [];
   // PR-A: طلبات الموافقة على الإرسال الآلي (توافق خلفي: غيابها ⇒ لا طلبات).
   outboundApprovals = normalizeOutboundApprovals(raw.outboundApprovals, OUTBOUND_APPROVALS_MAX);
@@ -12033,7 +12047,9 @@ app.get("/api/commercial/monthly-report", authenticateToken, (req, res) => {
     leads: commercialLeads.map((l) => ({ platform: l.platform, createdAt: l.createdAt })),
     sales: commercialSales,
   });
-  res.json({ success: true, ...report, note: 'تقرير حتمي من السجلات الحقيقية فقط (لا تقدير ولا اختراع).' });
+  // قيمة المبيعات ليست ربحاً: نضيف قائمة ربح صادقة تُعلن النقص بدل التقدير.
+  const profit = buildProfitStatement({ monthKey: month, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
+  res.json({ success: true, ...report, profit, note: 'تقرير حتمي من السجلات الحقيقية فقط (لا تقدير ولا اختراع). قيمة المبيعات ليست صافي ربح.' });
 });
 
 app.post("/api/agent/commercial/run", requireOwner, async (_req, res) => {
@@ -17446,6 +17462,40 @@ app.get("/api/engineer/guardian", requireOwner, (_req, res) => {
   res.json({ success: true, guardian: guardianView(true) });
 });
 /** حارس ميزانية Neon (للمالك): الرقم الفعلي أو «غير مقاس» بصراحة، ونافذة العمل الحالية. */
+/** مصروف مسجّل من المالك (بيانات حقيقية لحساب الربح؛ بلا تقدير). */
+app.post("/api/owner/profit/expenses", requireOwner, (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const expense = buildProfitExpense({ id: workspaceId('pexp'), month: req.body?.month, amount: req.body?.amount, note: req.body?.note, recordedBy: user.id, recordedAt: new Date().toISOString() });
+  if (!expense) return res.status(400).json({ success: false, code: 'EXPENSE_INVALID', error: 'مصروف غير صالح: يلزم شهر YYYY-MM ومبلغ صحيح موجب وبيان.' });
+  commercialExpenses.unshift(expense);
+  if (commercialExpenses.length > COMMERCIAL_MAX_PROFIT_ROWS) commercialExpenses.length = COMMERCIAL_MAX_PROFIT_ROWS;
+  void persistCommercialLeads();
+  audit(user.id, 'profit_expense_recorded', `${expense.month}:${expense.amount}`);
+  res.status(201).json({ success: true, expense });
+});
+
+/** مرتجع مسجّل مرتبط ببيعة (يُخصم من إيراد الصفقة نفسها فقط). */
+app.post("/api/owner/profit/returns", requireOwner, (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const saleId = String(req.body?.saleId || '').trim();
+  if (!saleId || !commercialSales.some((s) => s.id === saleId)) return res.status(404).json({ success: false, code: 'SALE_NOT_FOUND', error: 'بيعة غير موجودة بهذا المعرّف.' });
+  const record = buildProfitReturn({ id: workspaceId('pret'), saleId, amount: req.body?.amount, reason: req.body?.reason, recordedBy: user.id, recordedAt: new Date().toISOString() });
+  if (!record) return res.status(400).json({ success: false, code: 'RETURN_INVALID', error: 'مرتجع غير صالح: يلزم مبلغ صحيح موجب.' });
+  commercialReturns.unshift(record);
+  if (commercialReturns.length > COMMERCIAL_MAX_PROFIT_ROWS) commercialReturns.length = COMMERCIAL_MAX_PROFIT_ROWS;
+  void persistCommercialLeads();
+  audit(user.id, 'profit_return_recorded', `${record.saleId}:${record.amount}`);
+  res.status(201).json({ success: true, return: record });
+});
+
+/** قائمة الربح الشهرية: صافي ربح لا يُعلن إلا بكل المدخلات المسجّلة. */
+app.get("/api/owner/profit/statement", requireOwner, (req, res) => {
+  const requested = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+  const month = /^\d{4}-\d{2}$/.test(requested) ? requested : (monthKeyOf(new Date().toISOString()) || '');
+  const statement = buildProfitStatement({ monthKey: month, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
+  res.json({ success: true, statement, inputs: { expenses: commercialExpenses.filter((e) => e.month === month).length, returns: commercialReturns.length, productsWithCost: workspace.products.filter((p: any) => Number.isSafeInteger(Number(p?.purchaseCost)) && Number(p.purchaseCost) > 0).length } });
+});
+
 /**
  * مصدر الأسعار وشروط التقسيط لكل منتج (Issue #191) — قراءة فقط للمالك.
  * يعرض ما لا يجوز اقتباسه للزبون (سعر مفقود/غير آمن/قديم، حقول تقسيط متناقضة)
@@ -18494,7 +18544,9 @@ app.post("/api/workspace/products", authenticateToken, (req, res) => {
     image: cleanText(b.image, 500), inStock: b.inStock !== false, stockQuantity: Number.isFinite(Number(b.stockQuantity)) ? Math.max(0, Math.floor(Number(b.stockQuantity))) : 0, reorderLevel: Number.isFinite(Number(b.reorderLevel)) ? Math.max(0, Math.floor(Number(b.reorderLevel))) : 0, featured: b.featured === true,
     specs: Array.isArray(b.specs) ? b.specs.filter((x: any) => typeof x === "string").slice(0, 30).map((x: string) => x.trim().slice(0, 200)) : [],
     installmentOptions: Array.isArray(b.installmentOptions) ? b.installmentOptions.filter((x: any) => typeof x === "string").slice(0, 20).map((x: string) => x.trim().slice(0, 200)) : [],
-    requiredDocuments: Array.isArray(b.requiredDocuments) ? sanitizeDocList(b.requiredDocuments) : []
+    requiredDocuments: Array.isArray(b.requiredDocuments) ? sanitizeDocList(b.requiredDocuments) : [],
+    // تكلفة شراء الجهاز: تُسجَّل يدوياً فقط إن أرسلها المالك (لا اشتقاق ولا نسبة).
+    ...(Number.isSafeInteger(Number(b.purchaseCost)) && Number(b.purchaseCost) > 0 ? { purchaseCost: Number(b.purchaseCost) } : {})
   };
   // سعر التقسيط والقسط الشهري مُشتقّان من cashPrice حصراً (لا قيمة يدوية ولا مخفية).
   applyInstallmentFields(product as any, { cashPrice, installmentMonths: b.installmentMonths, installmentMarkupPercent: b.installmentMarkupPercent });

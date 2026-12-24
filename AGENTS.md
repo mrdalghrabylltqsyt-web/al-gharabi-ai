@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 244 مجموعة · `final-audit` = 1986 فحصاً.
+**الأعداد الحالية:** `npm test` = 244 مجموعة · `final-audit` = 1989 فحصاً.
 
 **الإقلاع الآمن عند تعذّر القاعدة (2026-12-20، `engine/storage/bootRecovery.ts`):** لم يعد تعذّر تحميل
 الحالة من Postgres يُسقط العملية. الخادم يقلع في **وضع صيانة آمن**: `/healthz`=200 مع `mode=maintenance`
@@ -277,7 +277,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1986 فحصاً)
+npm run final-audit    # node final-audit.mjs (1989 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

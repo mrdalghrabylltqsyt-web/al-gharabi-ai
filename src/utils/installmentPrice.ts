@@ -88,9 +88,9 @@ export function computeInstallmentPrice(input: InstallmentInput): InstallmentCom
   const months = resolveInstallmentMonths(input?.installmentMonths);
   if (months === null) return { ok: false, error: 'installmentMonths_invalid' };
 
-  const rawInstallmentPrice = cashPrice * (1 + markup / 100);
-  if (!Number.isFinite(rawInstallmentPrice) || rawInstallmentPrice > Number.MAX_SAFE_INTEGER) return { ok: false, error: 'installmentMarkup_invalid' };
-  const installmentPrice = Math.round(rawInstallmentPrice);
+  const scaled = cashPrice * (1 + markup / 100);
+  if (!Number.isFinite(scaled) || scaled > Number.MAX_SAFE_INTEGER) return { ok: false, error: 'installmentMarkup_invalid' };
+  const installmentPrice = Math.round(cashPrice * (1 + markup / 100));
   const monthlyInstallment = Math.ceil(installmentPrice / months);
   if (!Number.isSafeInteger(installmentPrice) || !Number.isSafeInteger(monthlyInstallment)) return { ok: false, error: 'installmentMarkup_invalid' };
 
