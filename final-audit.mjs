@@ -936,7 +936,20 @@ add('agent-persistence', server.includes('STORAGE_KEY_AGENT') && server.includes
 add('agent-execution-reuses-gates', server.includes('executeApprovedJob') && server.includes('agentJobExecutor'), 'التنفيذ الخارجي يمر بنفس بوابات النشر');
 add('agent-health-exposed', server.includes('centralAgent:') && server.includes('describeProvidersForHealth'), 'حالة العقل معروضة في /api/health بلا أسرار');
 add('agent-ui-console', agentUi.includes('agentCreateTask') && agentUi.includes('agentReplay') && agentUi.includes('سجل المهام السابقة'), 'واجهة العقل المركزي (إرسال + حالة + سجل + أدوات)');
-add('agent-ui-no-fake-success', agentUi.includes("res.task") && !/fake success|نجاح وهمي/.test(agentUi), 'الواجهة تعرض نتيجة الخادم الفعلية لا نجاحاً محلياً');
+const { readFileSync: __auditReadFileSync } = await import('node:fs');
+globalThis.__auditReadFileSync = __auditReadFileSync;
+add('agent-ui-no-fake-success',
+  agentUi.includes('classifyAgentResponse(res)') &&
+  agentUi.includes("response.kind === 'task'") &&
+  agentUi.includes('setReadOnly(response)') &&
+  (() => {
+    const source = globalThis.__auditReadFileSync('src/components/agent/agentResponse.ts', 'utf8');
+    return source.includes('response.success !== true') &&
+      source.includes('response.toolsExecutedForReport === 0') &&
+      source.includes("kind: 'task'") &&
+      source.includes("throw new Error('استجابة غير معروفة");
+  })(),
+  'الواجهة تتحقق من استجابة الخادم وتفصل القراءة عن التنفيذ');
 add('agent-nav-entry', app.includes('central_agent') && read('src/components/common/navConfig.tsx').includes("id: 'central_agent'"), 'تبويب العقل المركزي في الواجهة');
 add('agent-test-script', pkg.scripts['test:agent'] === 'tsx engine/tests/agent.central.test.ts', 'سكربت اختبار العقل مضاف إلى package.json');
 add('agent-tests-cover-critical', ['idempotency', 'PERMISSION_DENIED', 'TIMEOUT', 'restore'].every((k) => agentTest.includes(k)) && agentTest.includes('job_execute') && (agentTest.includes('clientSecret') || agentTest.includes('sanitize')), 'اختبارات العقل تغطي idempotency/RBAC/مهلة/أمان/دوام');
