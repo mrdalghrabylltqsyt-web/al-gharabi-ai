@@ -99,7 +99,7 @@ async function main(): Promise<void> {
     revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
     workspace: {
       showroom: { name: 'معرض الغرابي' },
-      products: [{ id: 'prod_1', name: 'ثلاجة كولر 18 قدم', cashPrice: 1000000, downPaymentPercent: 20, durationMonths: 12, inStock: true, category: 'appliances' }],
+      products: [{ id: 'prod_1', name: 'ثلاجة كولر 18 قدم', cashPrice: 1000000, installmentMonths: 12, installmentPrice: 1250000, monthlyInstallment: 104167, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', downPaymentPercent: 20, durationMonths: 12, inStock: true, category: 'appliances' }],
       posts: [],
       socialComments: [], socialReplies: [], socialApprovals: [],
       // سجل نشر حقيقي يربط المنشور بالمنتج (معرّف صريح فقط).

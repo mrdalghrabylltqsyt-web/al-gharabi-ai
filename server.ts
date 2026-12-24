@@ -102,6 +102,7 @@ import {
   buildMonthlyCommercialReport,
   monthKeyOf,
 } from "./engine/commercial/commercialSales";
+import { buildProfitStatement, buildProfitExpense, buildProfitReturn, normalizeProfitExpense, normalizeProfitReturn, type ProfitExpense, type ProfitReturnRecord } from "./engine/commercial/profitAccounting";
 import {
   type JobAutomationState,
   defaultJobAutomationState,
@@ -791,6 +792,7 @@ import { isScheduleInFuture, normalizeScheduleInput, wallClockToEpoch } from "./
 // C1: دوال مساحة العمل الصافية مستخرجة إلى وحدة مستقلة (بلا تغيير سلوك).
 import { cleanText, workspaceId, formatIqd, buildMarketingQuote } from "./engine/workspace/format";
 import { productInstallmentFields, computeInstallmentPrice, type InstallmentInput } from "./src/utils/installmentPrice";
+import { priceProvenance, priceProvenanceLabelAr, quotablePriceText, quotableMonthlyInstallmentText } from "./engine/social/priceProvenance";
 
 dotenv.config();
 
@@ -1031,7 +1033,13 @@ let backgroundServicesStarted = false;
 let bootMaintenance: MaintenanceSnapshot | null = null;
 
 function isMaintenanceActive(): boolean {
-  return bootMaintenance !== null || safeBootRecovery?.snapshot().active === true;
+  if (bootMaintenance !== null) return true;
+  const recovery = safeBootRecovery?.snapshot();
+  if (!recovery) return false;
+  // أي حالة غير `ready` تعني صيانة، حتى لو تعارض حقل `active`: كانت البوابة
+  // تُفتح بمجرد `active=false` قبل نجاح تهيئة الخدمات، فتسمح بكتابة على خادم
+  // غير مكتمل التشغيل (fail-open). مفتاح الحقيقة هو الوصول إلى ready فقط.
+  return recovery.mode !== "ready" || recovery.active === true;
 }
 
 function maintenanceSnapshot(): MaintenanceSnapshot {
@@ -10381,6 +10389,10 @@ let commercialOwnerDecisions: CommercialOwnerDecision[] = [];
  * نفسه (بلا جدول جديد — قرار المالك). لا يُخترع سجل: يلزم مبلغ موجب + اسم منتج.
  */
 let commercialSales: CommercialSaleRecord[] = [];
+/** مصروفات ومرتجعات مسجّلة من المالك لحساب الربح الصادق (داخل نفس مفتاح الحالة، بلا جدول). */
+let commercialExpenses: ProfitExpense[] = [];
+let commercialReturns: ProfitReturnRecord[] = [];
+const COMMERCIAL_MAX_PROFIT_ROWS = 2000;
 const COMMERCIAL_MAX_SALES = 5000;
 
 /**
@@ -10554,6 +10566,8 @@ async function persistCommercialLeads(): Promise<void> {
       ownerDecisions: commercialOwnerDecisions.slice(0, COMMERCIAL_MAX_DECISIONS),
       // B8: سجل المبيعات المرتبط بالمحادثة (بلا جدول جديد — نفس المفتاح).
       sales: commercialSales.slice(0, COMMERCIAL_MAX_SALES),
+      profitExpenses: commercialExpenses.slice(-COMMERCIAL_MAX_PROFIT_ROWS),
+      profitReturns: commercialReturns.slice(-COMMERCIAL_MAX_PROFIT_ROWS),
       // PR-A: طلبات الموافقة على الإرسال الآلي (بلا إرسال) — تصمد بعد restart.
       outboundApprovals: outboundApprovals.slice(0, OUTBOUND_APPROVALS_MAX),
       // N2: قفل دورة العقل التجاري يُحفظ هنا (بلا سرّ) فيصمد/يُبطل صراحةً عند الإغلاق.
@@ -10580,6 +10594,13 @@ function applyCommercialStateSnapshot(raw: any): void {
   // B8: سجل المبيعات المرتبط بالمحادثة (توافق خلفي: غيابه ⇒ لا سجلات).
   commercialSales = Array.isArray(raw.sales)
     ? (raw.sales as unknown[]).map(normalizeCommercialSaleRecord).filter((x): x is CommercialSaleRecord => x !== null).slice(0, COMMERCIAL_MAX_SALES)
+    : [];
+  // مصروفات/مرتجعات الربح (توافق خلفي: غيابها ⇒ لا سجلات، فلا يُعلن ربح).
+  commercialExpenses = Array.isArray(raw.profitExpenses)
+    ? (raw.profitExpenses as unknown[]).map(normalizeProfitExpense).filter((x): x is ProfitExpense => x !== null).slice(-COMMERCIAL_MAX_PROFIT_ROWS)
+    : [];
+  commercialReturns = Array.isArray(raw.profitReturns)
+    ? (raw.profitReturns as unknown[]).map(normalizeProfitReturn).filter((x): x is ProfitReturnRecord => x !== null).slice(-COMMERCIAL_MAX_PROFIT_ROWS)
     : [];
   // PR-A: طلبات الموافقة على الإرسال الآلي (توافق خلفي: غيابها ⇒ لا طلبات).
   outboundApprovals = normalizeOutboundApprovals(raw.outboundApprovals, OUTBOUND_APPROVALS_MAX);
@@ -12026,7 +12047,9 @@ app.get("/api/commercial/monthly-report", authenticateToken, (req, res) => {
     leads: commercialLeads.map((l) => ({ platform: l.platform, createdAt: l.createdAt })),
     sales: commercialSales,
   });
-  res.json({ success: true, ...report, note: 'تقرير حتمي من السجلات الحقيقية فقط (لا تقدير ولا اختراع).' });
+  // قيمة المبيعات ليست ربحاً: نضيف قائمة ربح صادقة تُعلن النقص بدل التقدير.
+  const profit = buildProfitStatement({ monthKey: month, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
+  res.json({ success: true, ...report, profit, note: 'تقرير حتمي من السجلات الحقيقية فقط (لا تقدير ولا اختراع). قيمة المبيعات ليست صافي ربح.' });
 });
 
 app.post("/api/agent/commercial/run", requireOwner, async (_req, res) => {
@@ -17439,6 +17462,77 @@ app.get("/api/engineer/guardian", requireOwner, (_req, res) => {
   res.json({ success: true, guardian: guardianView(true) });
 });
 /** حارس ميزانية Neon (للمالك): الرقم الفعلي أو «غير مقاس» بصراحة، ونافذة العمل الحالية. */
+/** مصروف مسجّل من المالك (بيانات حقيقية لحساب الربح؛ بلا تقدير). */
+app.post("/api/owner/profit/expenses", requireOwner, (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const expense = buildProfitExpense({ id: workspaceId('pexp'), month: req.body?.month, amount: req.body?.amount, note: req.body?.note, recordedBy: user.id, recordedAt: new Date().toISOString() });
+  if (!expense) return res.status(400).json({ success: false, code: 'EXPENSE_INVALID', error: 'مصروف غير صالح: يلزم شهر YYYY-MM ومبلغ صحيح موجب وبيان.' });
+  commercialExpenses.unshift(expense);
+  if (commercialExpenses.length > COMMERCIAL_MAX_PROFIT_ROWS) commercialExpenses.length = COMMERCIAL_MAX_PROFIT_ROWS;
+  void persistCommercialLeads();
+  audit(user.id, 'profit_expense_recorded', `${expense.month}:${expense.amount}`);
+  res.status(201).json({ success: true, expense });
+});
+
+/** مرتجع مسجّل مرتبط ببيعة (يُخصم من إيراد الصفقة نفسها فقط). */
+app.post("/api/owner/profit/returns", requireOwner, (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const saleId = String(req.body?.saleId || '').trim();
+  if (!saleId || !commercialSales.some((s) => s.id === saleId)) return res.status(404).json({ success: false, code: 'SALE_NOT_FOUND', error: 'بيعة غير موجودة بهذا المعرّف.' });
+  const record = buildProfitReturn({ id: workspaceId('pret'), saleId, amount: req.body?.amount, reason: req.body?.reason, recordedBy: user.id, recordedAt: new Date().toISOString() });
+  if (!record) return res.status(400).json({ success: false, code: 'RETURN_INVALID', error: 'مرتجع غير صالح: يلزم مبلغ صحيح موجب.' });
+  commercialReturns.unshift(record);
+  if (commercialReturns.length > COMMERCIAL_MAX_PROFIT_ROWS) commercialReturns.length = COMMERCIAL_MAX_PROFIT_ROWS;
+  void persistCommercialLeads();
+  audit(user.id, 'profit_return_recorded', `${record.saleId}:${record.amount}`);
+  res.status(201).json({ success: true, return: record });
+});
+
+/** قائمة الربح الشهرية: صافي ربح لا يُعلن إلا بكل المدخلات المسجّلة. */
+app.get("/api/owner/profit/statement", requireOwner, (req, res) => {
+  const requested = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+  const month = /^\d{4}-\d{2}$/.test(requested) ? requested : (monthKeyOf(new Date().toISOString()) || '');
+  const statement = buildProfitStatement({ monthKey: month, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
+  res.json({ success: true, statement, inputs: { expenses: commercialExpenses.filter((e) => e.month === month).length, returns: commercialReturns.length, productsWithCost: workspace.products.filter((p: any) => Number.isSafeInteger(Number(p?.purchaseCost)) && Number(p.purchaseCost) > 0).length } });
+});
+
+/**
+ * مصدر الأسعار وشروط التقسيط لكل منتج (Issue #191) — قراءة فقط للمالك.
+ * يعرض ما لا يجوز اقتباسه للزبون (سعر مفقود/غير آمن/قديم، حقول تقسيط متناقضة)
+ * وما حُسب بنسبة افتراضية 25% غير مؤكدة، فيبقى معلّقاً لاعتماد المالك بلا تخمين.
+ */
+app.get("/api/owner/products/price-provenance", requireOwner, (_req, res) => {
+  const nowMs = Date.now();
+  const products = Array.isArray(workspace.products) ? workspace.products : [];
+  const rows = products.map((product: any) => {
+    const provenance = priceProvenance(product, nowMs);
+    return {
+      id: product?.id ?? null,
+      name: cleanText(product?.name, 160) || null,
+      code: provenance.code,
+      labelAr: priceProvenanceLabelAr(provenance.code),
+      cashQuotable: provenance.cashQuotable,
+      installmentQuotable: provenance.installmentQuotable,
+      markupSource: provenance.markupSource,
+      markupPercent: product?.installmentMarkupPercent ?? null,
+      ageDays: provenance.ageDays,
+      reasonAr: provenance.reasonAr,
+    };
+  });
+  const pendingOwnerApproval = rows.filter((r: any) => r.markupSource === 'default_unconfirmed');
+  const notQuotable = rows.filter((r: any) => !r.cashQuotable);
+  const installmentBlocked = rows.filter((r: any) => r.cashQuotable && !r.installmentQuotable);
+  res.json({
+    success: true,
+    count: rows.length,
+    counts: { pendingOwnerApproval: pendingOwnerApproval.length, notQuotable: notQuotable.length, installmentBlocked: installmentBlocked.length },
+    note: 'قراءة فقط: لا سعر ولا قسط يُقتبس للزبون إلا من بيانات محفوظة ومتوافقة. النسبة الافتراضية 25% لا تُعدّ سياسة مؤكدة.',
+    pendingOwnerApproval,
+    notQuotable,
+    installmentBlocked,
+    products: rows,
+  });
+});
 app.get("/api/owner/neon-budget", requireOwner, (_req, res) => {
   const decision = neonBudgetDecision();
   res.json({
@@ -18405,6 +18499,9 @@ function applyInstallmentFields(product: any, input: InstallmentInput): void {
   product.monthlyInstallment = fields.monthlyInstallment;
   product.installmentMarkupPercent = fields.installmentMarkupPercent;
   product.installmentFrom = fields.monthlyInstallment;
+  // مصدر النسبة: الافتراضي 25% لا يُعدّ سياسة مؤكدة من المالك حتى يسجّلها صراحةً.
+  product.installmentMarkupSource = input.installmentMarkupPercent === undefined || input.installmentMarkupPercent === null ? 'default_unconfirmed' : 'owner_recorded';
+  product.priceRecordedAt = new Date().toISOString();
 }
 
 /**
@@ -18447,7 +18544,9 @@ app.post("/api/workspace/products", authenticateToken, (req, res) => {
     image: cleanText(b.image, 500), inStock: b.inStock !== false, stockQuantity: Number.isFinite(Number(b.stockQuantity)) ? Math.max(0, Math.floor(Number(b.stockQuantity))) : 0, reorderLevel: Number.isFinite(Number(b.reorderLevel)) ? Math.max(0, Math.floor(Number(b.reorderLevel))) : 0, featured: b.featured === true,
     specs: Array.isArray(b.specs) ? b.specs.filter((x: any) => typeof x === "string").slice(0, 30).map((x: string) => x.trim().slice(0, 200)) : [],
     installmentOptions: Array.isArray(b.installmentOptions) ? b.installmentOptions.filter((x: any) => typeof x === "string").slice(0, 20).map((x: string) => x.trim().slice(0, 200)) : [],
-    requiredDocuments: Array.isArray(b.requiredDocuments) ? sanitizeDocList(b.requiredDocuments) : []
+    requiredDocuments: Array.isArray(b.requiredDocuments) ? sanitizeDocList(b.requiredDocuments) : [],
+    // تكلفة شراء الجهاز: تُسجَّل يدوياً فقط إن أرسلها المالك (لا اشتقاق ولا نسبة).
+    ...(Number.isSafeInteger(Number(b.purchaseCost)) && Number(b.purchaseCost) > 0 ? { purchaseCost: Number(b.purchaseCost) } : {})
   };
   // سعر التقسيط والقسط الشهري مُشتقّان من cashPrice حصراً (لا قيمة يدوية ولا مخفية).
   applyInstallmentFields(product as any, { cashPrice, installmentMonths: b.installmentMonths, installmentMarkupPercent: b.installmentMarkupPercent });
@@ -24575,7 +24674,8 @@ function replyFactsForProduct(product: any | null): ReplyFactSet {
   const requiredDocuments = docs.map((d: any) => cleanText(d, 80)).filter(Boolean).slice(0, 20);
   return {
     productName: product?.name ? cleanText(product.name, 120) : undefined,
-    priceText: Number.isFinite(price) && price > 0 ? `${Math.round(price).toLocaleString('en-US')} د.ع` : undefined,
+    // سعر الكاش يُنسَّق فقط إذا كان صحيحاً آمناً وضمن حدود الاقتباس (لا رقم فاسد للزبون).
+    priceText: quotablePriceText(product) || undefined,
     monthlyInstallmentText: replyInstallmentTextForProduct(product) || undefined,
     locationText: address || undefined,
     hoursText: showroom.workingHours ? cleanText(showroom.workingHours, 120) : undefined,
@@ -24638,22 +24738,10 @@ function showroomInstallmentMonthsText(): string | null {
  * `installmentPrice` نفسه، فيتطابق ما يقوله العقل مع ما يعرضه كتالوج المنتج.
  */
 function replyInstallmentTextForProduct(product: any | null): string | null {
-  if (!product) return null;
-  const cash = Number(product?.cashPrice);
-  if (!Number.isFinite(cash) || cash <= 0) return null;
-  // المدة نفسها التي حُسب بها القسط المخزّن — مصدر واحد مع مسار التعديل.
-  const months = resolveStoredInstallmentMonths(product);
-  if (months === undefined) return null;
-  const markup = Number(product?.installmentMarkupPercent);
-  const computed = computeInstallmentPrice({
-    cashPrice: cash,
-    installmentMonths: months,
-    installmentMarkupPercent: Number.isFinite(markup) ? markup : undefined,
-  });
-  if (!computed.ok) return null;
-  const monthly = computed.monthlyInstallment;
-  if (!Number.isFinite(monthly) || monthly <= 0) return null;
-  return `${Math.round(monthly).toLocaleString('en-US')} د.ع`;
+  // لا قسط للزبون إلا من حقول محفوظة متوافقة (بوابة واحدة في priceProvenance).
+  // غيابها يعني أن الرقم سيُشتق من النسبة الافتراضية 25% — وهي ليست سياسة مؤكدة
+  // من المالك، فيبقى القسط معلّقاً بلا تخمين.
+  return quotableMonthlyInstallmentText(product);
 }
 
 /**
@@ -25765,7 +25853,8 @@ registerSocialManagerRoutes(app, {
     const address = [showroom.address, showroom.city].map((x: any) => cleanText(x, 200)).filter(Boolean).join(' - ');
     return {
       productName: product?.name ? cleanText(product.name, 120) : undefined,
-      priceText: Number.isFinite(price) && price > 0 ? `${Math.round(price).toLocaleString('en-US')} د.ع` : undefined,
+      // سعر الكاش يُنسَّق فقط إذا كان صحيحاً آمناً وضمن حدود الاقتباس (لا رقم فاسد للزبون).
+    priceText: quotablePriceText(product) || undefined,
       locationText: address || undefined,
       hoursText: showroom.workingHours ? cleanText(showroom.workingHours, 120) : undefined,
       inStock: typeof product?.inStock === 'boolean' ? product.inStock : null,
