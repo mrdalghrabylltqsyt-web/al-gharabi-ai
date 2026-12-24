@@ -1,5 +1,6 @@
 import type { EngineerState, EngineerReport } from './siteEngineer';
 import type { Diagnosis } from './engineerDiagnosis';
+import { suggestHypotheses, type IncidentLesson, type TriageHypothesis } from './engineerKnowledge';
 
 export interface EngineerDiagnosisReport {
   incidentKey: string;
@@ -14,11 +15,13 @@ export interface EngineerDiagnosisReport {
   latestAction: string | null;
   verificationEvidence: string | null;
   requiresOwner: boolean;
+  /** فرضيات مرتبطة بالدليل — لا تُعلن سبباً مؤكداً ولا تُنفّذ إصلاحاً قديماً. */
+  hypotheses: TriageHypothesis[];
 }
 
 /** Read-only projection of persisted incident memory and actual repair reports.
  * Never convert an attempted action into a verified success. */
-export function engineerDiagnosisReports(state: EngineerState): EngineerDiagnosisReport[] {
+export function engineerDiagnosisReports(state: EngineerState, lessons: IncidentLesson[] = []): EngineerDiagnosisReport[] {
   const latest = new Map<string, EngineerReport>();
   for (const r of state.reports) if (!latest.has(r.incidentKey)) latest.set(r.incidentKey, r);
   const keys = new Set<string>([...Object.keys(state.incidents), ...state.reports.map((r) => r.incidentKey)]);
@@ -39,7 +42,8 @@ export function engineerDiagnosisReports(state: EngineerState): EngineerDiagnosi
       status,
       latestAction: report?.action || null,
       verificationEvidence: verifiedResolved ? evidence : null,
-      requiresOwner: d.requiresOwner });
+      requiresOwner: d.requiresOwner,
+      hypotheses: suggestHypotheses(d, lessons) });
   }
   const rank: Record<EngineerDiagnosisReport['status'], number> = { escalated: 0, open: 1, verified_resolved: 2 };
   return out.sort((a, b) => rank[a.status] - rank[b.status] || a.incidentKey.localeCompare(b.incidentKey));

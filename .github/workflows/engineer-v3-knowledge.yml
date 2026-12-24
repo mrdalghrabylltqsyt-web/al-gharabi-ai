@@ -3,7 +3,10 @@ on:
   pull_request:
     paths:
       - 'engine/ops/engineerKnowledge.ts'
-      - 'engine/tests/engineer.knowledge.test.ts'
+      - 'engine/ops/engineerReport.ts'
+      - 'engine/ops/engineerRepairProposal.ts'
+      - 'engine/tests/engineer.knowledge*.test.ts'
+      - 'engine/tests/engineer.repair.proposal.test.ts'
       - '.github/workflows/engineer-v3-knowledge.yml'
   push:
     branches: [main]
@@ -20,4 +23,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx --no-install tsx engine/tests/engineer.knowledge.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.knowledge.ledger.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.knowledge.report.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.knowledge.recurrence.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.repair.proposal.test.ts
       - run: npx --no-install tsc --noEmit

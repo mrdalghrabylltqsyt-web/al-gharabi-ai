@@ -753,6 +753,8 @@ import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, b
 import { detectIncidents, decideNext, trackIncidents, closeRecovered, closureReportAr, addReport, withTimeout, emptyEngineerState, normalizeEngineerState, incidentsFromPatrol, incidentsFromDefects, ENGINEER_POLICY, type EngineerState, type EngineerSnapshot, type Incident, type ReportStep, type EngineerReport } from "./engine/ops/siteEngineer";
 import { diagnoseIncident, verifiedOutcome } from "./engine/ops/engineerDiagnosis";
 import { engineerDiagnosisReports, engineerDiagnosisSummaryAr } from "./engine/ops/engineerReport";
+import { buildKnowledgeView, knowledgeFromDefectLedger } from "./engine/ops/engineerKnowledge";
+import { repairProposals } from "./engine/ops/engineerRepairProposal";
 import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, slopePerHour, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
@@ -17489,7 +17491,11 @@ function engineerView(full = true) {
     // دورة الإصلاح: الجذر ← الإجراء ← التحقق، وما بقي بيد المالك (مرة واحدة برابط جاهز).
     repair: (() => { try { const s = summarizeRepairCycles(engineerState.repairCycles, nowMs); return full ? s : { ...s, records: s.records.slice(0, 6) }; } catch { return null; } })(),
     // تشخيص كل حادثة: سبب محتمل/مؤكد + دليل منقّى + معيار تحقق + حالة الإغلاق.
-    diagnosis: (() => { try { const items = engineerDiagnosisReports(engineerState); return { items: full ? items : items.slice(0, 12), summaryAr: engineerDiagnosisSummaryAr(engineerState), total: items.length }; } catch { return null; } })(),
+    diagnosis: (() => { try { const items = engineerDiagnosisReports(engineerState, knowledgeFromDefectLedger(defectLedger)); return { items: full ? items : items.slice(0, 12), summaryAr: engineerDiagnosisSummaryAr(engineerState), total: items.length }; } catch { return null; } })(),
+    // المعرفة المتحققة من الأعطال المُغلقة بدليل + التكرار + فعالية الإصلاح (قراءة فقط).
+    knowledge: (() => { try { const v = buildKnowledgeView(defectLedger); return full ? v : { ...v, lessons: v.lessons.slice(0, 8), recurrence: v.recurrence.slice(0, 6) }; } catch { return null; } })(),
+    // مقترحات إصلاح الكود: خطة مراجعة فقط، لا تنفيذ تلقائي ولا فتح طلب دمج.
+    codeProposals: (() => { try { return repairProposals(defectLedger); } catch { return []; } })(),
     // الحارس: الأمن + الحرّاس + الحافة + الخطط المجانية + الخزن.
     guardian: (() => { try { return guardianView(full); } catch { return null; } })(),
   };
@@ -18013,7 +18019,7 @@ app.get("/api/engineer", requireOwner, (_req, res) => {
 });
 // تشخيص الأعطال: قراءة فقط من الذاكرة الدائمة، لا إجراء ولا ادّعاء نجاح بلا دليل.
 app.get("/api/engineer/diagnosis", requireOwner, (_req, res) => {
-  const items = engineerDiagnosisReports(engineerState);
+  const items = engineerDiagnosisReports(engineerState, knowledgeFromDefectLedger(defectLedger));
   res.json({
     success: true,
     generatedAt: new Date().toISOString(),
@@ -18021,6 +18027,16 @@ app.get("/api/engineer/diagnosis", requireOwner, (_req, res) => {
     items,
     summaryAr: engineerDiagnosisSummaryAr(engineerState),
   });
+});
+// المعرفة المتحققة: دروس من أعطال أُغلقت بدليل فقط + تكرار + فعالية إصلاح. قراءة فقط.
+app.get("/api/engineer/knowledge", requireOwner, (_req, res) => {
+  const view = buildKnowledgeView(defectLedger);
+  res.json({ success: true, generatedAt: new Date().toISOString(), ...view });
+});
+// مقترحات إصلاح الكود للأعطال البرمجية المفتوحة — مراجعة بشرية، بلا تنفيذ تلقائي.
+app.get("/api/engineer/repair-proposals", requireOwner, (_req, res) => {
+  const items = repairProposals(defectLedger);
+  res.json({ success: true, generatedAt: new Date().toISOString(), total: items.length, items });
 });
 // دورة الإصلاح: كل عطل بسبب جذري/إجراء/تحقق، وما يحتاج المالك مرة واحدة برابط جاهز.
 app.get("/api/engineer/repair-cycles", requireOwner, (_req, res) => {

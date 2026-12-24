@@ -1,6 +1,6 @@
 /**
  * مُولَّد آلياً بواسطة scripts/build-search-index.mjs — لا تعدّله يدوياً.
- * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (261 عنصراً).
+ * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (264 عنصراً).
  */
 export interface GeneratedSearchEntry { title: string; tab: string; kind: 'panel' | 'tab'; file: string }
 export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
@@ -707,6 +707,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {
+  "title": "الأعطال المتكررة والمترابطة",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
   "title": "الأقسام الثلاثة عشر",
   "tab": "live_room",
   "kind": "panel",
@@ -812,6 +818,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "title": "المصادقة والأمان",
   "tab": "live_room",
   "kind": "tab",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
+  "title": "المعرفة المتحققة من الأعطال",
+  "tab": "live_room",
+  "kind": "panel",
   "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {
@@ -968,6 +980,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "title": "مستودع المنتجات",
   "tab": "live_room",
   "kind": "tab",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
+  "title": "مقترحات إصلاح الكود للمراجعة",
+  "tab": "live_room",
+  "kind": "panel",
   "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {

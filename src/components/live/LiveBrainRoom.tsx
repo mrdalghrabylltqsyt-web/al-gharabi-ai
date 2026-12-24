@@ -733,7 +733,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   // ويعرض نتيجة الفحص الحقيقية لذلك القسم.
   const patrol: any = eng?.patrol || null;
   const patrolMod = (k: string) => patrol?.modules?.[k] || null;
-  const [patrolTab, setPatrolTab] = useState<'defects' | 'proactive' | 'guard' | 'gaps' | 'reports' | 'diagnosis' | 'sections'>('defects');
+  const [patrolTab, setPatrolTab] = useState<'defects' | 'proactive' | 'guard' | 'gaps' | 'reports' | 'diagnosis' | 'knowledge' | 'sections'>('defects');
   const guardian: any = eng?.guardian || null;
   const guardianAlerts = (guardian?.guards?.failed || 0) + ((guardian?.security?.activeBlocks || []).length) + (guardian?.edge && !['ok', 'slow'].includes(guardian.edge.worst) ? 1 : 0);
   const guardianAct = async (kind: 'run' | 'unblock') => {
@@ -746,6 +746,12 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const defects: any = eng?.defects || null;
   const diag: any = eng?.diagnosis || null;
   const diagItems: any[] = diag?.items || [];
+  const know: any = eng?.knowledge || null;
+  const knowLessons: any[] = know?.lessons || [];
+  const knowRecurrence: any[] = know?.recurrence || [];
+  const eff: any = know?.effectiveness || null;
+  const knowSummary: any = know?.summary || null;
+  const proposals: any[] = eng?.codeProposals || [];
   const engDefect = async (fp: string, action: 'resolved' | 'ignored') => {
     setEngBusy(true);
     try { await apiService.markEngineerDefect(fp, action); showToast(action === 'resolved' ? 'عُلّم العطل «عولج» — إن عاد سيُفتح تلقائياً' : 'تُجوهل العطل'); void poll(); }
@@ -1243,7 +1249,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, margin: '6px 0' }}>
-                    {([['defects', `الأعطال الحقيقية (${defects?.summary?.open ?? 0})`], ['proactive', `الاستباقي (${(pro?.forecasts || []).length + (pro?.lastRound?.failed || 0)})`], ['guard', `🛡 الحارس${guardianAlerts ? ` (${guardianAlerts})` : ''}`], ['gaps', `ثغرات الإعداد (${(patrol?.gaps || []).length})`], ['reports', `التقارير (${(eng.reports || []).length})`], ['diagnosis', `التشخيص (${diag?.total ?? 0})`], ['sections', 'تفاصيل القسم']] as const).map(([k, t]) => (
+                    {([['defects', `الأعطال الحقيقية (${defects?.summary?.open ?? 0})`], ['proactive', `الاستباقي (${(pro?.forecasts || []).length + (pro?.lastRound?.failed || 0)})`], ['guard', `🛡 الحارس${guardianAlerts ? ` (${guardianAlerts})` : ''}`], ['gaps', `ثغرات الإعداد (${(patrol?.gaps || []).length})`], ['reports', `التقارير (${(eng.reports || []).length})`], ['diagnosis', `التشخيص (${diag?.total ?? 0})`], ['knowledge', `المعرفة (${knowSummary?.total ?? 0})`], ['sections', 'تفاصيل القسم']] as const).map(([k, t]) => (
                       <button key={k} type="button" className={'lbr-tab' + (patrolTab === k ? ' on' : '')} onClick={() => setPatrolTab(k)}>{t}</button>
                     ))}
                   </div>
@@ -1452,11 +1458,85 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                                 <div style={{ color: '#A5B4FC' }}><b>معيار التحقق:</b> {d.verificationRequirement}</div>
                                 <div><b>آخر إجراء موثق:</b> {d.latestAction || 'لا يوجد'}</div>
                                 <div style={{ color: d.verificationEvidence ? '#6EE7B7' : '#FCA5A5' }}><b>نتيجة التحقق:</b> {d.verificationEvidence || 'غير متوفرة — لا يُعلن النجاح بلا دليل'}</div>
+                                {(d.hypotheses || []).length > 0 && (
+                                  <div style={{ marginTop: 4, borderTop: '1px dashed #2A3654', paddingTop: 4 }}>
+                                    <b>الفرضيات (لا حقيقة مؤكدة):</b>
+                                    {(d.hypotheses || []).map((h: any, i: number) => (
+                                      <div key={i} style={{ color: '#C4B5FD', lineHeight: 1.6 }}>• {h.cause} <span style={{ color: '#7C89AD' }}>({h.confidence === 'suspected' ? 'محتملة' : 'غير معروفة'})</span> — {h.recommendedAction}</div>
+                                    ))}
+                                  </div>
+                                )}
                                 {d.requiresOwner && <div style={{ color: '#FCD34D' }}>👤 يحتاج إجراءك.</div>}
                               </div>
                             </details>
                           );
                         })}
+                      </>
+                    )}
+                    {patrolTab === 'knowledge' && (
+                      <>
+                        <h3 className="lbr-h" style={{ fontSize: 13, margin: '2px 0 2px' }}>المعرفة المتحققة من الأعطال</h3>
+                        <div style={{ fontSize: 11, color: '#93A1C3', lineHeight: 1.7 }}>تُستخرج الدروس من أعطال أُغلقت بدليل تحقق مسجّل فقط. الإصلاح القديم دليل للترجيح، لا إذن بالتنفيذ.</div>
+                        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', fontSize: 11.5, color: '#C9D3EA' }}>
+                          <span>دروس متحققة: <b style={{ color: '#6EE7B7' }}>{fmt(knowSummary?.total || 0)}</b></span>
+                          <span>إغلاقات بدليل: <b style={{ color: '#6EE7B7' }}>{fmt(eff?.verified || 0)}</b> / {fmt(eff?.resolved || 0)}</span>
+                          <span>عودات بعد الإصلاح: <b style={{ color: (eff?.regressed || 0) ? '#F87171' : '#6EE7B7' }}>{fmt(eff?.regressed || 0)}</b></span>
+                          <span>نسبة التحقق: <b style={{ color: (eff?.verifiedRate || 0) >= 0.8 ? '#6EE7B7' : '#FCD34D' }}>{eff ? `${Math.round((eff.verifiedRate || 0) * 100)}%` : '—'}</b></span>
+                        </div>
+                        {!knowLessons.length && !knowRecurrence.length && !proposals.length
+                          ? <div style={{ fontSize: 12, color: '#6EE7B7', lineHeight: 1.8 }}>لا معرفة متحققة بعد. تظهر هنا تلقائياً بعد أول عطل يُغلق بدليل تحقق حقيقي — لا تُخترع الدروس.</div>
+                          : <>
+                            {knowLessons.map((l: any) => (
+                              <details key={l.fingerprint} className="lbr-eng-rep" style={{ borderColor: '#6EE7B755' }}>
+                                <summary>
+                                  <span className="lbr-eng-badge" style={{ borderColor: '#6EE7B7', color: '#6EE7B7' }}>درس متحقق</span>
+                                  <span style={{ flex: 1, minWidth: 0 }}>{l.rootCause || l.symptom}</span>
+                                  <span className="lbr-mono" style={{ fontSize: 10, color: '#7C89AD', flex: 'none' }}>{l.category}</span>
+                                </summary>
+                                <div style={{ fontSize: 11.5, lineHeight: 1.7, color: '#C9D3EA', padding: '6px 2px 2px' }}>
+                                  <div><b>العرض:</b> {l.symptom || 'غير متوفر'}</div>
+                                  <div><b>السبب الجذري:</b> {l.rootCause || 'غير متوفر'}</div>
+                                  <div style={{ color: '#6EE7B7' }}><b>دليل التحقق:</b> {l.verificationEvidence}</div>
+                                  <div style={{ color: '#FCD34D' }}><b>إجراء آمن للمراجعة:</b> {l.safeAction || 'غير متوفر'} — لا يُنفّذ تلقائياً.</div>
+                                  <div style={{ color: '#7C89AD' }}>البصمة: <span className="lbr-mono">{l.fingerprint}</span> · {l.observedAt}</div>
+                                </div>
+                              </details>
+                            ))}
+                            {knowRecurrence.length > 0 && (
+                              <div style={{ marginTop: 4 }}>
+                                <h3 className="lbr-h" style={{ fontSize: 13, margin: '2px 0' }}>الأعطال المتكررة والمترابطة</h3>
+                                {knowRecurrence.map((r: any) => (
+                                  <div key={r.fingerprint} style={{ fontSize: 11.5, color: '#C9D3EA', lineHeight: 1.6 }}>
+                                    • {r.title} <span style={{ color: '#7C89AD' }}>({r.kind} · {r.count} مرة{r.regressions ? ` · عاد ${r.regressions} مرة بعد الحل` : ''})</span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                            {proposals.length > 0 && (
+                              <div style={{ marginTop: 4 }}>
+                                <h3 className="lbr-h" style={{ fontSize: 13, margin: '2px 0' }}>مقترحات إصلاح الكود للمراجعة</h3>
+                                <div style={{ fontSize: 11, color: '#93A1C3', lineHeight: 1.7 }}>خطة مراجعة فقط — لا تعديل تلقائي ولا فتح طلب دمج من الخادم. مهندس الكود ينفّذ في فرع مستقل بعد موافقتك.</div>
+                                {proposals.map((p: any) => (
+                                  <details key={p.fingerprint} className="lbr-eng-rep" style={{ borderColor: p.requiresOwnerApproval ? '#FCD34D55' : '#A78BFA55' }}>
+                                    <summary>
+                                      <span className="lbr-eng-badge" style={{ borderColor: p.requiresOwnerApproval ? '#FCD34D' : '#A78BFA', color: p.requiresOwnerApproval ? '#FCD34D' : '#A78BFA' }}>{p.requiresOwnerApproval ? 'يحتاج موافقتك' : 'مراجعة'}</span>
+                                      <span style={{ flex: 1, minWidth: 0 }}>{p.title}</span>
+                                      <span className="lbr-mono" style={{ fontSize: 10, color: '#7C89AD', flex: 'none' }}>{p.severity === 'critical' ? 'حرج' : 'تحذير'}</span>
+                                    </summary>
+                                    <div style={{ fontSize: 11.5, lineHeight: 1.7, color: '#C9D3EA', padding: '6px 2px 2px' }}>
+                                      <div><b>الفرع:</b> <span className="lbr-mono">{p.branch}</span></div>
+                                      <div><b>ملفات محتملة:</b> {(p.suspectedFiles || []).join(' · ')}</div>
+                                      <div><b>السبب المحتمل:</b> {p.rootCauseHypothesis}</div>
+                                      <div><b>التعديل المقترح:</b> {p.proposedChange}</div>
+                                      <div style={{ color: '#A5B4FC' }}><b>اختبار الانحدار:</b> {p.regressionTest}</div>
+                                      <div style={{ color: '#6EE7B7' }}><b>التحقق:</b> {p.verification}</div>
+                                      <div style={{ color: '#FCA5A5' }}><b>التراجع:</b> {p.rollback}</div>
+                                    </div>
+                                  </details>
+                                ))}
+                              </div>
+                            )}
+                          </>}
                       </>
                     )}
                   </div>
