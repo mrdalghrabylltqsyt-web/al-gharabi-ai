@@ -357,6 +357,33 @@ src/components/agent/BrainCommandView.tsx     لوحة العقل المفكر
   العائلات فعّالاً بلا عزل (البادئات تغطي أي مسار فرعي جديد).
 
 
+## بوابة مصدر السعر/القسط قبل أي رد (Issue #191، 2026-12-24)
+
+`engine/social/priceProvenance.ts` هو المصدر الوحيد للاقتباس: `priceProvenance(product)` يعيد حكماً واحداً
+(`recorded_fields|cash_only|price_missing|price_unsafe|price_stale|terms_contradictory`)، والردود تمرّ عبر
+`quotablePriceText`/`quotableMonthlyInstallmentText` في `server.ts`، و`inquiryResolver` يرفض السعر غير الآمن.
+**النسبة الافتراضية 25% ليست سياسة مؤكدة**: `installmentMarkupSource` يُحفظ مع المنتج (`default_unconfirmed` مقابل
+`owner_recorded`) و`priceRecordedAt` يُكتب عند الحفظ، ولا يُشتق قسط من الافتراضي أبداً. المنتجات التي تحتاج اعتماد المالك
+تُعرض في `GET /api/owner/products/price-provenance` (قراءة فقط) وتبقى معلّقة بلا تخمين.
+**عند إضافة مسار يذكر سعراً أو قسطاً: مرّره عبر هاتين الدالتين وأضف حالته في `price.provenance.test.ts`.**
+
+## الربح لا يُعلن بلا مدخلاته (2026-12-24)
+
+`engine/commercial/profitAccounting.ts`: قيمة المبيعات ليست صافي ربح. `buildProfitStatement` يعطي `status='verified'`
+و`netProfit` فقط حين تكون **كل** تكاليف الأجهزة (`purchaseCost` المسجّلة على المنتج) والمرتجعات والمصروفات مسجّلة؛ وإلا
+`incomplete` و`netProfit=null` مع `missingInputs` صريحة، و`grossProfitKnownScope` موسوم جزئياً. المسارات:
+`POST /api/owner/profit/expenses`، `POST /api/owner/profit/returns`، `GET /api/owner/profit/statement` (للمالك)، وقسم
+`profit` في `/api/commercial/monthly-report`. المصروفات/المرتجعات في مفتاح الحالة التجاري نفسه (بلا جدول جديد).
+**لا تعرض إجمالي المبيعات كربح ولا ربحاً تقديرياً كأنه مؤكد.**
+
+## الإقلاع الآمن لا يعلن جاهزية قبل الخدمات (Issue #189، 2026-12-24)
+
+`SafeBootRecovery.attempt()` ينتظر `onRecovered()` قبل `ready`؛ فشلها يبقي `mode='maintenance'` ويكتب
+`recovery_callback_failed`، ولا يعيد المحاولة عمياء إلا بإقرار `onRecoveredIdempotent:true` (البدء الجزئي قد يضاعف
+المؤقتات)، ويعيد `callback_failed`. و`isMaintenanceActive()` في `server.ts` يحكم بـ`mode !== 'ready'` لا بحقل `active`
+وحده. اختبارات: أقسام (هـ)/(و) في `boot.recovery.test.ts`، و`tools/local-verification/verify-recovery.mjs` على Postgres
+حقيقي (18 فحصاً)، و`test:safe-boot`، و`npm run verify:db` (22 فحص استمرارية + 12 idempotency).
+
 ## سياسة الحصص المجانية الملزمة (توجيه المالك الدائم — 2026-10-13)
 
 هذا القسم **مُلزِم بمستوى قواعد المشروع نفسها**، يسري على كل عمل سابق ولاحق، ولا يحتاج تكراره.
