@@ -88,3 +88,25 @@ export function reserveFreePort(): Promise<number> {
     attempt(20);
   });
 }
+
+/**
+ * حجز عدة منافذ فريدة دفعة واحدة. الاختبارات التي تشغّل عدة خوادم وهمية كانت
+ * تشتقّ منافذها بـ`BASE_PORT + n`، وهو رقم غير محجوز قد يساوي منفذ خادم آخر
+ * (APP_PORT أو خادم اختبار سابق) فيفشل `listen` بـEADDRINUSE. كل منفذ هنا محجوز
+ * فعلياً ومضمون عدم تكراره.
+ */
+export async function reserveFreePorts(count: number): Promise<number[]> {
+  if (!Number.isInteger(count) || count < 1 || count > 100) {
+    throw new Error(`free_port_invalid_count:${count}`);
+  }
+  const ports: number[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < count; i += 1) {
+    let port = await reserveFreePort();
+    for (let retry = 0; seen.has(port) && retry < 10; retry += 1) port = await reserveFreePort();
+    if (seen.has(port)) throw new Error('free_port_duplicate');
+    seen.add(port);
+    ports.push(port);
+  }
+  return ports;
+}

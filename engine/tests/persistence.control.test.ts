@@ -233,7 +233,7 @@ async function run(): Promise<void> {
   try {
     // منفذ مغلق على المضيف المحلي: الرفض فوري (ECONNREFUSED) بعد محاولات محدودة.
     const badDbDir = mkdtempSync(join(tmpdir(), 'gharabi-baddb-'));
-    const badPort = port + 3;
+    const badPort = await reserveFreePort();
     const badBase = `http://127.0.0.1:${badPort}`;
     const badApp = startApp(badPort, badDbDir, {
       OWNER_EMAIL,

@@ -6393,6 +6393,23 @@ add('watcher-advisory-not-authority',
     read('src/components/live/LiveBrainRoom.tsx').includes('<LiveControlCenter'),
     'غرفة العقل الحية: كل التنبيهات والإشعارات والتصعيدات ومفاتيح الأمان والإيقاف الطارئ الشامل في مكان واحد');
 
+  // 11م) المهندس v2: التشخيص موصول بالواجهة والـAPI، ولا إغلاق بلا دليل تحقق.
+  add('engineer-diagnosis-wired',
+    server.includes('app.get("/api/engineer/diagnosis", requireOwner') &&
+    server.includes('engineerDiagnosisReports(engineerState)') &&
+    server.includes('engineerDiagnosisSummaryAr(engineerState)') &&
+    read('src/components/live/LiveBrainRoom.tsx').includes("patrolTab === 'diagnosis'") &&
+    read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/diagnosis'"),
+    'تشخيص الأعطال له مسار مالك ولوحة في غرفة المهندس وفحص استباقي');
+
+  add('engineer-verified-close-guard',
+    server.includes('verifiedOutcome(diagnosis') &&
+    server.includes('if (outcome.status === "resolved")') &&
+    read('engine/ops/engineerDiagnosis.ts').includes('export function verifiedOutcome(') &&
+    read('engine/ops/siteEngineer.ts').includes('diagnosis?: Diagnosis') &&
+    read('engine/ops/siteEngineer.ts').includes('normalizeDiagnosis(v.diagnosis, k)'),
+    'لا يُغلق عطل إلا بتحقق فعلي بدليل، والتشخيص المحفوظ يُعاد بناؤه بأمان');
+
   // 12) AGENTS.md: عدد فحوصات final-audit مطابق للفعلي (يُعَدّ من نص الملف نفسه).
   const auditCount = (read('final-audit.mjs').match(/^\s*add\(/gm) || []).length;
   add('agents-audit-count-accurate',

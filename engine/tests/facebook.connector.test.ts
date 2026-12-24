@@ -51,7 +51,7 @@ import {
 } from '../social/facebook';
 import { createFacebookMock, startFacebookMockServer } from './helpers/facebookMock';
 import { signSession } from '../auth/sessions';
-import { reserveFreePort } from './helpers/freePort';
+import { reserveFreePort, reserveFreePorts } from './helpers/freePort';
 
 let passed = 0;
 const failures: string[] = [];
@@ -68,7 +68,7 @@ const serverEntry = join(REPO_ROOT, 'server.ts');
 // تصادم النطاقات مع بقية الاختبارات، فلا يتخطّى fetch ولا يفشل الإقلاع عشوائياً.
 const APP_PORT = await reserveFreePort();
 const BASE = `http://127.0.0.1:${APP_PORT}`;
-const FB_PORT = await reserveFreePort();
+const FB_PORTS = await reserveFreePorts(13);
 const PREVIEW_TOKEN = randomBytes(24).toString('hex');
 const SESSION_SECRET = 'facebook-connector-test-secret-not-real';
 const FB_APP_SECRET = 'fb_test_app_secret_not_real_1234567890';
@@ -405,7 +405,7 @@ async function integrationTests(): Promise<void> {
     workspace: { showroom: {}, products: [], posts: [], socialComments: [], socialReplies: [], socialApprovals: [] },
   }), 'utf8');
 
-  const mock = await startFacebookMockServer(FB_PORT, createFacebookMock());
+  const mock = await startFacebookMockServer(FB_PORTS[0], createFacebookMock());
   let app = startApp(mock.base);
   let currentApp = app;
   const auth = { 'Content-Type': 'application/json' } as Record<string, string>;
@@ -733,7 +733,7 @@ async function integrationTests(): Promise<void> {
       revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
       workspace: { showroom: {}, products: [], posts: [], socialComments: [], socialReplies: [], socialApprovals: [] },
     }), 'utf8');
-    const multiMock = await startFacebookMockServer(FB_PORT + 1, createFacebookMock({
+    const multiMock = await startFacebookMockServer(FB_PORTS[1], createFacebookMock({
       pages: [
         { id: 'PAGE_A', name: 'معرض الغرابي للتقسيط', accessToken: 'PAGE_TOKEN_A', tasks: ['CREATE_CONTENT', 'MODERATE'] },
         { id: 'PAGE_B', name: 'صفحة ثانية', accessToken: 'PAGE_TOKEN_B', tasks: ['CREATE_CONTENT'] },
@@ -781,7 +781,7 @@ async function integrationTests(): Promise<void> {
       revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
       workspace: { showroom: {}, products: [], posts: [], socialComments: [], socialReplies: [], socialApprovals: [] },
     }), 'utf8');
-    const p100Mock = await startFacebookMockServer(FB_PORT + 12, createFacebookMock({
+    const p100Mock = await startFacebookMockServer(FB_PORTS[12], createFacebookMock({
       pages: [{ id: 'PAGE_P100', name: 'معرض الغرابي', accessToken: 'PAGE_TOKEN_P100', tasks: ['CREATE_CONTENT'] }],
       failPageProfile: true, // GET /{page-id} => 400 #100 (يحاكي العطل الحقيقي)
     }));
@@ -805,7 +805,7 @@ async function integrationTests(): Promise<void> {
     // غير مطابق، ويُعلن السبب صراحةً بدل توليد رابط سيفشل حتماً.
     group('20) تكامل: فحص ما قبل الحوار يمنع «حدث خطأ ما» بلا تفسير');
     await stop(currentApp.proc);
-    const wrongAppMock = await startFacebookMockServer(FB_PORT + 2, createFacebookMock({ validAppId: '999999999999999' }));
+    const wrongAppMock = await startFacebookMockServer(FB_PORTS[2], createFacebookMock({ validAppId: '999999999999999' }));
     currentApp = startApp(wrongAppMock.base);
     check('الخادم يقلع لفحص معرّف التطبيق', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -824,7 +824,7 @@ async function integrationTests(): Promise<void> {
     // «حدث خطأ ما»، بل تُعلن السبب الدقيق من التصنيف.
     group('20ب) تكامل: فحص الحوار يمنع إرسال المالك إلى «حدث خطأ ما»');
     await stop(currentApp.proc);
-    const dialogMock = await startFacebookMockServer(FB_PORT + 5, createFacebookMock({ dialogOutcome: 'invalid_app_id' }));
+    const dialogMock = await startFacebookMockServer(FB_PORTS[5], createFacebookMock({ dialogOutcome: 'invalid_app_id' }));
     currentApp = startApp(dialogMock.base);
     check('الخادم يقلع لفحص الحوار', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -841,7 +841,7 @@ async function integrationTests(): Promise<void> {
     // حوار مقبول (consent): الفحص لا يحجب ويُعاد رابط التفويض كالمعتاد.
     group('20ج) تكامل: حوار مقبول (consent) لا يُحجب');
     await stop(currentApp.proc);
-    const okMock = await startFacebookMockServer(FB_PORT + 6, createFacebookMock({ dialogOutcome: 'consent' }));
+    const okMock = await startFacebookMockServer(FB_PORTS[6], createFacebookMock({ dialogOutcome: 'consent' }));
     currentApp = startApp(okMock.base);
     check('الخادم يقلع لحوار مقبول', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -854,7 +854,7 @@ async function integrationTests(): Promise<void> {
     // استجابة غير مفهومة (200 بلا دليل رفض): لا يجوز الحجب بلا إثبات.
     group('20د) تكامل: استجابة حوار غير حاسمة لا تحجب الربط');
     await stop(currentApp.proc);
-    const opaqueMock = await startFacebookMockServer(FB_PORT + 7, createFacebookMock({ dialogOutcome: 'opaque_200' }));
+    const opaqueMock = await startFacebookMockServer(FB_PORTS[7], createFacebookMock({ dialogOutcome: 'opaque_200' }));
     currentApp = startApp(opaqueMock.base);
     check('الخادم يقلع لاستجابة غير حاسمة', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -867,7 +867,7 @@ async function integrationTests(): Promise<void> {
     // تُتحقق مجموعة الصلاحيات مقابل منتج التطبيق. يجب ألا يُرسَل المالك إليها.
     group('20هـ) تكامل: رفض Meta بـHTTP 500 («حدث خطأ ما») يُحجب بتشخيص آمن');
     await stop(currentApp.proc);
-    const h5Mock = await startFacebookMockServer(FB_PORT + 8, createFacebookMock({ dialogOutcome: 'http_500' }));
+    const h5Mock = await startFacebookMockServer(FB_PORTS[8], createFacebookMock({ dialogOutcome: 'http_500' }));
     currentApp = startApp(h5Mock.base);
     check('الخادم يقلع لفحص 500', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -893,7 +893,7 @@ async function integrationTests(): Promise<void> {
     // بوكيل جوال ويحجب بتشخيص مسار الجوال.
     group('20ز) تكامل: الفحص يسلك مسار الجوال الفعلي ويحجب «حدث خطأ ما»');
     await stop(currentApp.proc);
-    const mobMock = await startFacebookMockServer(FB_PORT + 10, createFacebookMock({ dialogOutcome: 'mobile_redirect_then_fail' }));
+    const mobMock = await startFacebookMockServer(FB_PORTS[10], createFacebookMock({ dialogOutcome: 'mobile_redirect_then_fail' }));
     currentApp = startApp(mobMock.base);
     check('الخادم يقلع لفحص مسار الجوال', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -924,7 +924,7 @@ async function integrationTests(): Promise<void> {
     // بأن المسار «مقبول» بينما الرفض يقع بعد تسجيل الدخول (Use Case/Configuration).
     group('20ح) تكامل: dialogPhase يفرّق ما قبل الدخول عمّا بعده');
     await stop(currentApp.proc);
-    const loginMock = await startFacebookMockServer(FB_PORT + 11, createFacebookMock({ dialogOutcome: 'login' }));
+    const loginMock = await startFacebookMockServer(FB_PORTS[11], createFacebookMock({ dialogOutcome: 'login' }));
     currentApp = startApp(loginMock.base);
     check('الخادم يقلع لفحص مرحلة الدخول', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -939,7 +939,7 @@ async function integrationTests(): Promise<void> {
     // صلاحيات مسؤولة — لا أن يترك المالك مع «حدث خطأ ما» عامة.
     group('20و) تكامل: عزل أصغر مجموعة صلاحيات مسبّبة للرفض (diagnosis)');
     await stop(currentApp.proc);
-    const isoMock = await startFacebookMockServer(FB_PORT + 9, createFacebookMock({ failingScope: 'pages_messaging' }));
+    const isoMock = await startFacebookMockServer(FB_PORTS[9], createFacebookMock({ failingScope: 'pages_messaging' }));
     currentApp = startApp(isoMock.base);
     check('الخادم يقلع لعزل الصلاحية', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -958,7 +958,7 @@ async function integrationTests(): Promise<void> {
     // صلاحية مُسقَطة: الحلّ يضيف الاعتماديات الناقصة ويُعلن الفارق للتشخيص.
     group('21) تكامل: تجاوز الصلاحيات الجزئي يُكمَّل باعتماديات Meta تلقائياً');
     await stop(currentApp.proc);
-    const scopeMock = await startFacebookMockServer(FB_PORT + 3, createFacebookMock());
+    const scopeMock = await startFacebookMockServer(FB_PORTS[3], createFacebookMock());
     currentApp = startApp(scopeMock.base, { FACEBOOK_OAUTH_SCOPES: 'pages_manage_engagement,business_management' });
     check('الخادم يقلع لتجاوز الصلاحيات الجزئي', await waitForHealth(), currentApp.log().slice(0, 300));
     Object.assign(auth, await login());
@@ -979,7 +979,7 @@ async function integrationTests(): Promise<void> {
     // يُطبَّع المعرّف/السرّ تلقائياً فلا يتوقف الربط بلا سبب ظاهر.
     group('22) تكامل: تطبيع مسافات/أسطر بيئة Meta يمنع 409 الخاطئ');
     await stop(currentApp.proc);
-    const wsMock = await startFacebookMockServer(FB_PORT + 4, createFacebookMock());
+    const wsMock = await startFacebookMockServer(FB_PORTS[4], createFacebookMock());
     currentApp = startApp(wsMock.base, {
       FACEBOOK_OAUTH_CLIENT_ID: '145634995501895 ',
       FACEBOOK_OAUTH_CLIENT_SECRET: 'test-fb-client-secret\n',
@@ -999,7 +999,7 @@ async function integrationTests(): Promise<void> {
     // سجلات Render. كما يفحص مسار الصلاحيات (debug_token) الصلاحية الناقصة بلا تخمين.
     group('23) تكامل: حفظ تشخيص #100 وسحبه + فحص صلاحية نشر الفيديو (debug_token)');
     await stop(currentApp.proc);
-    const diagMock = await startFacebookMockServer(FB_PORT + 7, createFacebookMock({
+    const diagMock = await startFacebookMockServer(FB_PORTS[7], createFacebookMock({
       pages: [{ id: 'PAGE_DIAG', name: 'معرض الغرابي', accessToken: 'PAGE_TOKEN_DIAG', tasks: ['CREATE_CONTENT'] }],
       // الصفحة تمنح صفحات النشر النصي لكنها تفتقد pages_read_engagement (السبب
       // المؤكَّد لنجاح /feed وفشل /videos بـ#100) — فيكشفه فحص debug_token.

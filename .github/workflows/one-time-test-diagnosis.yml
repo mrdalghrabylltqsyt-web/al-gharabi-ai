@@ -19,9 +19,12 @@ jobs:
           POSTGRES_DB: testdb
         ports: ['5432:5432']
         options: >-
-          --health-cmd 'pg_isready -U postgres' --health-interval 10s --health-timeout 5s --health-retries 5
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
-      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/testdb
+      GHARABI_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/testdb?sslmode=disable
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +33,8 @@ jobs:
           node-version: '22'
           cache: npm
       - run: npm ci
+      # dist إلزامي: test:instagram يخدم dist/index.html، وtest:runtime يشغّل dist/server.cjs.
+      - run: npm run build
       - name: Run test and report sanitized failure markers
         shell: bash
         run: |
@@ -50,5 +55,10 @@ jobs:
             print(f'{i+1}: {line[:240]}')
           print('```')
           PY
-          gh pr comment 197 --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/summary.md"
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            gh pr comment "$pr" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/summary.md"
+          else
+            cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
           exit "$result"

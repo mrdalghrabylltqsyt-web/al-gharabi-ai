@@ -21,28 +21,41 @@ export interface EngineerDiagnosisReport {
 export function engineerDiagnosisReports(state: EngineerState): EngineerDiagnosisReport[] {
   const latest = new Map<string, EngineerReport>();
   for (const r of state.reports) if (!latest.has(r.incidentKey)) latest.set(r.incidentKey, r);
+  const keys = new Set<string>([...Object.keys(state.incidents), ...state.reports.map((r) => r.incidentKey)]);
   const out: EngineerDiagnosisReport[] = [];
-  for (const [key, memory] of Object.entries(state.incidents)) {
-    const d = memory.diagnosis;
+  for (const key of keys) {
+    const memory = state.incidents[key];
+    const report = latest.get(key);
+    const d = memory?.diagnosis || report?.diagnosis;
     if (!d) continue;
-    const r = latest.get(key);
-    out.push({ incidentKey: key, title: memory.title || key, category: d.category,
+    const evidence = String(report?.verificationResult || report?.verification || '').trim();
+    const verifiedResolved = report?.status === 'resolved' && evidence.length > 0;
+    const status: EngineerDiagnosisReport['status'] = verifiedResolved
+      ? 'verified_resolved'
+      : (memory?.escalatedAt || d.requiresOwner) ? 'escalated' : 'open';
+    out.push({ incidentKey: key, title: memory?.title || report?.title || key, category: d.category,
       confidence: d.confidence, cause: d.cause, evidence: d.evidence,
       proposedAction: d.proposedAction, verificationRequirement: d.verification,
-      status: memory.escalatedAt || d.requiresOwner ? 'escalated' : 'open',
-      latestAction: r?.action || null,
-      verificationEvidence: r?.verificationResult || null,
+      status,
+      latestAction: report?.action || null,
+      verificationEvidence: verifiedResolved ? evidence : null,
       requiresOwner: d.requiresOwner });
   }
-  return out;
+  const rank: Record<EngineerDiagnosisReport['status'], number> = { escalated: 0, open: 1, verified_resolved: 2 };
+  return out.sort((a, b) => rank[a.status] - rank[b.status] || a.incidentKey.localeCompare(b.incidentKey));
 }
 
 export function engineerDiagnosisSummaryAr(state: EngineerState): string {
   const items = engineerDiagnosisReports(state);
   if (!items.length) return 'لا توجد حوادث مفتوحة لها تشخيص محفوظ.';
+  const statusAr: Record<EngineerDiagnosisReport['status'], string> = {
+    escalated: 'بانتظار المالك أو التصعيد',
+    open: 'مفتوح، لم يثبت زواله',
+    verified_resolved: '✅ أُصلح وتحقّق زواله بدليل',
+  };
   return items.map((r) => [
     `العطل: ${r.title}`,
-    `الحالة: ${r.status === 'escalated' ? 'بانتظار المالك أو التصعيد' : 'مفتوح، لم يثبت زواله'}`,
+    `الحالة: ${statusAr[r.status]}`,
     `السبب ${r.confidence === 'confirmed' ? 'المؤكد' : 'المحتمل'}: ${r.cause}`,
     `الدليل: ${r.evidence.join('؛ ') || 'غير متوفر'}`,
     `الإجراء المقترح: ${r.proposedAction}`,

@@ -26,7 +26,7 @@ function check(name: string, condition: boolean, detail = ''): void {
 function group(title: string): void { console.log(`\n▸ ${title}`); }
 
 const PORT = await reserveFreePort();
-const PORT2 = PORT + 500;
+const PORT2 = await reserveFreePort();
 const TEST_USER = { id: 'owner', role: 'owner' };
 
 // حقائق موثوقة مسجّلة فعلاً (تُحاكي بيانات المعرض) — تُمرَّر كاعتماديات.

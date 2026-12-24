@@ -177,7 +177,7 @@ async function run(): Promise<void> {
     app.proc.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 1500));
     app = null;
-    const PORT2 = PORT + 1;
+    const PORT2 = await reserveFreePort();
     const BASE2 = `http://127.0.0.1:${PORT2}`;
     // بلا RESEND_API_KEY: التنبيه معطّل صامتاً ويُعلن السبب (لا انهيار).
     const app2 = startApp(PORT2, cwd, { RESEND_API_KEY: '', RESEND_BASE_URL: baseOverride });

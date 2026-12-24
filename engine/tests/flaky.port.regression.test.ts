@@ -16,7 +16,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, relative } from 'node:path';
-import { FETCH_BLOCKED_PORTS, isFetchBlockedPort, reserveFreePort } from './helpers/freePort';
+import { FETCH_BLOCKED_PORTS, isFetchBlockedPort, reserveFreePort, reserveFreePorts } from './helpers/freePort';
 
 let passed = 0;
 const failures: string[] = [];
@@ -45,16 +45,22 @@ check('منفذ مؤقت عادي غير محظور', !isFetchBlockedPort(38447)
 
 // ---- 2) لا تخمين منافذ في أي اختبار ----
 const randomPortRe = /\d{3,5}\s*\+\s*Math\.floor\(\s*Math\.random\(\)\s*\*\s*\d+\s*\)/;
+// منفذ مشتق بـBASE_PORT + n ليس محجوزاً؛ قد يساوي APP_PORT أو منفذ خادم وهمي آخر
+// فيفشل listen بـEADDRINUSE (العطل الفعلي في test:instagram على CI).
+const derivedPortRe = /\b[A-Za-z_]*[Pp][Oo][Rr][Tt]\s*\+\s*\d+/;
 const offenders: string[] = [];
+const derivedPorts: string[] = [];
 const localFreePort: string[] = [];
 for (const f of walk(TESTS_DIR)) {
   const rel = relative(TESTS_DIR, f);
   if (rel === 'helpers/freePort.ts') continue;
   const src = readFileSync(f, 'utf8');
   if (randomPortRe.test(src)) offenders.push(rel);
+  if (derivedPortRe.test(src)) derivedPorts.push(rel);
   if (/function\s+freePort\s*\(/.test(src)) localFreePort.push(rel);
 }
 check('لا اختبار يخمّن منفذاً عبر Math.random', offenders.length === 0, `offenders=${offenders.join(', ')}`);
+check('لا اختبار يشتق منفذاً بـPORT+n (غير محجوز وقد يتصادم)', derivedPorts.length === 0, `files=${derivedPorts.join(', ')}`);
 check('لا تعريف freePort محلي مكرّر (مصدر واحد)', localFreePort.length === 0, `files=${localFreePort.join(', ')}`);
 
 // ---- 3) الحاجز يعيد منفذاً حراً فعلياً قابلاً للاستماع فوراً ----
@@ -83,6 +89,12 @@ for (let i = 0; i < 30; i += 1) batch.push(await reserveFreePort());
 const unique = new Set(batch);
 check('30 حجزاً متتالياً كلها منافذ فريدة (لا تكرار)', unique.size === batch.length,
   `unique=${unique.size} total=${batch.length}`);
+
+// ---- 4ج) الحجز الجماعي (reserveFreePorts) فريد وصالح — بديل PORT+n ----
+const group = await reserveFreePorts(13);
+check('13 حجزاً جماعياً كلها منافذ صالحة وفريدة وغير محظورة',
+  group.length === 13 && new Set(group).size === 13 && group.every((p) => p > 0 && !isFetchBlockedPort(p)),
+  `ports=${group.join(',')}`);
 
 // ---- 5) لا بقايا استيراد net بلا استخدام ----
 const netLeftovers: string[] = [];

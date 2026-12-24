@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 224 مجموعة · `final-audit` = 1978 فحصاً.
+**الأعداد الحالية:** `npm test` = 236 مجموعة · `final-audit` = 1980 فحصاً.
 
 **الإقلاع الآمن عند تعذّر القاعدة (2026-12-20، `engine/storage/bootRecovery.ts`):** لم يعد تعذّر تحميل
 الحالة من Postgres يُسقط العملية. الخادم يقلع في **وضع صيانة آمن**: `/healthz`=200 مع `mode=maintenance`
@@ -125,6 +125,8 @@ ready→claimed→publishing→published|failed|unknown_needs_reconciliation؛ �
    المعلوماتي والمكرر يُعلَّم مقروءاً — **لا حذف ولا يُلمس الحرج**. (ز) **الأعلام العالقة** تُحرَّر بعد 20 د.
    (ح) **كشف الانهيار**: نبضة كل 10 د + علامة إغلاق نظيف؛ إقلاع بلا علامة = انهيار (نفاد ذاكرة إن كانت آخر قراءة ≥430).
    **عند إضافة شاشة: أضف مسار قراءتها الداخلي إلى `PROBE_ROUTES` (الاختبار يرفض مساراً غير موجود أو يكتب).**
+**المهندس v2 — تشخيص بدليل وإغلاق متحقق (2026-12-24):** `engine/ops/engineerDiagnosis.ts` يبني تشخيصاً حتمياً لكل حادثة (تصنيف/ثقة/دليل منقّى/إجراء آمن/معيار تحقق)، و`normalizeDiagnosis` يعيد بناءه من التخزين بلا منح ثقة. `engine/ops/engineerReport.ts` يعرض `open`/`escalated`/`verified_resolved` ولا يعلن «مُصلحاً» إلا بتقرير `resolved` مع دليل تحقق غير فارغ. `trackIncidents` يحفظ التشخيص، والتقرير يحمله بعد حذف الحادثة، و`engineerRepair` لا يغلق إلا عبر `verifiedOutcome` (دليل فعلي). المسار `GET /api/engineer/diagnosis` (للمالك) + تبويب «التشخيص» في غرفة المهندس + `PROBE_ROUTES`. اختبارات: `test:engineer-diagnosis`/`test:engineer-report` عبر ملفي CI، وفحوص `engineer-diagnosis-wired`/`engineer-verified-close-guard` في final-audit.
+
 **إصلاحات جذرية 2026-10-28 (مساءً):** (أ) «الخادم انهار» كان إنذاراً كاذباً عند كل نشر: Render يُقلع النسخة الجديدة
 قبل SIGTERM للقديمة فتقرأ سجل حياة نسخة حية. `startCrashDetection` يُمهل 3 د ويعيد القراءة؛ و`isDeployOverlapCrash`
 يُغلق القديم (نسخة العينة ≠ نسخة التسجيل). (ب) النسخ الاحتياطي 25 د: المرآة ترفع وتتحقق من ~620 ملفاً بالتتابع بعد كل
@@ -271,7 +273,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1978 فحصاً)
+npm run final-audit    # node final-audit.mjs (1980 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

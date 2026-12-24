@@ -733,7 +733,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   // ويعرض نتيجة الفحص الحقيقية لذلك القسم.
   const patrol: any = eng?.patrol || null;
   const patrolMod = (k: string) => patrol?.modules?.[k] || null;
-  const [patrolTab, setPatrolTab] = useState<'defects' | 'proactive' | 'guard' | 'gaps' | 'reports' | 'sections'>('defects');
+  const [patrolTab, setPatrolTab] = useState<'defects' | 'proactive' | 'guard' | 'gaps' | 'reports' | 'diagnosis' | 'sections'>('defects');
   const guardian: any = eng?.guardian || null;
   const guardianAlerts = (guardian?.guards?.failed || 0) + ((guardian?.security?.activeBlocks || []).length) + (guardian?.edge && !['ok', 'slow'].includes(guardian.edge.worst) ? 1 : 0);
   const guardianAct = async (kind: 'run' | 'unblock') => {
@@ -744,6 +744,8 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   };
   const pro: any = eng?.proactive || null;
   const defects: any = eng?.defects || null;
+  const diag: any = eng?.diagnosis || null;
+  const diagItems: any[] = diag?.items || [];
   const engDefect = async (fp: string, action: 'resolved' | 'ignored') => {
     setEngBusy(true);
     try { await apiService.markEngineerDefect(fp, action); showToast(action === 'resolved' ? 'عُلّم العطل «عولج» — إن عاد سيُفتح تلقائياً' : 'تُجوهل العطل'); void poll(); }
@@ -1241,7 +1243,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                     </div>
                   </div>
                   <div style={{ display: 'flex', gap: 6, margin: '6px 0' }}>
-                    {([['defects', `الأعطال الحقيقية (${defects?.summary?.open ?? 0})`], ['proactive', `الاستباقي (${(pro?.forecasts || []).length + (pro?.lastRound?.failed || 0)})`], ['guard', `🛡 الحارس${guardianAlerts ? ` (${guardianAlerts})` : ''}`], ['gaps', `ثغرات الإعداد (${(patrol?.gaps || []).length})`], ['reports', `التقارير (${(eng.reports || []).length})`], ['sections', 'تفاصيل القسم']] as const).map(([k, t]) => (
+                    {([['defects', `الأعطال الحقيقية (${defects?.summary?.open ?? 0})`], ['proactive', `الاستباقي (${(pro?.forecasts || []).length + (pro?.lastRound?.failed || 0)})`], ['guard', `🛡 الحارس${guardianAlerts ? ` (${guardianAlerts})` : ''}`], ['gaps', `ثغرات الإعداد (${(patrol?.gaps || []).length})`], ['reports', `التقارير (${(eng.reports || []).length})`], ['diagnosis', `التشخيص (${diag?.total ?? 0})`], ['sections', 'تفاصيل القسم']] as const).map(([k, t]) => (
                       <button key={k} type="button" className={'lbr-tab' + (patrolTab === k ? ' on' : '')} onClick={() => setPatrolTab(k)}>{t}</button>
                     ))}
                   </div>
@@ -1427,6 +1429,35 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                           </details>
                         );
                       })
+                    )}
+                    {patrolTab === 'diagnosis' && (
+                      !diagItems.length ? <div style={{ fontSize: 12, color: '#6EE7B7' }}>لا تشخيصات محفوظة بعد — تُحفظ عند أول حادثة يرصدها المهندس.</div> :
+                      <>
+                        <div style={{ fontSize: 11, color: '#93A1C3', lineHeight: 1.7 }}>تشخيص حتمي من الأدلة المرصودة، لا تخمين. لا يُغلق عطل إلا بدليل تحقق مسجّل؛ ما يحتاجك يظهر «بانتظار المالك».</div>
+                        {diagItems.map((d: any) => {
+                          const statusAr = d.status === 'verified_resolved' ? ['✅ مُصلح ومتحقق', '#6EE7B7'] : d.status === 'escalated' ? ['بانتظار المالك', '#FCD34D'] : ['مفتوح', '#FBBF24'];
+                          const catAr: Record<string, string> = { storage: 'تخزين', authorization: 'تفويض', scheduler: 'جدولة', backup: 'نسخ احتياطي', resource: 'موارد', provider: 'مزوّد', unknown: 'غير محدد' };
+                          const confAr = d.confidence === 'confirmed' ? 'مؤكد' : d.confidence === 'suspected' ? 'محتمل' : 'غير معروف';
+                          return (
+                            <details key={d.incidentKey} className="lbr-eng-rep" style={{ borderColor: `${statusAr[1]}55` }}>
+                              <summary>
+                                <span className="lbr-eng-badge" style={{ borderColor: statusAr[1], color: statusAr[1] }}>{statusAr[0]}</span>
+                                <span style={{ flex: 1, minWidth: 0 }}>{d.title}</span>
+                                <span className="lbr-mono" style={{ fontSize: 10, color: '#7C89AD', flex: 'none' }}>{catAr[d.category] || d.category} · {confAr}</span>
+                              </summary>
+                              <div style={{ fontSize: 11.5, lineHeight: 1.7, color: '#C9D3EA', padding: '6px 2px 2px' }}>
+                                <div><b>السبب:</b> {d.cause}</div>
+                                <div style={{ color: '#93A1C3' }}><b>الدليل:</b> {(d.evidence || []).join(' · ') || 'غير متوفر'}</div>
+                                <div style={{ color: '#FCD34D' }}><b>الإجراء المقترح:</b> {d.proposedAction}</div>
+                                <div style={{ color: '#A5B4FC' }}><b>معيار التحقق:</b> {d.verificationRequirement}</div>
+                                <div><b>آخر إجراء موثق:</b> {d.latestAction || 'لا يوجد'}</div>
+                                <div style={{ color: d.verificationEvidence ? '#6EE7B7' : '#FCA5A5' }}><b>نتيجة التحقق:</b> {d.verificationEvidence || 'غير متوفرة — لا يُعلن النجاح بلا دليل'}</div>
+                                {d.requiresOwner && <div style={{ color: '#FCD34D' }}>👤 يحتاج إجراءك.</div>}
+                              </div>
+                            </details>
+                          );
+                        })}
+                      </>
                     )}
                   </div>
                   <div style={{ fontSize: 10, color: '#6B7AA0', marginTop: 6, lineHeight: 1.6 }}>يتجوّل ويفحص كل الأقسام بلا توقف · يُصلح الآمن فقط ويتحقق · لا يغيّر قراراتك ولا يحذف · {eng.policy?.maxAttempts || 3} محاولات ثم يصعّد إليك · حد {eng.policy?.maxActionsPerHour || 12} إجراء/ساعة</div>

@@ -18,6 +18,28 @@ const sanitize = (value: string): string => value
   .replace(/((?:token|secret|password|api[_-]?key)\s*[=:]\s*)[^\s,;]+/gi, '$1[REDACTED]')
   .slice(0, 350);
 
+const CATEGORIES: readonly Diagnosis['category'][] = ['storage', 'authorization', 'scheduler', 'backup', 'resource', 'provider', 'unknown'];
+const CONFIDENCE: readonly Diagnosis['confidence'][] = ['confirmed', 'suspected', 'unknown'];
+
+/** إعادة بناء تشخيص محفوظ بلا فقد الحقول وبلا ثقة ممنوحة من التخزين. */
+export function normalizeDiagnosis(raw: any, incidentKey: string): Diagnosis | null {
+  if (!raw || typeof raw !== 'object') return null;
+  if (!CATEGORIES.includes(raw.category) || !CONFIDENCE.includes(raw.confidence)) return null;
+  const requiresOwner = raw.requiresOwner === true;
+  const unknown = raw.category === 'unknown' || raw.confidence === 'unknown';
+  return {
+    incidentKey: typeof raw.incidentKey === 'string' && raw.incidentKey ? raw.incidentKey.slice(0, 200) : incidentKey,
+    category: raw.category,
+    confidence: raw.confidence,
+    cause: sanitize(String(raw.cause || '')),
+    evidence: Array.isArray(raw.evidence) ? raw.evidence.slice(0, 5).map((x: any) => sanitize(String(x))) : [],
+    proposedAction: sanitize(String(raw.proposedAction || '')),
+    requiresOwner,
+    canAutoRepair: raw.canAutoRepair === true && !requiresOwner && !unknown,
+    verification: sanitize(String(raw.verification || '')),
+  };
+}
+
 export function diagnoseIncident(incident: Incident): Diagnosis {
   const evidence = incident.evidence.slice(0, 5).map(sanitize);
   const base = {
