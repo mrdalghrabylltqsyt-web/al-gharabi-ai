@@ -42,6 +42,10 @@ import {
   buildAutoBackupStatus,
   AUTO_BACKUP_TICK_MS,
   BACKUP_STALE_WARNING_MS,
+  decideRestoreDrill,
+  buildRestoreDrillRecord,
+  restoreDrillVerdict,
+  RESTORE_DRILL_INTERVAL_MS,
 } from './autoBackup';
 import {
   inspectDriveAuthEnv,
@@ -128,6 +132,8 @@ export interface DriveRoutesDeps {
    * يصطدم النظام بحدّ المزوّد عند الاقتراب منه. غيابها = لا تأجيل (سلوك سابق).
    */
   pressureDeferTick?: () => boolean;
+  /** داخل نافذة العمل؟ فحص الاستعادة الأسبوعي لا يعمل ليلاً إلا إن تأخّر 24 ساعة. */
+  withinActiveWindow?: () => boolean;
 }
 
 /** هل التفويض جاهز فعلاً (اعتماد + رمز تجديد مشفّر)؟ بلا كشف قيم. */
@@ -1680,6 +1686,57 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
   }
 
   /**
+   * فحص استعادة أسبوعي: يفتح آخر نقطة ويقارن البيان/البصمات/شكل الحزم **بلا فكّ
+   * تشفير وبلا كتابة وبلا قاعدة إنتاج**. يكشف النسخة التي «وُجدت» لكنها لا تُستعاد.
+   */
+  let restoreDrillInFlight = false;
+  async function runRestoreDrill(force = false): Promise<any> {
+    const state = control().driveAutoBackup;
+    if (!force) {
+      const decision = decideRestoreDrill({
+        state,
+        nowMs: Date.now(),
+        withinActiveWindow: deps.withinActiveWindow ? deps.withinActiveWindow() : true,
+        pressureDefer: Boolean(deps.pressureDeferTick && deps.pressureDeferTick()),
+      });
+      if (!decision.run) return { outcome: 'skipped', reason: decision.reason, verdict: restoreDrillVerdict(state, Date.now()) };
+    }
+    if (restoreDrillInFlight) return { outcome: 'skipped', reason: 'already_running' };
+    const readiness = authReadiness(env, control().driveRefreshToken);
+    if (!readiness.authorized) return { outcome: 'skipped', reason: 'not_authorized' };
+    restoreDrillInFlight = true;
+    let result: { ok: boolean; problems: string[]; checks: string[]; recoveryPointId: string | null };
+    try {
+      const store = buildStore(buildClient(), { readOnlyStructure: true });
+      const point = await resolvePoint(store, null);
+      if (!point.ok || !point.data) {
+        result = { ok: false, problems: [String(point.code || 'no_recovery_points')], checks: [], recoveryPointId: null };
+      } else {
+        const v: any = await verifyRecoveryPoint(store, point.data);
+        result = { ok: v?.ok === true, problems: Array.isArray(v?.problems) ? v.problems : [], checks: Array.isArray(v?.checks) ? v.checks : [], recoveryPointId: point.data.id ?? null };
+      }
+    } catch (err: any) {
+      result = { ok: false, problems: [String(err?.code || err?.message || 'drill_failed').slice(0, 80)], checks: [], recoveryPointId: null };
+    } finally {
+      restoreDrillInFlight = false;
+    }
+    const record = buildRestoreDrillRecord(control().driveAutoBackup, { ...result, at: now() });
+    control().driveAutoBackup = record;
+    deps.persistControl({ driveAutoBackup: record });
+    console.log(`[dr-drill] outcome=${result.ok ? 'ok' : 'failed'} point=${record.lastDrillRecoveryPointId ?? '-'}${result.ok ? '' : ` problems=${record.lastDrillProblems.join(',') || 'unknown'}`}`);
+    if (!result.ok && deps.notifyOwner) {
+      notifyOwnerOnce(
+        'backup_failed',
+        'فحص الاستعادة فشل: النسخة لا تُستعاد',
+        `آخر نقطة استعادة موجودة لكن فحصها فشل (${String(record.lastDrillProblems[0] || 'drill_failed').slice(0, 80)}). النسخة غير موثوقة حتى يُصلح السبب.`,
+        'critical',
+        `restore_drill:${String(record.lastDrillProblems[0] || 'failed').slice(0, 40)}`,
+      );
+    }
+    return { outcome: result.ok ? 'ok' : 'failed', problems: record.lastDrillProblems, recoveryPointId: record.lastDrillRecoveryPointId, verdict: restoreDrillVerdict(record, Date.now()) };
+  }
+
+  /**
    * دورة الجدولة: لا تفعل شيئاً إن لم يحل الموعد أو كانت نسخة/مزامنة قيد التنفيذ.
    * عند الاستحقاق تنفّذ النسخة الكاملة عبر `runFullBackup('scheduled')` — نفس المسار
    * الرسمي — وتسجّل النتيجة الصادقة.
@@ -1752,7 +1809,16 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     const base = buildAutoBackupStatus(control().driveAutoBackup, Date.now(), autoBackupIntervalMs);
     const freshness = backupFreshness(control().driveAutoBackup, Date.now());
     const tickMs = Math.max(60 * 1000, Math.min(AUTO_BACKUP_TICK_MS, autoBackupIntervalMs));
-    return { ...base, scheduled: autoBackupTimer !== null, tickMinutes: Math.round(tickMs / 60000), running: autoBackupInFlight, freshness, consecutiveFailures: control().driveAutoBackup?.consecutiveFailures ?? 0, ownerAction: backupOwnerAction(control().driveAutoBackup?.lastError) };
+    return {
+      ...base,
+      scheduled: autoBackupTimer !== null,
+      tickMinutes: Math.round(tickMs / 60000),
+      running: autoBackupInFlight,
+      freshness,
+      consecutiveFailures: control().driveAutoBackup?.consecutiveFailures ?? 0,
+      ownerAction: backupOwnerAction(control().driveAutoBackup?.lastError),
+      restoreDrill: { ...restoreDrillVerdict(control().driveAutoBackup, Date.now()), intervalMs: RESTORE_DRILL_INTERVAL_MS, running: restoreDrillInFlight },
+    };
   }
 
   /** يبدأ المؤقّت الداخلي (مرة واحدة). `.unref()` يمنع تعليق الإغلاق النظيف. */
@@ -1762,14 +1828,18 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     // الموعد حتى لو أُعيد تشغيل الخادم قبل انقضائه. لا تُنشأ نسخة إلا عند الاستحقاق.
     const tickMs = Math.max(60 * 1000, Math.min(AUTO_BACKUP_TICK_MS, autoBackupIntervalMs));
     autoBackupTimer = setInterval(() => {
-      void runAutoBackupCycle('scheduled').catch(() => { /* لا يُسقط العملية */ });
+      void runAutoBackupCycle('scheduled')
+        .catch(() => { /* لا يُسقط العملية */ })
+        .then(() => runRestoreDrill().catch(() => { /* فحص الاستعادة لا يُسقط العملية */ }));
     }, tickMs);
     if (typeof (autoBackupTimer as any).unref === 'function') (autoBackupTimer as any).unref();
     // فحص إقلاع واحد: بعد restart لا تُنشأ نسخة فوراً إن لم يحل الموعد (لا تكرار عند
     // إعادة التشغيل)؛ وإن كان الموعد قد حلّ أثناء التوقّف تُنشأ نسخة واحدة فقط.
     bootAutoBackupTimer = setTimeout(() => {
       bootAutoBackupTimer = null;
-      void runAutoBackupCycle('boot').catch(() => { /* لا يُسقط العملية */ });
+      void runAutoBackupCycle('boot')
+        .catch(() => { /* لا يُسقط العملية */ })
+        .then(() => runRestoreDrill().catch(() => { /* فحص الاستعادة لا يُسقط العملية */ }));
     }, AUTO_BACKUP_BOOT_DELAY_MS);
     if (typeof (bootAutoBackupTimer as any).unref === 'function') (bootAutoBackupTimer as any).unref();
     console.log(`[الغرابي AI] DR full auto-backup scheduled every ${Math.round(autoBackupIntervalMs / 60000)} min (tick ${Math.round(tickMs / 60000)} min)`);
@@ -1784,6 +1854,12 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
   app.post('/api/dr/auto-backup/run', deps.authenticateToken, deps.requireOwner, async (_req, res) => {
     const result = await runAutoBackupCycle('manual');
     res.status(result.outcome === 'failed' ? 500 : 200).json({ success: result.outcome !== 'failed', autoBackup: result, status: autoBackupStatus() });
+  });
+
+  // مسار المالك: فحص قابلية استعادة آخر نسخة الآن (بلا كتابة، بلا قاعدة إنتاج).
+  app.post('/api/dr/restore/verify', deps.authenticateToken, deps.requireOwner, async (_req, res) => {
+    const result = await runRestoreDrill(true);
+    res.status(result.outcome === 'failed' ? 500 : 200).json({ success: result.outcome !== 'failed', restoreDrill: result, status: autoBackupStatus() });
   });
 
   // ------------------------------------------------------------------
@@ -1919,6 +1995,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     status: autoBackupStatus,
     runCycle: (trigger?: string) => runAutoBackupCycle(trigger || 'manual'),
     runFullBackup,
+    runRestoreDrill: () => runRestoreDrill(true),
     start: startAutoBackup,
     stop: stopAutoBackup,
     intervalMs: autoBackupIntervalMs,

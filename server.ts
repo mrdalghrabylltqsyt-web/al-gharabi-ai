@@ -25696,6 +25696,8 @@ registerDriveRoutes(app, {
   // حارس ضغط الاستهلاك: تأجيل نبضة النسخة المجدولة الواحدة عند الاقتراب من حدّ
   // المزوّد (لا تعطيل النسخة). لا يمسّ النسخة اليدوية ولا فحص الإقلاع.
   pressureDeferTick: () => currentUsagePressure().deferCriticalTick,
+  // فحص الاستعادة الأسبوعي لا يعمل ليلاً (إلا إن تأخّر 24 ساعة).
+  withinActiveWindow: () => periodicWorkAllowed(),
 });
 
 // مسارات العقل المركزي (Central Brain) — قراءة/تحليل فقط، بلا أي تنفيذ خارجي.

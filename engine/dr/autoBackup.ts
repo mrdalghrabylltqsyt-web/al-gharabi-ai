@@ -221,3 +221,87 @@ export function backupFreshness(state: any, nowMs: number): {
     lastSkippedReason: state?.lastSkippedReason ?? null,
   };
 }
+
+// -----------------------------------------------------------------------------
+// اختبار استعادة دوري (أسبوعي) — إثبات أن النسخة تُقرأ وتتحقق، لا مجرد وجودها.
+//
+// النسخة قد تكون موجودة وحديثة ومع ذلك غير قابلة للاستعادة (ملف ناقص، بصمة
+// مختلفة، حزمة تالفة). التحقق الدوري يفتح آخر نقطة ويقارن البصمات **بلا كتابة**
+// وبلا قاعدة إنتاج. يفشل بصمت في الكود القديم: لا فحص استعادة إطلاقاً.
+// -----------------------------------------------------------------------------
+
+export const RESTORE_DRILL_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+export const RESTORE_DRILL_MAX_DEFER_MS = 24 * 60 * 60 * 1000;
+export const RESTORE_DRILL_STALE_WARNING_MS = 14 * 24 * 60 * 60 * 1000;
+
+export type RestoreDrillReason = 'due' | 'first_verification' | 'not_due' | 'outside_window' | 'pressure_defer' | 'no_backup_yet';
+
+export interface RestoreDrillDecision { run: boolean; reason: RestoreDrillReason; }
+
+export function parseLastDrillAtMs(state: any): number | null {
+  const raw = state?.lastDrillAt;
+  if (!raw) return null;
+  const t = Date.parse(String(raw));
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * قرار تشغيل الفحص: يحتاج نسخة ناجحة، ولا يعمل خارج نافذة العمل إلا إن تجاوز
+ * التأجيل 24 ساعة (فلا يبقى بلا فحص أسبوعاً كاملاً بسبب الضغط).
+ */
+export function decideRestoreDrill(input: {
+  state: any;
+  nowMs: number;
+  withinActiveWindow: boolean;
+  pressureDefer?: boolean;
+  intervalMs?: number;
+  lastBackupSuccessAtMs?: number | null;
+}): RestoreDrillDecision {
+  const interval = input.intervalMs && input.intervalMs > 0 ? input.intervalMs : RESTORE_DRILL_INTERVAL_MS;
+  const backupAt = input.lastBackupSuccessAtMs ?? parseLastSuccessAtMs(input.state);
+  if (backupAt == null) return { run: false, reason: 'no_backup_yet' };
+  const last = parseLastDrillAtMs(input.state);
+  const age = last == null ? Number.POSITIVE_INFINITY : input.nowMs - last;
+  if (age < interval) return { run: false, reason: 'not_due' };
+  const overdue = Number.isFinite(age) ? age - interval : Number.POSITIVE_INFINITY;
+  const forced = overdue >= RESTORE_DRILL_MAX_DEFER_MS;
+  if (!input.withinActiveWindow && !forced) return { run: false, reason: 'outside_window' };
+  if (input.pressureDefer && !forced) return { run: false, reason: 'pressure_defer' };
+  return { run: true, reason: last == null ? 'first_verification' : 'due' };
+}
+
+/** سجل الفحص المحفوظ (بلا أسرار: بصمات/أكواد فقط). */
+export function buildRestoreDrillRecord(prev: any, result: {
+  ok: boolean; recoveryPointId?: string | null; problems?: string[]; checks?: string[]; at: string;
+}): any {
+  const problems = Array.isArray(result.problems) ? result.problems.map((p) => String(p).slice(0, 80)).slice(0, 10) : [];
+  return {
+    ...(prev || {}),
+    lastDrillAt: result.at,
+    lastDrillOk: result.ok === true,
+    lastDrillRecoveryPointId: result.recoveryPointId ?? null,
+    lastDrillProblems: problems,
+    lastDrillChecks: Array.isArray(result.checks) ? result.checks.slice(0, 20) : [],
+    lastDrillSuccessAt: result.ok === true ? result.at : (prev?.lastDrillSuccessAt ?? null),
+    consecutiveDrillFailures: result.ok === true ? 0 : ((prev?.consecutiveDrillFailures || 0) + 1),
+    drillCount: (prev?.drillCount || 0) + 1,
+  };
+}
+
+/** حكم صادق على قابلية الاستعادة: ok · warning · critical. */
+export function restoreDrillVerdict(state: any, nowMs: number): {
+  level: 'ok' | 'warning' | 'critical'; lastVerifiedAt: string | null; ageDays: number | null; reason: string | null;
+} {
+  const last = parseLastDrillAtMs(state);
+  const ok = state?.lastDrillOk === true;
+  const reason = ok ? null : (Array.isArray(state?.lastDrillProblems) && state.lastDrillProblems.length ? state.lastDrillProblems[0] : state?.lastDrillProblems ?? null);
+  if (last == null) {
+    const hasBackup = parseLastSuccessAtMs(state) != null;
+    return { level: hasBackup ? 'warning' : 'critical', lastVerifiedAt: null, ageDays: null, reason: hasBackup ? 'never_verified' : 'no_backup_yet' };
+  }
+  const ageMs = Math.max(0, nowMs - last);
+  const ageDays = Math.round((ageMs / 86_400_000) * 10) / 10;
+  if (!ok) return { level: 'critical', lastVerifiedAt: new Date(last).toISOString(), ageDays, reason };
+  if (ageMs >= RESTORE_DRILL_STALE_WARNING_MS) return { level: 'warning', lastVerifiedAt: new Date(last).toISOString(), ageDays, reason: 'verification_stale' };
+  return { level: 'ok', lastVerifiedAt: new Date(last).toISOString(), ageDays, reason: null };
+}
