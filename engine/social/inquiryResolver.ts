@@ -21,6 +21,7 @@ import { generateConversationalReply, type DialogueContext } from './replyDialog
 import {
   extractInquiryAttributes, matchProducts, type InquiryAttributes,
 } from './productMatch';
+import { isQuotableCashPrice } from './priceProvenance';
 
 /** جواب مسجّل من قاعدة المعرفة (نصّ حرفي) مع موضوعه. */
 export interface ResolvedKnowledge {
@@ -85,10 +86,12 @@ export interface ResolveInquiryResult {
  */
 const KNOWLEDGE_TOPICS = new Set(['delivery', 'installment_terms', 'installment', 'contact']);
 
-/** منتج مرتبط بمنشور وله سعر مسجّل ⇒ يُعتمد مباشرة (دليل صريح). */
+/**
+ * منتج مرتبط بمنشور وله سعر مسجّل آمن ⇒ يُعتمد مباشرة (دليل صريح).
+ * السعر غير الصحيح أو الفائض (غير الصحيح الآمن) لا يُعتمد، فلا يُنسَّق رقم فاسد.
+ */
 function usablePostProduct(product: any | null | undefined): any | null {
-  const price = Number(product?.cashPrice);
-  return product && Number.isFinite(price) && price > 0 ? product : null;
+  return product && isQuotableCashPrice(product?.cashPrice) ? product : null;
 }
 
 /**
@@ -259,7 +262,8 @@ function resolveInquiryCore(input: ResolveInquiryInput): ResolveInquiryResult {
   //     المطابق عبر الباني المحقون (مصدر الحساب الواحد) وإلا من حقول المنتج المسجّلة.
   if (product) {
     const price = Number(product?.cashPrice);
-    if (Number.isFinite(price) && price > 0) {
+    // بوابة الأمان الرقمية عند حدود الرد: سعر فائض/كسري لا يُنسَّق للزبون إطلاقاً.
+    if (isQuotableCashPrice(price)) {
       const built = input.buildProductFacts ? input.buildProductFacts(product) : {};
       const productFacts: ReplyFactSet = {
         ...facts,

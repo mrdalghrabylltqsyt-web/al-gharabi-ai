@@ -791,6 +791,7 @@ import { isScheduleInFuture, normalizeScheduleInput, wallClockToEpoch } from "./
 // C1: دوال مساحة العمل الصافية مستخرجة إلى وحدة مستقلة (بلا تغيير سلوك).
 import { cleanText, workspaceId, formatIqd, buildMarketingQuote } from "./engine/workspace/format";
 import { productInstallmentFields, computeInstallmentPrice, type InstallmentInput } from "./src/utils/installmentPrice";
+import { priceProvenance, priceProvenanceLabelAr, quotablePriceText, quotableMonthlyInstallmentText } from "./engine/social/priceProvenance";
 
 dotenv.config();
 
@@ -1031,7 +1032,13 @@ let backgroundServicesStarted = false;
 let bootMaintenance: MaintenanceSnapshot | null = null;
 
 function isMaintenanceActive(): boolean {
-  return bootMaintenance !== null || safeBootRecovery?.snapshot().active === true;
+  if (bootMaintenance !== null) return true;
+  const recovery = safeBootRecovery?.snapshot();
+  if (!recovery) return false;
+  // أي حالة غير `ready` تعني صيانة، حتى لو تعارض حقل `active`: كانت البوابة
+  // تُفتح بمجرد `active=false` قبل نجاح تهيئة الخدمات، فتسمح بكتابة على خادم
+  // غير مكتمل التشغيل (fail-open). مفتاح الحقيقة هو الوصول إلى ready فقط.
+  return recovery.mode !== "ready" || recovery.active === true;
 }
 
 function maintenanceSnapshot(): MaintenanceSnapshot {
@@ -17439,6 +17446,43 @@ app.get("/api/engineer/guardian", requireOwner, (_req, res) => {
   res.json({ success: true, guardian: guardianView(true) });
 });
 /** حارس ميزانية Neon (للمالك): الرقم الفعلي أو «غير مقاس» بصراحة، ونافذة العمل الحالية. */
+/**
+ * مصدر الأسعار وشروط التقسيط لكل منتج (Issue #191) — قراءة فقط للمالك.
+ * يعرض ما لا يجوز اقتباسه للزبون (سعر مفقود/غير آمن/قديم، حقول تقسيط متناقضة)
+ * وما حُسب بنسبة افتراضية 25% غير مؤكدة، فيبقى معلّقاً لاعتماد المالك بلا تخمين.
+ */
+app.get("/api/owner/products/price-provenance", requireOwner, (_req, res) => {
+  const nowMs = Date.now();
+  const products = Array.isArray(workspace.products) ? workspace.products : [];
+  const rows = products.map((product: any) => {
+    const provenance = priceProvenance(product, nowMs);
+    return {
+      id: product?.id ?? null,
+      name: cleanText(product?.name, 160) || null,
+      code: provenance.code,
+      labelAr: priceProvenanceLabelAr(provenance.code),
+      cashQuotable: provenance.cashQuotable,
+      installmentQuotable: provenance.installmentQuotable,
+      markupSource: provenance.markupSource,
+      markupPercent: product?.installmentMarkupPercent ?? null,
+      ageDays: provenance.ageDays,
+      reasonAr: provenance.reasonAr,
+    };
+  });
+  const pendingOwnerApproval = rows.filter((r: any) => r.markupSource === 'default_unconfirmed');
+  const notQuotable = rows.filter((r: any) => !r.cashQuotable);
+  const installmentBlocked = rows.filter((r: any) => r.cashQuotable && !r.installmentQuotable);
+  res.json({
+    success: true,
+    count: rows.length,
+    counts: { pendingOwnerApproval: pendingOwnerApproval.length, notQuotable: notQuotable.length, installmentBlocked: installmentBlocked.length },
+    note: 'قراءة فقط: لا سعر ولا قسط يُقتبس للزبون إلا من بيانات محفوظة ومتوافقة. النسبة الافتراضية 25% لا تُعدّ سياسة مؤكدة.',
+    pendingOwnerApproval,
+    notQuotable,
+    installmentBlocked,
+    products: rows,
+  });
+});
 app.get("/api/owner/neon-budget", requireOwner, (_req, res) => {
   const decision = neonBudgetDecision();
   res.json({
@@ -18405,6 +18449,9 @@ function applyInstallmentFields(product: any, input: InstallmentInput): void {
   product.monthlyInstallment = fields.monthlyInstallment;
   product.installmentMarkupPercent = fields.installmentMarkupPercent;
   product.installmentFrom = fields.monthlyInstallment;
+  // مصدر النسبة: الافتراضي 25% لا يُعدّ سياسة مؤكدة من المالك حتى يسجّلها صراحةً.
+  product.installmentMarkupSource = input.installmentMarkupPercent === undefined || input.installmentMarkupPercent === null ? 'default_unconfirmed' : 'owner_recorded';
+  product.priceRecordedAt = new Date().toISOString();
 }
 
 /**
@@ -24575,7 +24622,8 @@ function replyFactsForProduct(product: any | null): ReplyFactSet {
   const requiredDocuments = docs.map((d: any) => cleanText(d, 80)).filter(Boolean).slice(0, 20);
   return {
     productName: product?.name ? cleanText(product.name, 120) : undefined,
-    priceText: Number.isFinite(price) && price > 0 ? `${Math.round(price).toLocaleString('en-US')} د.ع` : undefined,
+    // سعر الكاش يُنسَّق فقط إذا كان صحيحاً آمناً وضمن حدود الاقتباس (لا رقم فاسد للزبون).
+    priceText: quotablePriceText(product) || undefined,
     monthlyInstallmentText: replyInstallmentTextForProduct(product) || undefined,
     locationText: address || undefined,
     hoursText: showroom.workingHours ? cleanText(showroom.workingHours, 120) : undefined,
@@ -24638,22 +24686,10 @@ function showroomInstallmentMonthsText(): string | null {
  * `installmentPrice` نفسه، فيتطابق ما يقوله العقل مع ما يعرضه كتالوج المنتج.
  */
 function replyInstallmentTextForProduct(product: any | null): string | null {
-  if (!product) return null;
-  const cash = Number(product?.cashPrice);
-  if (!Number.isFinite(cash) || cash <= 0) return null;
-  // المدة نفسها التي حُسب بها القسط المخزّن — مصدر واحد مع مسار التعديل.
-  const months = resolveStoredInstallmentMonths(product);
-  if (months === undefined) return null;
-  const markup = Number(product?.installmentMarkupPercent);
-  const computed = computeInstallmentPrice({
-    cashPrice: cash,
-    installmentMonths: months,
-    installmentMarkupPercent: Number.isFinite(markup) ? markup : undefined,
-  });
-  if (!computed.ok) return null;
-  const monthly = computed.monthlyInstallment;
-  if (!Number.isFinite(monthly) || monthly <= 0) return null;
-  return `${Math.round(monthly).toLocaleString('en-US')} د.ع`;
+  // لا قسط للزبون إلا من حقول محفوظة متوافقة (بوابة واحدة في priceProvenance).
+  // غيابها يعني أن الرقم سيُشتق من النسبة الافتراضية 25% — وهي ليست سياسة مؤكدة
+  // من المالك، فيبقى القسط معلّقاً بلا تخمين.
+  return quotableMonthlyInstallmentText(product);
 }
 
 /**
@@ -25765,7 +25801,8 @@ registerSocialManagerRoutes(app, {
     const address = [showroom.address, showroom.city].map((x: any) => cleanText(x, 200)).filter(Boolean).join(' - ');
     return {
       productName: product?.name ? cleanText(product.name, 120) : undefined,
-      priceText: Number.isFinite(price) && price > 0 ? `${Math.round(price).toLocaleString('en-US')} د.ع` : undefined,
+      // سعر الكاش يُنسَّق فقط إذا كان صحيحاً آمناً وضمن حدود الاقتباس (لا رقم فاسد للزبون).
+    priceText: quotablePriceText(product) || undefined,
       locationText: address || undefined,
       hoursText: showroom.workingHours ? cleanText(showroom.workingHours, 120) : undefined,
       inStock: typeof product?.inStock === 'boolean' ? product.inStock : null,

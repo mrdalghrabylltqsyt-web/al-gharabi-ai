@@ -114,7 +114,7 @@ for (const text of ['العنوان والسعر', 'السعر والمكان', 
 // ---------------------------------------------------------------------------
 group('3) سعر منتج مطابق ⇒ رقم حقيقي (لا اختراع، لا سؤال)');
 
-const PRODUCT = { id: 'p1', name: 'ثلاجة سامسونج', cashPrice: 750000, downPaymentPercent: 0, durationMonths: 10, inStock: true };
+const PRODUCT = { id: 'p1', name: 'ثلاجة سامسونج', cashPrice: 750000, installmentMonths: 10, installmentPrice: 937500, monthlyInstallment: 93750, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', downPaymentPercent: 0, durationMonths: 10, inStock: true };
 const PRODUCT_FACTS = { productName: 'ثلاجة سامسونج', priceText: '750,000 د.ع', monthlyInstallmentText: '75,000 د.ع', inStock: true };
 for (const text of ['بكام ثلاجة سامسونج', 'شو سعر ثلاجة سامسونج', 'كم سعر ثلاجة سامسونج']) {
   const { r } = resolveFor(text, { facts: PRODUCT_FACTS, products: [PRODUCT] });

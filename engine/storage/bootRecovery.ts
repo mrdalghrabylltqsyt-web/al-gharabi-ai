@@ -183,6 +183,12 @@ export interface SafeBootDeps {
   loadState: () => Promise<{ ok: boolean; failure?: BootFailureReport | null }>;
   /** يُستدعى مرة واحدة فقط بعد نجاح الاستعادة (بدء المؤقتات/المراقبين). */
   onRecovered: () => void | Promise<void>;
+  /**
+   * هل يمكن استدعاء `onRecovered` ثانيةً بأمان بعد فشل جزئي؟ الافتراضي false:
+   * بلا هذا الإقرار لا نعيد محاولة تشغيل الخدمات، لأن البدء الجزئي قد يتكرر
+   * فتتضاعف المؤقتات. الفشل يبقى صيانةً مغلقة بلا ادّعاء جاهزية.
+   */
+  onRecoveredIdempotent?: boolean;
   log: (line: string) => void;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -264,7 +270,7 @@ export class SafeBootRecovery {
     this.timer = this.setTimer(() => { void this.attempt(); }, delay);
   }
 
-  async attempt(): Promise<"recovered" | "still_down" | "skipped"> {
+  async attempt(): Promise<"recovered" | "still_down" | "callback_failed" | "skipped"> {
     if (this.stopped || !this.state.active || this.inFlight) return "skipped";
     this.inFlight = true;
     if (this.timer !== null) {
@@ -293,13 +299,35 @@ export class SafeBootRecovery {
         this.scheduleNext();
         return "still_down";
       }
+      // لا نعلن الجاهزية قبل نجاح تهيئة الخدمات: كانت الجاهزية تُعلَن ثم تُستدعى
+      // `onRecovered`، فإن فشلت بقي العلم ready بلا خدمات فعلية (fail-open).
+      try {
+        await this.deps.onRecovered();
+      } catch (callbackError: any) {
+        const callbackFailure = bootFailureReport({ error: callbackError, routine: "storage_init", connectAttempts: 0 });
+        this.state.lastFailure = callbackFailure;
+        this.state.reason = "recovery_callback_failed";
+        this.state.mode = "maintenance";
+        this.state.recoveredAt = null;
+        this.state.nextRetryAt = null;
+        this.deps.log(`[boot] recovery_callback_failed n=${attemptNumber} code=${callbackFailure.code}`);
+        if (this.deps.onRecoveredIdempotent === true) {
+          // إقرار صريح بأن التهيئة قابلة للتكرار: نبقى في الصيانة ونعيد المحاولة.
+          this.scheduleNext();
+          return "still_down";
+        }
+        // بلا إقرار: التوقف آمن. البقاء في الصيانة يمنع أي كتابة أو تنفيذ خارجي،
+        // ولا يُعاد تشغيل الخدمات جزئياً حتى يتدخل المالك/إعادة النشر.
+        this.state.active = false;
+        this.stopped = true;
+        return "callback_failed";
+      }
       this.state.active = false;
       this.state.mode = "ready";
       this.state.recoveredAt = new Date(this.now()).toISOString();
       this.state.nextRetryAt = null;
       this.stopped = true;
       this.deps.log(`[boot] recovered n=${attemptNumber} afterMs=${this.state.recoveredAt}`);
-      await this.deps.onRecovered();
       return "recovered";
     } catch (error: any) {
       this.state.lastFailure = bootFailureReport({ error, routine: "storage_init", connectAttempts: 0 });

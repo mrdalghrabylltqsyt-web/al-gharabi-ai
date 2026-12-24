@@ -45,7 +45,7 @@ const TOKEN_KEY = randomBytes(32).toString('hex');
 // وسائط: واحدة مرتبطة بمنتج مسجّل (مصدر الحقيقة للتأريض) وأخرى غامضة بلا منتج.
 const GROUND_MEDIA = 'IG_MEDIA_GROUND';
 const AMBIG_MEDIA = 'IG_MEDIA_AMBIG';
-const PRODUCT = { id: 'prod_a15', name: 'Samsung Galaxy A15', cashPrice: 250000, downPaymentPercent: 10, durationMonths: 10, inStock: true, category: 'mobiles' };
+const PRODUCT = { id: 'prod_a15', name: 'Samsung Galaxy A15', cashPrice: 250000, downPaymentPercent: 10, durationMonths: 10, installmentMonths: 10, installmentPrice: 312500, monthlyInstallment: 31250, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', inStock: true, category: 'mobiles' };
 
 function startApp(igBase: string): { proc: ChildProcess; log: () => string } {
   let log = '';
