@@ -47,7 +47,7 @@ const stateDir = mkdtempSync(join(tmpdir(), 'gharabi-meta-dialogue-'));
 // منشور مرتبط بمنتج مسجّل (مصدر الحقيقة للتأريض) + منشور غامض بلا منتج.
 const GROUND_POST = 'POST_GROUND_DIALOGUE';
 const AMBIG_POST = 'POST_AMBIG_DIALOGUE';
-const PRODUCT = { id: 'prod_a15', name: 'Samsung Galaxy A15', cashPrice: 250000, downPaymentPercent: 10, durationMonths: 10, inStock: true, category: 'mobiles' };
+const PRODUCT = { id: 'prod_a15', name: 'Samsung Galaxy A15', cashPrice: 250000, downPaymentPercent: 10, durationMonths: 10, installmentMonths: 10, installmentPrice: 312500, monthlyInstallment: 31250, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', inStock: true, category: 'mobiles' };
 
 function startApp(fbBase: string): { proc: ChildProcess; log: () => string } {
   let log = '';

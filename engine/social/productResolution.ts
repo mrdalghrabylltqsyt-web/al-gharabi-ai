@@ -19,6 +19,7 @@
  */
 import { normalizeArabicUniform, tokenizeArabic } from './showroomKnowledge';
 import { canonicalizeBrands, extractInquiryAttributes, matchProducts, deriveProductAttributes } from './productMatch';
+import { isQuotableCashPrice } from './priceProvenance';
 
 export type ProductResolutionVia = 'lead' | 'post_link' | 'post_text' | 'comment_text' | null;
 
@@ -30,8 +31,7 @@ export interface ProductResolution {
 }
 
 function priced(p: any): boolean {
-  const n = Number(p?.cashPrice);
-  return Boolean(p) && Number.isFinite(n) && n > 0;
+  return Boolean(p) && isQuotableCashPrice(p?.cashPrice);
 }
 
 /** كلمات اسم المنتج المميّزة (بعد توحيد الماركات والتطبيع). */

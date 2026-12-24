@@ -101,7 +101,7 @@ async function main(): Promise<void> {
     revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
     workspace: {
       showroom: { name: 'معرض الغرابي' },
-      products: [{ id: PRODUCT_ID, name: 'ثلاجة سامسونج 18 قدم', cashPrice: 1250000, downPaymentPercent: 20, durationMonths: 10, inStock: true, category: 'appliances' }],
+      products: [{ id: PRODUCT_ID, name: 'ثلاجة سامسونج 18 قدم', cashPrice: 1250000, installmentMonths: 10, installmentPrice: 1562500, monthlyInstallment: 156250, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', downPaymentPercent: 20, durationMonths: 10, inStock: true, category: 'appliances' }],
       posts: [], socialComments: [], socialReplies: [], socialApprovals: [], publishRecords: [],
     },
   }), 'utf8');

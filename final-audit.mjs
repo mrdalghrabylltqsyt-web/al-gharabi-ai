@@ -4102,8 +4102,10 @@ add('watcher-advisory-not-authority',
     'مصدر واحد للحساب (25% / 10 أشهر) يستخدمه الخادم والواجهة');
   add('product-installment-formula',
     installmentUtil.includes('Math.round(cashPrice * (1 + markup / 100))') &&
-    installmentUtil.includes('Math.ceil(installmentPrice / months)'),
-    'installmentPrice = cashPrice + 25% (تقريب لأقرب دينار)، monthly = price/months (تقريب لأعلى دينار)');
+    installmentUtil.includes('Math.ceil(installmentPrice / months)') &&
+    installmentUtil.includes('cashPrice > Number.MAX_SAFE_INTEGER') &&
+    installmentUtil.includes('!Number.isSafeInteger(installmentPrice)'),
+    'installmentPrice = cashPrice + 25% (تقريب لأقرب دينار)، monthly = price/months (تقريب لأعلى دينار)، مع رفض الفيض/الأعداد غير الآمنة قبل أي اقتباس');
   add('product-installment-server-derives',
     server.includes('function applyInstallmentFields') &&
     server.includes('applyInstallmentFields(product as any, { cashPrice, installmentMonths: b.installmentMonths') &&
@@ -4155,12 +4157,15 @@ add('watcher-advisory-not-authority',
     'اختبار PR-P2 مسجَّل ضمن npm test مع e2e حقيقي');
   // 8ج) PR-P1: توحيد صيغة القسط بين العقل والمنتج + إصلاح PATCH (مصدر واحد).
   const replyInstallmentSlice = server.slice(server.indexOf('function replyInstallmentTextForProduct'), server.indexOf('function replyInstallmentTextForProduct') + 1400);
+  const priceProvenanceSource = read('engine/social/priceProvenance.ts');
   add('prp1-reply-installment-uses-stored-formula',
     server.includes('function replyInstallmentTextForProduct') &&
-    replyInstallmentSlice.includes('computeInstallmentPrice({') &&
+    replyInstallmentSlice.includes('quotableMonthlyInstallmentText(') &&
+    priceProvenanceSource.includes('installmentQuotable') &&
+    priceProvenanceSource.includes("markupSource: 'recorded' | 'default_unconfirmed'") &&
     !replyInstallmentSlice.includes('Math.ceil(financed / months)') &&
     !replyInstallmentSlice.includes('cash - down'),
-    'قسط العقل يُحسب بـcomputeInstallmentPrice (installmentPrice/المدة) لا cash/المدة');
+    'قسط العقل لا يُقتبس إلا من شروط تقسيط محفوظة ومتوافقة (بوابة priceProvenance)، ولا يُشتق من النسبة الافتراضية 25%');
   add('prp1-facts-include-stored-installment',
     server.includes('if (computed.ok) derived.push(computed.installmentPrice, computed.monthlyInstallment)'),
     'حقائق المنتج تشمل سعر التقسيط والقسط المشتقّين فيمرّ رد العقل عبر حارس المطالبات بلا حجب زائف');
@@ -6474,6 +6479,32 @@ add('watcher-advisory-not-authority',
 
   // 12) AGENTS.md: عدد فحوصات final-audit مطابق للفعلي (يُعَدّ من نص الملف نفسه).
   const auditCount = (read('final-audit.mjs').match(/^\s*add\(/gm) || []).length;
+  add('boot-recovery-callback-failclosed',
+    read('engine/storage/bootRecovery.ts').includes('recovery_callback_failed') &&
+    read('engine/storage/bootRecovery.ts').includes('callback_failed') &&
+    read('engine/storage/bootRecovery.ts').includes('onRecoveredIdempotent') &&
+    server.includes('recovery.mode !== "ready" || recovery.active === true') &&
+    read('engine/tests/boot.recovery.test.ts').includes('recovery_callback_failed'),
+    'فشل تهيئة الخدمات بعد عودة القاعدة لا يُعلن جاهزية: البقاء في الصيانة، لا إعادة تشغيل عمياء، والبوابة مغلقة لأي حالة غير ready');
+  add('price-provenance-wired',
+    server.includes('/api/owner/products/price-provenance') &&
+    server.includes('quotablePriceText(product)') &&
+    read('engine/social/priceProvenance.ts').includes('cash_only') &&
+    read('engine/social/inquiryResolver.ts').includes('isQuotableCashPrice') &&
+    (pkg.scripts['test'] || '').includes('test:price-provenance') &&
+    pkg.scripts['test:price-provenance'] === 'tsx engine/tests/price.provenance.test.ts' &&
+    ['price_stale', 'terms_contradictory', 'price_unsafe', 'default_unconfirmed'].every((frag) => read('engine/tests/price.provenance.test.ts').includes(frag)),
+    'مصدر السعر/القسط موصول من بيانات المعرض حتى الرد: لا اقتباس لسعر مفقود/غير آمن/قديم/متناقض، ولا قسط من النسبة الافتراضية 25%، ولوحة مالك لما يحتاج اعتماداً');
+  add('profit-statement-honest',
+    server.includes('/api/owner/profit/statement') &&
+    server.includes('buildProfitStatement({ monthKey: month') &&
+    server.includes('profitExpenses: commercialExpenses.slice(-COMMERCIAL_MAX_PROFIT_ROWS)') &&
+    server.includes('purchaseCost') &&
+    read('engine/commercial/profitAccounting.ts').includes("netProfit = status === 'verified'") &&
+    read('engine/commercial/profitAccounting.ts').includes("'cost_missing'") &&
+    (pkg.scripts['test'] || '').includes('test:profit-accounting') &&
+    read('engine/tests/profit.accounting.test.ts').includes('لا يُعلن صافٍ بلا تكلفة'),
+    'الربح لا يُعلن إلا بكل المدخلات المسجّلة: قيمة المبيعات ليست صافي ربح، والمرتجعات والمصروفات وتكلفة الشراء موصولة من بيانات المالك المحفوظة');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

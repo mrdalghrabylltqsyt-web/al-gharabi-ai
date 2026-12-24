@@ -42,9 +42,9 @@ const SESSION_SECRET = 'phase4-phase5-acceptance-secret-not-real';
 const stateDir = mkdtempSync(join(tmpdir(), 'gharabi-phase45-'));
 
 const PRODUCTS = [
-  { id: 'p_fridge_sharp', name: 'ثلاجة شارب 16 قدم', cashPrice: 750000, downPaymentPercent: 10, durationMonths: 10, inStock: true, category: 'fridges' },
-  { id: 'p_tv_samsung55', name: 'شاشة سامسونج 55 بوصة', cashPrice: 600000, downPaymentPercent: 10, durationMonths: 10, inStock: true, category: 'tvs' },
-  { id: 'p_tv_sharp50', name: 'شاشة شارب 50 بوصة', cashPrice: 480000, downPaymentPercent: 10, durationMonths: 10, inStock: true, category: 'tvs' },
+  { id: 'p_fridge_sharp', name: 'ثلاجة شارب 16 قدم', cashPrice: 750000, downPaymentPercent: 10, durationMonths: 10, installmentMonths: 10, installmentPrice: 937500, monthlyInstallment: 93750, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', inStock: true, category: 'fridges' },
+  { id: 'p_tv_samsung55', name: 'شاشة سامسونج 55 بوصة', cashPrice: 600000, downPaymentPercent: 10, durationMonths: 10, installmentMonths: 10, installmentPrice: 750000, monthlyInstallment: 75000, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', inStock: true, category: 'tvs' },
+  { id: 'p_tv_sharp50', name: 'شاشة شارب 50 بوصة', cashPrice: 480000, downPaymentPercent: 10, durationMonths: 10, installmentMonths: 10, installmentPrice: 600000, monthlyInstallment: 60000, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', inStock: true, category: 'tvs' },
   { id: 'p_washer_lg', name: 'غسالة LG 12 كيلو', cashPrice: 900000, inStock: true, category: 'washers' },
 ];
 

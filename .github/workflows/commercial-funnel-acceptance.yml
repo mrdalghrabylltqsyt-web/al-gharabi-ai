@@ -1,0 +1,24 @@
+name: Commercial funnel acceptance
+on:
+  pull_request:
+    paths:
+      - 'engine/commercial/**'
+      - 'engine/tests/commercial.sales.funnel.e2e.test.ts'
+      - '.github/workflows/commercial-funnel-acceptance.yml'
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  funnel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install tsx engine/tests/commercial.sales.funnel.e2e.test.ts
+      - run: npx --no-install tsx engine/tests/commercial.verified.cohort.test.ts
+      - run: npx --no-install tsc --noEmit

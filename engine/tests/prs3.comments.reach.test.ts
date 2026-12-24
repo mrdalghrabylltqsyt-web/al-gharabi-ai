@@ -99,7 +99,7 @@ async function main(): Promise<void> {
     revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
     workspace: {
       showroom: { name: 'معرض الغرابي' },
-      products: [{ id: 'prod_1', name: 'شاشة شارب 50 بوصة', cashPrice: 500000, downPaymentPercent: 20, durationMonths: 12, inStock: true, category: 'tv' }],
+      products: [{ id: 'prod_1', name: 'شاشة شارب 50 بوصة', cashPrice: 500000, installmentMonths: 12, installmentPrice: 625000, monthlyInstallment: 52084, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', downPaymentPercent: 20, durationMonths: 12, inStock: true, category: 'tv' }],
       posts: [], socialComments: [], socialReplies: [], socialApprovals: [],
       // منشور /feed مربوط بالمنتج (معرّف صريح فقط).
       publishRecords: [{ id: 'pub_1', platform: 'facebook', postId: 'x', providerPostId: FEED_POST, productId: 'prod_1', state: 'published', simulated: false }],

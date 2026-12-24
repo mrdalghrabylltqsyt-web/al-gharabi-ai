@@ -99,7 +99,7 @@ async function login(): Promise<Record<string, string>> {
     revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
     workspace: {
       showroom: { name: 'معرض الغرابي' },
-      products: [{ id: 'P_FRIDGE', name: 'ثلاجة سامسونج', cashPrice: 1_000_000, category: 'ثلاجات', durationMonths: 10, inStock: true }],
+      products: [{ id: 'P_FRIDGE', name: 'ثلاجة سامسونج', cashPrice: 1_000_000, installmentMonths: 10, installmentPrice: 1250000, monthlyInstallment: 125000, installmentMarkupPercent: 25, installmentMarkupSource: 'owner_recorded', category: 'ثلاجات', durationMonths: 10, inStock: true }],
       posts: [], socialComments: [], socialReplies: [], socialApprovals: [],
       publishRecords: [
         { id: 'pr1', platform: 'facebook', externalVideoId: 'POST1', productId: 'P_FRIDGE' },

@@ -172,6 +172,49 @@ async function recoveryScenarios(): Promise<void> {
     await rec.attempt();
     check('(د) سليمة ثانياً => تشغيل كامل', rec.snapshot().active === false && recovered === 1);
   }
+
+  // (هـ) فشل تهيئة الخدمات بعد نجاح القاعدة: لا تُعلن جاهزية أبداً (Issue #189).
+  {
+    const s = makeScheduler();
+    let recovered = 0;
+    let seenDuringCallback: any = null;
+    const rec = new SafeBootRecovery({
+      initStorage: async () => ({ ok: true }),
+      loadState: async () => ({ ok: true }),
+      onRecovered: () => { recovered += 1; seenDuringCallback = rec.snapshot(); throw new Error('services start failed'); },
+      log: () => {},
+      setTimer: s.setTimer, clearTimer: s.clearTimer,
+    }, { reason: 'database_unavailable', failure: failure('53000') });
+    const result = await rec.attempt();
+    const snap = rec.snapshot();
+    check('(هـ) فشل onRecovered => callback_failed', result === 'callback_failed', String(result));
+    check('(هـ) لا ادّعاء جاهزية (mode يبقى maintenance)', snap.mode === 'maintenance', snap.mode);
+    check('(هـ) الخدمات لم تُعلَن مكتملة: الجاهزية غير معلنة أثناء الاستدعاء', seenDuringCallback?.mode === 'maintenance', String(seenDuringCallback?.mode));
+    check('(هـ) recoveredAt غير مسجّل', snap.recoveredAt === null);
+    check('(هـ) السبب صريح', snap.reason === 'recovery_callback_failed', snap.reason);
+    check('(هـ) لا إعادة تشغيل عمياء (لا محاولة مجدولة)', s.scheduled.length === 0, JSON.stringify(s.scheduled.map((x) => x.ms)));
+    check('(هـ) onRecovered نُفّذ مرة واحدة', recovered === 1);
+    const again = await rec.attempt();
+    check('(هـ) لا محاولة ثانية بعد التوقف الآمن', again === 'skipped' && recovered === 1);
+  }
+
+  // (و) إقرار صريح بأن التهيئة قابلة للتكرار ⇒ يبقى في الصيانة ويعيد المحاولة.
+  {
+    const s = makeScheduler();
+    let recovered = 0;
+    const rec = new SafeBootRecovery({
+      initStorage: async () => ({ ok: true }),
+      loadState: async () => ({ ok: true }),
+      onRecovered: () => { recovered += 1; throw new Error('services start failed'); },
+      onRecoveredIdempotent: true,
+      log: () => {},
+      setTimer: s.setTimer, clearTimer: s.clearTimer,
+    }, { reason: 'database_unavailable', failure: failure('53000') });
+    const result = await rec.attempt();
+    check('(و) مع idempotent => still_down', result === 'still_down', String(result));
+    check('(و) يبقى في الصيانة', rec.snapshot().active === true && rec.snapshot().mode === 'maintenance');
+    check('(و) محاولة تالية مجدولة', s.scheduled.length === 1);
+  }
 }
 
 await recoveryScenarios();
