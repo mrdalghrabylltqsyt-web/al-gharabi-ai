@@ -89,6 +89,8 @@ export const CentralAgentConsole: React.FC = () => {
     setSubmitting(true);
     try {
       const res = await apiService.agentCreateTask(query, { idempotencyKey: `ui-${Date.now()}-${Math.random().toString(36).slice(2, 8)}` });
+      // Reject malformed task envelopes before updating UI state; read-only replies have no task.
+      if (res.task && (typeof res.task.id !== 'string' || typeof res.task.task !== 'string' || typeof res.task.status !== 'string')) throw new Error('الخادم أعاد مهمة غير مكتملة');
       const response = classifyAgentResponse(res);
       setTaskText('');
       if (response.kind === 'task') {
