@@ -1,0 +1,28 @@
+name: One-time search index synchronization
+on:
+  push:
+    branches: [fix/p0-agent-execution-intent-guard]
+permissions:
+  contents: write
+jobs:
+  regenerate:
+    if: github.repository == 'mrdalghrabylltqsyt-web/al-gharabi-ai'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Regenerate index from source and verify exact match
+        run: |
+          node scripts/build-search-index.mjs
+          node scripts/build-search-index.mjs --check
+          git diff --stat -- src/data/searchIndex.generated.ts
+      - name: Commit generated index and remove temporary workflow
+        run: |
+          rm .github/workflows/one-time-search-index-sync.yml
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add src/data/searchIndex.generated.ts .github/workflows/one-time-search-index-sync.yml
+          git commit -m 'fix(search): synchronize generated index with current UI source'
+          git push
