@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 241 مجموعة · `final-audit` = 1982 فحصاً.
+**الأعداد الحالية:** `npm test` = 244 مجموعة · `final-audit` = 1986 فحصاً.
 
 **الإقلاع الآمن عند تعذّر القاعدة (2026-12-20، `engine/storage/bootRecovery.ts`):** لم يعد تعذّر تحميل
 الحالة من Postgres يُسقط العملية. الخادم يقلع في **وضع صيانة آمن**: `/healthz`=200 مع `mode=maintenance`
@@ -128,6 +128,8 @@ ready→claimed→publishing→published|failed|unknown_needs_reconciliation؛ �
 **المهندس v2 — تشخيص بدليل وإغلاق متحقق (2026-12-24):** `engine/ops/engineerDiagnosis.ts` يبني تشخيصاً حتمياً لكل حادثة (تصنيف/ثقة/دليل منقّى/إجراء آمن/معيار تحقق)، و`normalizeDiagnosis` يعيد بناءه من التخزين بلا منح ثقة. `engine/ops/engineerReport.ts` يعرض `open`/`escalated`/`verified_resolved` ولا يعلن «مُصلحاً» إلا بتقرير `resolved` مع دليل تحقق غير فارغ. `trackIncidents` يحفظ التشخيص، والتقرير يحمله بعد حذف الحادثة، و`engineerRepair` لا يغلق إلا عبر `verifiedOutcome` (دليل فعلي). المسار `GET /api/engineer/diagnosis` (للمالك) + تبويب «التشخيص» في غرفة المهندس + `PROBE_ROUTES`. اختبارات: `test:engineer-diagnosis`/`test:engineer-report` عبر ملفي CI، وفحوص `engineer-diagnosis-wired`/`engineer-verified-close-guard` في final-audit.
 
 **Engineer v3 — معرفة متحققة وفرضيات بدليل (2026-12-24، `engine/ops/engineerKnowledge.ts`):** ذاكرة المهندس لا تحفظ إلا الأعطال التي أُغلقت **بدليل تحقق فعلي** (`isVerifiedRepair`: `closure=repair|verified_gone` + `verifiedAt` + `verification` + `rootCause`؛ علامة resolved وحدها ليست دليلاً). تُعرض الدروس في `/api/engineer/knowledge` (للمالك) وتُغذّي `suggestHypotheses` داخل `/api/engineer/diagnosis` كفرضيات «محتملة» مرتبطة بالدليل — الإصلاح القديم دليل للترجيح لا إذن بالتنفيذ. `recurrenceReport` يرصد الأعطال المتكررة والعودات بعد الحل، و`repairEffectiveness` يقيس نسبة الإغلاقات المتحققة من الدليل لا من عدد المحاولات. الواجهة: تبويب «المعرفة» في غرفة المهندس + الفرضيات داخل بطاقة كل تشخيص. وللإصلاح البرمجي `engine/ops/engineerRepairProposal.ts` يبني مقترحاً للمراجعة فقط (`GET /api/engineer/repair-proposals`) لفرع `claude/code-engineer-*` بملفات محتملة واختبار انحدار وتحقق وتراجع، `autoExecute=false` دائماً، والمسارات الحساسة (سير العمل/Docker/Render/Netlify/الهجرات/TikTok) تحتاج موافقة المالك الصريحة. المسارات ضمن `PROBE_ROUTES`. اختبارات: `test:engineer-knowledge*` (4 مجموعات) + `test:engineer-repair-proposal`، وسطرا `engineer-knowledge-wired`/`engineer-repair-proposals-wired` في final-audit.
+
+**Engineer v3 — الارتباط السببي والجاهزية النهائية (2026-12-24، `engine/ops/engineerCorrelation.ts` + `engineerRemediation.ts` + `engineerReadiness.ts`):** التشخيص لم يبقَ معزولاً عن التغييرات. `correlateIncident` يربط العطل بثلاثة مصادر حقيقية فقط — نشر داخل نافذة زمنية (`deployTimeline` من إقلاع النسخة وتقارير `deploy:<version>`)، إشارة قياس متزامنة (`rss_mb`، `loop_lag_ms`، `persist_fail_streak`، أخطاء المزوّدين، p95 للمسارات، عمر النسخ)، وخدمة تابعة معلنة `down/degraded` — ويعيد فرضية «محتملة» قصوى مع دليل ووزن، أو `unknown` صريحاً بلا اختراع سبب. `planRemediation` يرتب الإصلاحات بالاعتماديات (طوبولوجي حتمي) ويحجب الدورة والمفقود وما يعتمد على بوابة مالك/مهندس الكود، و`autoExecute=false` دائماً. `evaluateDeployReadiness` لا يعلن نسخة جاهزة إلا بجولة فحص حديثة على النسخة نفسها + حفظ سليم + لا عطل حرج جديد؛ و`canCloseDeployIncident` لا يصير true إلا بحكم `ready`. تصعيدات المالك تُقيَّم بـ`evaluateOwnerEscalations`: لا «زوال» إلا بدليل نصي، مع كشف المتأخر (7 أيام) والمستحق للتذكير (3 أيام) ودمج المكرر. المسارات: `GET /api/engineer/correlation` و`/remediation-plan` و`/readiness` (للمالك)، وكلها في `PROBE_ROUTES` وتبويب «الجاهزية والارتباط» في غرفة المهندس. مقترح إصلاح الكود صار يحمل `failureInjection` (4 سيناريوهات) و`recurrenceGuard` و`verificationLayers` و`dependsOnServices`. الاختبارات: `test:engineer-correlation` و`-remediation` و`-readiness` و`-failure-injection` و`-v3-integration` (خادم حقيقي: 401/403/200)، وأداة `verify:engineer-v3-live` (قراءة فقط) وعمل CI `engineer-v3-final.yml`. فحوص final-audit: `engineer-correlation-wired`، `engineer-remediation-wired`، `engineer-readiness-wired`، `engineer-v3-live-verifier`.
 
 **إصلاحات جذرية 2026-10-28 (مساءً):** (أ) «الخادم انهار» كان إنذاراً كاذباً عند كل نشر: Render يُقلع النسخة الجديدة
 قبل SIGTERM للقديمة فتقرأ سجل حياة نسخة حية. `startCrashDetection` يُمهل 3 د ويعيد القراءة؛ و`isDeployOverlapCrash`
@@ -275,7 +277,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1982 فحصاً)
+npm run final-audit    # node final-audit.mjs (1986 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

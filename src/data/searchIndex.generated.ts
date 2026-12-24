@@ -1,6 +1,6 @@
 /**
  * مُولَّد آلياً بواسطة scripts/build-search-index.mjs — لا تعدّله يدوياً.
- * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (264 عنصراً).
+ * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (267 عنصراً).
  */
 export interface GeneratedSearchEntry { title: string; tab: string; kind: 'panel' | 'tab'; file: string }
 export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
@@ -707,6 +707,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {
+  "title": "الارتباط السببي — فرضيات بدليل فقط",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
   "title": "الأعطال المتكررة والمترابطة",
   "tab": "live_room",
   "kind": "panel",
@@ -722,6 +728,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "title": "التخزين الدائم",
   "tab": "live_room",
   "kind": "tab",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
+  "title": "الجاهزية والارتباط السببي",
+  "tab": "live_room",
+  "kind": "panel",
   "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {
@@ -912,6 +924,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
  },
  {
   "title": "حالة المنصات العشر",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
+  "title": "خطة الإصلاح المرتبة بالاعتماديات",
   "tab": "live_room",
   "kind": "panel",
   "file": "src/components/live/LiveBrainRoom.tsx"

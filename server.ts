@@ -755,6 +755,9 @@ import { diagnoseIncident, verifiedOutcome } from "./engine/ops/engineerDiagnosi
 import { engineerDiagnosisReports, engineerDiagnosisSummaryAr } from "./engine/ops/engineerReport";
 import { buildKnowledgeView, knowledgeFromDefectLedger } from "./engine/ops/engineerKnowledge";
 import { repairProposals } from "./engine/ops/engineerRepairProposal";
+import { correlateIncident, correlationSummaryAr, categoryOfDefect, serviceForCategory, type DeployEvent, type TelemetrySignal, type ServiceNode, type IncidentForCorrelation, type KnownPattern, type IncidentCorrelation } from "./engine/ops/engineerCorrelation";
+import { planRemediation, type RemediationTask, type RemediationPlan } from "./engine/ops/engineerRemediation";
+import { evaluateDeployReadiness, evaluateOwnerEscalations, type DeployReadiness, type ReadinessDefect, type EscalationItem } from "./engine/ops/engineerReadiness";
 import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, slopePerHour, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
@@ -767,7 +770,7 @@ import tls from "tls";
 import { recordFailure, sweepLedger, markDefect, openDefects, ledgerSummary, normalizeLedger, emptyLedger, defectLogLine, repairPlanFor, backupSpeedVerdict, recordRepair, recentlyRepaired, countsAsRegression, isDeployOverlapCrash, normalizeRoute, LEDGER_POLICY, type DefectLedger, type FailureEvent, type RepairPlan } from "./engine/ops/defectLedger";
 import {
   REPAIR_CYCLE_POLICY, buildRepairCycle, canAttempt, recordAttempt, recordVerification, closeVerifiedGone,
-  markOwner, markDeveloper, ownerNeedFor, escalateOwnerOnce, clearOwnerEscalation, pruneRepairState,
+  markOwner, markDeveloper, ownerNeedFor, escalateOwnerOnce, clearOwnerEscalation, pruneRepairState, actionForPlan,
   triageEscalations, triageNotifications, summarizeRepairCycles, type RepairCycle, type OwnerNeed,
 } from "./engine/ops/repairCycle";
 import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal, ownerTokenNeeds, autoRenewable, shouldMarkReauth, keeperSummary, leadFor, fmtDur, type TokenState, type RenewalKind, type KeeperRun } from "./engine/ops/tokenKeeper";
@@ -17473,6 +17476,171 @@ function startSiteEngineer(): void {
   startGuardian();
 }
 
+/**
+ * Engineer v3 — بيانات الارتباط السببي من الحالة الحقيقية فقط (بلا أسرار):
+ * نشر معروف (الإقلاع الحالي + تقارير فحص ما بعد النشر) + إشارات قياس حديثة + اعتماديات الخدمات.
+ */
+function engineerDeployTimeline(nowMs: number): DeployEvent[] {
+  const out: DeployEvent[] = [];
+  if (DEFECT_VERSION) out.push({ version: DEFECT_VERSION, at: new Date(DEFECT_BOOT_MS).toISOString(), status: "success", summary: "إقلاع النسخة الحالية" });
+  for (const r of engineerState.reports) {
+    if (!String(r.incidentKey || "").startsWith("deploy:")) continue;
+    const version = String(r.incidentKey).slice("deploy:".length);
+    if (!version || version === "unknown") continue;
+    out.push({ version, at: r.endedAt, status: r.status === "resolved" ? "success" : "failed", summary: r.summary });
+  }
+  const seen = new Set<string>();
+  return out
+    .filter((d) => { const k = `${d.version}|${d.at}`; if (seen.has(k)) return false; seen.add(k); return true; })
+    .sort((a, b) => String(b.at).localeCompare(String(a.at)))
+    .slice(0, 20);
+}
+
+function engineerTelemetrySignals(nowMs: number): TelemetrySignal[] {
+  const at = new Date(nowMs).toISOString();
+  const rssMb = Math.round(process.memoryUsage().rss / 1048576);
+  const signals: TelemetrySignal[] = [
+    { name: "rss_mb", at, value: rssMb, unit: "MB", threshold: 430, status: rssMb >= 480 ? "critical" : rssMb >= 430 ? "warn" : "ok", service: "runtime" },
+    { name: "loop_lag_ms", at, value: Math.round(liveLoop.lagMs), unit: "ms", threshold: 400, status: liveLoop.lagMs >= 400 ? "warn" : "ok", service: "runtime" },
+    { name: "persist_fail_streak", at, value: persistStats.failStreak, threshold: 1, status: persistStats.failStreak > 0 ? "critical" : "ok", service: "database" },
+  ];
+  if (!storageReady) signals.push({ name: "storage_ready", at, value: 0, threshold: 1, status: "critical", service: "database", detail: "المخزن غير جاهز" });
+  const ytErrors = Number(watcherState.consecutiveErrors || 0);
+  if (ytErrors > 0) signals.push({ name: "youtube_consecutive_errors", at, value: ytErrors, threshold: 1, status: ytErrors >= 6 ? "critical" : "warn", service: "providers", detail: String(watcherState.lastError || "").slice(0, 120) });
+  const metaErrors = Number(metaPollingState.consecutiveErrors || 0);
+  if (metaErrors > 0) signals.push({ name: "meta_consecutive_errors", at, value: metaErrors, threshold: 1, status: metaErrors >= 6 ? "critical" : "warn", service: "providers", detail: String(metaPollingState.lastError || "").slice(0, 120) });
+  try {
+    for (const s of routeLatency.summary().slice(0, 8)) {
+      if (s.p95 < PROACTIVE_POLICY.slowP95Ms && s.errors === 0) continue;
+      const critical = s.p95 >= PROACTIVE_POLICY.slowP95Ms || s.errors > 0;
+      signals.push({ name: `route_p95:${s.route}`, at, value: s.p95, unit: "ms", threshold: PROACTIVE_POLICY.slowP95Ms, status: critical ? "warn" : "ok", service: "app", detail: `${s.n} طلباً · أخطاء ${s.errors}` });
+    }
+  } catch { /* لا قياس بعد */ }
+  try {
+    if (drControl.driveRefreshToken || drControl.driveAutoBackup) {
+      const f = backupFreshness(drControl.driveAutoBackup, nowMs);
+      if (f.level && f.level !== "ok") signals.push({ name: "backup_age_hours", at, value: f.ageHours ?? -1, unit: "h", threshold: 12, status: f.level === "critical" ? "critical" : "warn", service: "backup", detail: f.lastError || f.lastSkippedReason || "" });
+    }
+  } catch { /* */ }
+  return signals;
+}
+
+function engineerServiceNodes(nowMs: number): ServiceNode[] {
+  const rssMb = Math.round(process.memoryUsage().rss / 1048576);
+  const dbStatus: ServiceNode["status"] = !storageReady ? "down" : persistStats.failStreak > 0 ? "degraded" : "ok";
+  const providerStatus: ServiceNode["status"] = Number(watcherState.consecutiveErrors || 0) >= 6 || Number(metaPollingState.consecutiveErrors || 0) >= 6 ? "degraded" : "ok";
+  const runtimeStatus: ServiceNode["status"] = rssMb >= 480 || liveLoop.lagMs >= 400 ? "degraded" : "ok";
+  const backupStatus: ServiceNode["status"] = (() => { try { if (!drControl.driveRefreshToken && !drControl.driveAutoBackup) return "unknown"; const f = backupFreshness(drControl.driveAutoBackup, nowMs); return f.level === "critical" ? "down" : f.level === "warning" ? "degraded" : "ok"; } catch { return "unknown"; } })();
+  return [
+    { service: "app", label: "التطبيق", dependsOn: ["database", "providers", "runtime"], status: "ok" },
+    { service: "database", label: "قاعدة البيانات", dependsOn: [], status: dbStatus, evidence: dbStatus === "ok" ? `آخر حفظ ناجح ${persistStats.lastSuccessfulPersistAt || "غير مسجّل"}` : `${persistStats.failStreak} فشل حفظ متتالٍ` },
+    { service: "runtime", label: "ذاكرة/حلقة الخادم", dependsOn: [], status: runtimeStatus, evidence: `rss=${rssMb}MB · lag=${Math.round(liveLoop.lagMs)}ms` },
+    { service: "providers", label: "مزوّدو المنصات", dependsOn: [], status: providerStatus, evidence: providerStatus === "ok" ? "لا سلسلة أخطاء معلنة" : `youtube=${watcherState.consecutiveErrors || 0} · meta=${metaPollingState.consecutiveErrors || 0}` },
+    { service: "auth", label: "الجلسات والتفويض", dependsOn: ["database"], status: "ok" },
+    { service: "scheduler", label: "الدورات المجدولة", dependsOn: ["database"], status: "unknown", evidence: "حالتها تُقاس في دورية المهندس لا في هذه اللقطة" },
+    { service: "backup", label: "النسخ الاحتياطي", dependsOn: ["database"], status: backupStatus },
+    { service: "publishing", label: "النشر", dependsOn: ["database", "providers"], status: "ok" },
+    { service: "metrics", label: "مزامنة الأرقام", dependsOn: ["database", "providers"], status: "ok" },
+  ];
+}
+
+function engineerKnownPatterns(): KnownPattern[] {
+  try {
+    return knowledgeFromDefectLedger(defectLedger).map((l) => ({ fingerprint: l.fingerprint, rootCause: l.rootCause, verificationEvidence: l.verificationEvidence, verified: l.verified, category: l.category }));
+  } catch { return []; }
+}
+
+function engineerCorrelationIncidents(): IncidentForCorrelation[] {
+  return openDefects(defectLedger).slice(0, 25).map((g) => {
+    const category = categoryOfDefect({ kind: g.kind, rule: g.rule });
+    return {
+      key: g.fp, title: g.title, category,
+      firstAt: g.firstAt, lastAt: g.lastAt, version: g.lastVersion,
+      service: serviceForCategory(category), where: g.where, evidence: g.samples,
+    };
+  });
+}
+
+function engineerCorrelationView(full = true): { generatedAt: string; summaryAr: string; deployTimeline: DeployEvent[]; signals: TelemetrySignal[]; dependencies: ServiceNode[]; items: IncidentCorrelation[]; policy: { autoExecute: false; maxConfidence: "suspected" } } {
+  const nowMs = Date.now();
+  const deploys = engineerDeployTimeline(nowMs);
+  const signals = engineerTelemetrySignals(nowMs);
+  const dependencies = engineerServiceNodes(nowMs);
+  const patterns = engineerKnownPatterns();
+  const items = engineerCorrelationIncidents().map((inc) => correlateIncident(inc, deploys, signals, dependencies, patterns, nowMs));
+  return {
+    generatedAt: new Date(nowMs).toISOString(),
+    summaryAr: correlationSummaryAr(items),
+    deployTimeline: deploys,
+    signals: full ? signals : signals.slice(0, 8),
+    dependencies,
+    items: full ? items : items.slice(0, 6),
+    policy: { autoExecute: false, maxConfidence: "suspected" },
+  };
+}
+
+function engineerRemediationView(): { generatedAt: string; summaryAr: string; plan: RemediationPlan } {
+  const groups = openDefects(defectLedger);
+  const storage = groups.find((g) => categoryOfDefect({ kind: g.kind, rule: g.rule }) === "storage" && repairPlanFor(g).action !== "developer" && repairPlanFor(g).action !== "owner") || null;
+  const tasks: RemediationTask[] = groups.map((g) => {
+    const category = categoryOfDefect({ kind: g.kind, rule: g.rule });
+    const plan = repairPlanFor(g);
+    const mapped = actionForPlan(plan, plan.action === "developer" ? "defect_fix" : undefined);
+    const dependsOn: string[] = [];
+    if (storage && storage.fp !== g.fp && ["provider", "resource", "backup", "scheduler"].includes(category)) dependsOn.push(storage.fp);
+    return {
+      id: g.fp,
+      title: g.title,
+      service: serviceForCategory(category),
+      action: mapped.action,
+      safe: mapped.safe && g.owner !== "developer" && g.owner !== "owner",
+      requiresOwner: g.owner === "owner" || mapped.action === "owner",
+      dependsOn,
+      priority: category === "storage" ? 0 : g.severity === "critical" ? 1 : 5,
+      reason: mapActionReasonAr(mapped.detail),
+      evidence: [g.diagnosis, ...(g.samples || [])].slice(0, 3),
+    };
+  });
+  const plan = planRemediation(tasks);
+  return { generatedAt: new Date().toISOString(), summaryAr: plan.summaryAr, plan };
+}
+
+function mapActionReasonAr(detail: string): string {
+  return String(detail || "").replace(/(Bearer\s+)\S+/gi, "$1[REDACTED]").replace(/((?:token|secret|password|api[_-]?key)\s*[=:]\s*)[^\s,;]+/gi, "$1[REDACTED]").slice(0, 220);
+}
+
+function engineerReadinessView(): DeployReadiness {
+  const nowMs = Date.now();
+  const defects: ReadinessDefect[] = Object.values(defectLedger.groups).map((g) => ({
+    fp: g.fp, title: g.title, kind: g.kind, severity: g.severity, owner: g.owner,
+    firstVersion: g.firstVersion, firstAt: g.firstAt, status: g.status,
+  }));
+  const escalations: EscalationItem[] = [];
+  for (const e of Object.values(engineerState.ownerEscalations || {})) escalations.push({ key: e.key, code: e.code, title: e.title, at: e.at, severity: "critical" });
+  for (const c of Object.values(engineerState.repairCycles || {})) {
+    if (c.ownerEscalation) escalations.push({ key: c.ownerEscalation.key || c.key, code: c.ownerEscalation.code, title: c.ownerEscalation.title || c.title, at: c.ownerEscalation.at, severity: "critical" });
+  }
+  const clearedEvidence: Record<string, string> = {};
+  for (const c of Object.values(engineerState.repairCycles || {})) {
+    if (c.outcome === "fixed" && c.verification?.ok && c.verification.detail) clearedEvidence[c.key] = c.verification.detail;
+  }
+  const deploys = engineerDeployTimeline(nowMs);
+  const deployAt = deploys[0]?.at || new Date(DEFECT_BOOT_MS).toISOString();
+  return evaluateDeployReadiness({
+    version: DEFECT_VERSION,
+    deployAt,
+    round: probeLastRound,
+    previousRound: probePrevVersionRound,
+    openDefects: defects.filter((d) => d.status === "open"),
+    persistence: { ready: storageReady && persistStats.failStreak === 0, failStreak: persistStats.failStreak, lastSuccessAt: persistStats.lastSuccessfulPersistAt },
+    escalations,
+    clearedEvidence,
+    nowMs,
+    staleEscalationMs: 7 * 86400000,
+    reminderMs: 3 * 86400000,
+  });
+}
+
 /** عرض المهندس للغرفة الحية (بلا أسرار). */
 function engineerView(full = true) {
   const nowMs = Date.now();
@@ -17496,6 +17664,12 @@ function engineerView(full = true) {
     knowledge: (() => { try { const v = buildKnowledgeView(defectLedger); return full ? v : { ...v, lessons: v.lessons.slice(0, 8), recurrence: v.recurrence.slice(0, 6) }; } catch { return null; } })(),
     // مقترحات إصلاح الكود: خطة مراجعة فقط، لا تنفيذ تلقائي ولا فتح طلب دمج.
     codeProposals: (() => { try { return repairProposals(defectLedger); } catch { return []; } })(),
+    // الارتباط السببي: نشر/قياس/اعتماديات — فرضيات بدليل، لا حكم مؤكد.
+    correlation: (() => { try { return engineerCorrelationView(full); } catch { return null; } })(),
+    // خطة إصلاح مرتبة بالاعتماديات: ما يُنفَّذ آمناً وما يبقى بوابة.
+    remediation: (() => { try { return engineerRemediationView(); } catch { return null; } })(),
+    // جاهزية ما بعد النشر + تصعيدات المالك: لا إغلاق بلا دليل.
+    readiness: (() => { try { return engineerReadinessView(); } catch { return null; } })(),
     // الحارس: الأمن + الحرّاس + الحافة + الخطط المجانية + الخزن.
     guardian: (() => { try { return guardianView(full); } catch { return null; } })(),
   };
@@ -18014,6 +18188,18 @@ function proactiveView(full = true) {
   };
 }
 
+app.get("/api/engineer/correlation", requireOwner, (_req, res) => {
+  try { res.json({ success: true, ...engineerCorrelationView(true) }); }
+  catch (e: any) { res.status(500).json({ success: false, error: String(e?.message || "تعذّر بناء الارتباط السببي").slice(0, 120) }); }
+});
+app.get("/api/engineer/remediation-plan", requireOwner, (_req, res) => {
+  try { res.json({ success: true, ...engineerRemediationView() }); }
+  catch (e: any) { res.status(500).json({ success: false, error: String(e?.message || "تعذّر بناء خطة الإصلاح").slice(0, 120) }); }
+});
+app.get("/api/engineer/readiness", requireOwner, (_req, res) => {
+  try { res.json({ success: true, generatedAt: new Date().toISOString(), readiness: engineerReadinessView() }); }
+  catch (e: any) { res.status(500).json({ success: false, error: String(e?.message || "تعذّر تقييم الجاهزية").slice(0, 120) }); }
+});
 app.get("/api/engineer", requireOwner, (_req, res) => {
   res.json({ success: true, engineer: { ...engineerView(), reports: engineerState.reports } });
 });

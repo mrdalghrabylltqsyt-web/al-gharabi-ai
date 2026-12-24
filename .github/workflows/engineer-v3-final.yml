@@ -1,0 +1,48 @@
+# Engineer v3 final increment safeguards (2026-12-24).
+# Covers: causal correlation, dependency-aware remediation ordering, failure injection,
+# post-deploy readiness / owner escalation, and real-server access control.
+name: Engineer V3 final safeguards
+on:
+  pull_request:
+    paths:
+      - 'engine/ops/engineerCorrelation.ts'
+      - 'engine/ops/engineerRemediation.ts'
+      - 'engine/ops/engineerReadiness.ts'
+      - 'engine/tests/engineer.correlation.test.ts'
+      - 'engine/tests/engineer.remediation.test.ts'
+      - 'engine/tests/engineer.readiness.test.ts'
+      - 'engine/tests/engineer.failure.injection.test.ts'
+      - 'engine/tests/engineer.v3.integration.test.ts'
+      - 'tools/verify-engineer-v3-live.mjs'
+      - '.github/workflows/engineer-v3-final.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/ops/engineerCorrelation.ts'
+      - 'engine/ops/engineerRemediation.ts'
+      - 'engine/ops/engineerReadiness.ts'
+      - 'engine/tests/engineer.correlation.test.ts'
+      - 'engine/tests/engineer.remediation.test.ts'
+      - 'engine/tests/engineer.readiness.test.ts'
+      - 'engine/tests/engineer.failure.injection.test.ts'
+      - 'engine/tests/engineer.v3.integration.test.ts'
+      - '.github/workflows/engineer-v3-final.yml'
+permissions:
+  contents: read
+jobs:
+  final:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx --no-install tsc --noEmit
+      - run: npx --no-install tsx engine/tests/engineer.correlation.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.remediation.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.readiness.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.failure.injection.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.v3.integration.test.ts

@@ -51,6 +51,9 @@ export const PROBE_ROUTES: readonly ProbeRoute[] = Object.freeze([
   { path: '/api/engineer/diagnosis', label: 'تشخيص الأعطال وأدلة التحقق', screen: 'غرفة المهندس' },
   { path: '/api/engineer/knowledge', label: 'المعرفة المتحققة والتكرار وفعالية الإصلاح', screen: 'غرفة المهندس' },
   { path: '/api/engineer/repair-proposals', label: 'مقترحات إصلاح الكود للمراجعة', screen: 'غرفة المهندس' },
+  { path: '/api/engineer/correlation', label: 'الارتباط السببي بين النشر والقياس والاعتماديات', screen: 'غرفة المهندس' },
+  { path: '/api/engineer/remediation-plan', label: 'خطة الإصلاح المرتبة بالاعتماديات', screen: 'غرفة المهندس' },
+  { path: '/api/engineer/readiness', label: 'جاهزية ما بعد النشر وتصعيدات المالك', screen: 'غرفة المهندس' },
   { path: '/api/engineer/repair-cycles', label: 'دورات الإصلاح والتصعيدات', screen: 'غرفة المهندس' },
   { path: '/api/engineer/platform-status', label: 'حالة المنصات بدليل', screen: 'مركز ربط المنصات' },
 ]);
