@@ -72,6 +72,11 @@ export interface AgentPlan {
   /** وصف مختصر لخطة التنفيذ. */
   summary: string;
   steps: AgentPlanStep[];
+  /**
+   * معرّف الخطوة التي تُنتج المخرَج المطلوب فعلاً. لا تُعلن المهمة مكتملة إن لم
+   * تنجح هذه الخطوة، فلا يكفي نجاح قراءة جانبية لتغطية فشل المخرَج المطلوب.
+   */
+  primaryToolId: string;
   /** هل تحتاج المهمة استدعاء مزود AI فعلياً؟ */
   requiresAi: boolean;
   /** هل تحتاج النتيجة موافقة بشرية قبل أي أثر خارجي؟ */
@@ -212,11 +217,31 @@ function step(toolId: string, args: Record<string, any> = {}): AgentPlanStep {
   return { toolId, args, label: labels[toolId] || toolId };
 }
 
+/** الخطوة التي تُنتج المخرَج المطلوب في كل نوع خطة (مرجع واحد حتمي). */
+const KIND_PRIMARY: Record<AgentPlanKind, string> = {
+  diagnose: 'platform_status',
+  verification: 'system_verification',
+  comments: 'comments_list',
+  jobs: 'jobs_list',
+  content: 'ai_draft',
+  analysis: 'marketing_decision',
+  status: 'platform_status',
+  youtube: 'ai_draft',
+  youtube_cycle: 'youtube_reply',
+  youtube_reply: 'youtube_reply',
+  youtube_publish: 'youtube_publish',
+  youtube_video_update: 'youtube_video_update',
+  general: 'ai_draft',
+};
+
 /** هل الأداة موجودة في السجل فعلاً؟ نمنع خططاً لأدوات غير مسجّلة. */
-function ensureKnown(plan: AgentPlan): AgentPlan {
+function ensureKnown(plan: Omit<AgentPlan, 'primaryToolId'> & { primaryToolId?: string }): AgentPlan {
   const known = new Set(AGENT_TOOLS.map((t) => t.id));
-  plan.steps = plan.steps.filter((s) => known.has(s.toolId));
-  return plan;
+  const steps = plan.steps.filter((s) => known.has(s.toolId));
+  const requested = plan.primaryToolId || (plan.kind === 'youtube' && steps.some((s) => s.toolId === 'youtube_comments') ? 'youtube_comments' : KIND_PRIMARY[plan.kind]);
+  // خطوة المخرَج المطلوب يجب أن تكون خطوة قائمة فعلاً، وإلا فشل الإعلان صراحةً.
+  const primaryToolId = steps.some((s) => s.toolId === requested) ? requested : (steps.length ? steps[steps.length - 1].toolId : '');
+  return { ...plan, steps, primaryToolId };
 }
 
 /** المنصات المذكورة صراحةً في نص المهمة (بالإنجليزية أو العربية). */

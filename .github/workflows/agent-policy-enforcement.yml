@@ -1,0 +1,30 @@
+name: agent-policy-enforcement
+on:
+  pull_request:
+    paths:
+      - 'engine/agent/orchestrator.ts'
+      - 'engine/agent/planner.ts'
+      - 'engine/agent/executionPolicy.ts'
+      - 'engine/tests/agent.policy-enforcement.test.ts'
+      - '.github/workflows/agent-policy-enforcement.yml'
+  push:
+    paths:
+      - 'engine/agent/orchestrator.ts'
+      - 'engine/agent/planner.ts'
+      - 'engine/agent/executionPolicy.ts'
+      - 'engine/tests/agent.policy-enforcement.test.ts'
+      - '.github/workflows/agent-policy-enforcement.yml'
+permissions:
+  contents: read
+jobs:
+  policy-enforcement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx engine/tests/agent.policy-enforcement.test.ts

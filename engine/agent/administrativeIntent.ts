@@ -11,7 +11,7 @@ export function administrativeIntent(input: string): AdministrativeIntent {
 }
 export function administrativePlan(intent: AdministrativeIntent): AgentPlan | null {
   if (intent === 'previous_task') return null; // Served from stored evidence, never an execution plan.
-  if (intent === 'jobs_read') return { kind: 'jobs', summary: 'قراءة المهام دون إنشاء أو تعديل', steps: [{ toolId: 'jobs_list', label: 'قائمة المهام', args: {} }], requiresAi: false, requiresApproval: false, reason: 'طلب إداري للقراءة فقط' };
-  if (intent === 'system_read') return { kind: 'status', summary: 'قراءة صحة النظام دون تنفيذ تحقق', steps: [{ toolId: 'system_health', label: 'حالة النظام', args: {} }], requiresAi: false, requiresApproval: false, reason: 'طلب إداري للقراءة فقط' };
+  if (intent === 'jobs_read') return { kind: 'jobs', primaryToolId: 'jobs_list', summary: 'قراءة المهام دون إنشاء أو تعديل', steps: [{ toolId: 'jobs_list', label: 'قائمة المهام', args: {} }], requiresAi: false, requiresApproval: false, reason: 'طلب إداري للقراءة فقط' };
+  if (intent === 'system_read') return { kind: 'status', primaryToolId: 'system_health', summary: 'قراءة صحة النظام دون تنفيذ تحقق', steps: [{ toolId: 'system_health', label: 'حالة النظام', args: {} }], requiresAi: false, requiresApproval: false, reason: 'طلب إداري للقراءة فقط' };
   return null;
 }
