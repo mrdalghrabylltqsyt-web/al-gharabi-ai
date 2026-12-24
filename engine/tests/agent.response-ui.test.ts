@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { classifyAgentResponse } from '../../src/components/agent/agentResponse';
+import { classifyAgentResponse, agentStepStatuses, AGENT_STEP_STATE_LABELS_AR } from '../../src/components/agent/agentResponse';
 const task = classifyAgentResponse({ success: true, task: { id: 't1', task: 'مهمة تجريبية', status: 'completed' } });
 assert.equal(task.kind, 'task');
 const report = classifyAgentResponse({ success: true, source: 'stored_task_only', toolsExecutedForReport: 0, report: { taskId: 'old', result: { summary: 'saved' } } });
@@ -10,4 +10,13 @@ assert.equal(tasks.kind, 'tasks');
 const status = classifyAgentResponse({ success: true, source: 'agent_status_only', status: { ready: true } });
 assert.equal(status.kind, 'status');
 for (const bad of [null, {}, { success: false }, { success: true, task: {} }, { success: true, task: { id: 't1', status: 'completed' } }, { success: true, source: 'stored_task_only', toolsExecutedForReport: 1, report: {} }, { success: true, source: 'stored_tasks_only', tasks: {} }, { success: true, source: 'agent_status_only', status: null }]) assert.throws(() => classifyAgentResponse(bad));
-console.log('PASS agent UI response discrimination and fail-closed handling');
+// Step labels: planned / executed / verified / skipped / denied are separate and derived from the real journal.
+for (const state of ['planned', 'executed', 'verified', 'skipped', 'denied'] as const) assert.equal(typeof AGENT_STEP_STATE_LABELS_AR[state], 'string');
+const pending = agentStepStatuses({ status: 'executing', plan: { primaryToolId: 'b', steps: [{ toolId: 'a', label: 'A' }, { toolId: 'b', label: 'B' }] }, journal: [{ step: 0, toolId: 'a', ok: true }] });
+assert.deepEqual(pending.map((s) => s.state), ['executed', 'planned']);
+const verified = agentStepStatuses({ status: 'completed', verified: true, plan: { primaryToolId: 'b', steps: [{ toolId: 'a', label: 'A' }, { toolId: 'b', label: 'B' }] }, journal: [{ step: 0, toolId: 'a', ok: true }, { step: 1, toolId: 'b', ok: true }] });
+assert.deepEqual(verified.map((s) => s.state), ['executed', 'verified']);
+const denied = agentStepStatuses({ status: 'blocked', verified: false, plan: { primaryToolId: 'a', steps: [{ toolId: 'a', label: 'A' }, { toolId: 'b', label: 'B' }] }, journal: [{ step: 0, toolId: 'a', ok: false, code: 'POLICY_DENIED' }] });
+assert.deepEqual(denied.map((s) => s.state), ['denied', 'skipped']);
+assert.deepEqual(agentStepStatuses({}).length, 0);
+console.log('PASS agent UI response discrimination, step labels, and fail-closed handling');

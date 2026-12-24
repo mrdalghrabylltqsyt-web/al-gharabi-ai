@@ -2,11 +2,12 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { apiService } from '../../services/api';
 import { Bot, Play, RefreshCw, Wrench, History, Loader2, ShieldCheck } from 'lucide-react';
-import { classifyAgentResponse, type AgentResponse } from './agentResponse';
+import { classifyAgentResponse, agentStepStatuses, AGENT_STEP_STATE_LABELS_AR, type AgentResponse, type AgentStepState } from './agentResponse';
 import { fmtDateTime } from '../../utils/displayTime';
 
 type AgentResultItem = { toolId: string; ok: boolean; summary: string; output?: any };
-type AgentTask = { id: string; task: string; status: string; verified?: boolean; error?: string | null; createdAt?: string; plan?: { summary?: string; steps?: Array<{ toolId: string; label: string }> } | null; journal?: Array<{ label: string; summary: string; ok: boolean; error?: string; toolId?: string }>; result?: { summary?: string; data?: AgentResultItem[] } | null };
+type AgentTask = { id: string; task: string; status: string; verified?: boolean; error?: string | null; createdAt?: string; executionPolicyLabelAr?: string; plan?: { summary?: string; primaryToolId?: string; steps?: Array<{ toolId: string; label: string }> } | null; journal?: Array<{ step?: number; label: string; summary: string; ok: boolean; code?: string; error?: string; toolId?: string }>; result?: { summary?: string; data?: AgentResultItem[] } | null };
+const STEP_STATE_CLASS: Record<AgentStepState, string> = { verified: 'bg-emerald-900/50 text-emerald-200', executed: 'bg-sky-900/50 text-sky-200', planned: 'bg-slate-800 text-slate-300', skipped: 'bg-amber-900/40 text-amber-200', denied: 'bg-rose-900/50 text-rose-200', failed: 'bg-rose-900/40 text-rose-200' };
 const suggestions = ['حلل نتائج آخر مهمة ولا تشغل أي أداة', 'اعرض المهام المعلقة فقط', 'افحص حالة النظام', 'ما حالة المنصات وما ينقص للربط؟'];
 
 /** Render evidence from stored tool outputs only; never infer delivery from a suggested reply. */
@@ -46,9 +47,9 @@ function CommentAnalysisPanel({ data }: { data: AgentResultItem[] }) {
 }
 function TaskCard({ task, replay, busy }: { key?: React.Key; task: AgentTask; replay: (id: string) => void; busy: boolean }) {
   return <article className="rounded-2xl glass p-4 space-y-2 text-xs text-slate-200">
-    <div className="flex justify-between gap-3"><h3 className="text-sm font-bold text-white">{task.task}</h3><span className="text-purple-300">{task.status}</span></div>
+    <div className="flex justify-between gap-3"><h3 className="text-sm font-bold text-white">{task.task}</h3><span className="text-purple-300">{task.status}{task.executionPolicyLabelAr ? ` · ${task.executionPolicyLabelAr}` : ''}</span></div>
     {task.verified && <span className="inline-flex items-center gap-1 text-emerald-300"><ShieldCheck className="w-3 h-3" /> موثقة</span>}
-    {task.plan && <div className="rounded-lg bg-slate-950/60 p-2"><p>{task.plan.summary}</p>{task.plan.steps?.map((step, i) => <p key={i}>{step.label} ({step.toolId})</p>)}</div>}
+    {task.plan && <div className="rounded-lg bg-slate-950/60 p-2"><p>{task.plan.summary}</p><div className="flex flex-wrap gap-1">{agentStepStatuses(task).map((step) => <span key={step.index} data-step-state={step.state} className={`rounded-md px-2 py-1 ${STEP_STATE_CLASS[step.state]}`}>{step.label} ({step.toolId}) · {AGENT_STEP_STATE_LABELS_AR[step.state]}</span>)}</div></div>}
     {task.journal?.map((entry, i) => <div key={i} className="rounded-lg border border-slate-700 p-2"><b>{entry.label}: {entry.ok ? 'نجحت' : 'فشلت'}</b><p>{entry.summary}</p>{entry.error && <p className="text-rose-300">{entry.error}</p>}</div>)}
     {task.result && <div className="rounded-lg bg-slate-950/60 p-2"><p className="text-emerald-300">النتيجة: {task.result.summary}</p>{task.result.data?.map((item, i) => <div key={i}><p>{item.toolId}: {item.summary}</p>{item.output != null && <pre className="whitespace-pre-wrap break-words text-slate-400">{JSON.stringify(item.output, null, 2)}</pre>}</div>)}<CommentAnalysisPanel data={Array.isArray(task.result.data) ? task.result.data : []} /></div>}
     {task.error && <p className="text-rose-300">{task.error}</p>}

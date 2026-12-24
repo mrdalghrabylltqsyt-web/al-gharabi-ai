@@ -3,12 +3,16 @@ on:
   pull_request:
     paths:
       - 'engine/agent/executionPolicy.ts'
+      - 'engine/agent/orchestrator.ts'
+      - 'engine/agent/planner.ts'
       - 'engine/agent/routes.ts'
       - 'engine/tests/agent.execution-policy.test.ts'
       - '.github/workflows/agent-execution-policy.yml'
   push:
     paths:
       - 'engine/agent/executionPolicy.ts'
+      - 'engine/agent/orchestrator.ts'
+      - 'engine/agent/planner.ts'
       - 'engine/agent/routes.ts'
       - 'engine/tests/agent.execution-policy.test.ts'
       - '.github/workflows/agent-execution-policy.yml'

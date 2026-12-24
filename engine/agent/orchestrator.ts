@@ -14,6 +14,7 @@
 import { buildAgentPlan, normalizeTask, type AgentPlan, type AgentPlanKind, type AgentArgRef } from './planner';
 import { getAgentTool, type AgentToolContext, type AgentToolResult } from './tools';
 import { canUseTool, toolRequiresApproval, type AgentOperator } from './permissions';
+import { requestedPolicy, policyAllowsStep, type ExecutionPolicy } from './executionPolicy';
 import { SECRET_KEY_RE } from '../runtime/errorSafety';
 
 export type AgentTaskStatus =
@@ -32,6 +33,7 @@ export type AgentFailureCode =
   | 'TOOL_EXECUTION_FAILED'
   | 'EXTERNAL_APPROVAL_REQUIRED'
   | 'DELEGATION_NOT_GRANTED'
+  | 'POLICY_DENIED'
   | 'TIMEOUT'
   | 'NONE';
 
@@ -57,6 +59,8 @@ export interface AgentTaskInput {
   context?: Record<string, any>;
   operator: AgentOperator;
   userId: string;
+  /** سياسة التنفيذ المطلوبة؛ تُحسب من النص إن غابت، وترفض أي قيمة غير معروفة. */
+  executionPolicy?: ExecutionPolicy;
 }
 
 export interface AgentTaskRecord {
@@ -66,6 +70,8 @@ export interface AgentTaskRecord {
   operator: AgentOperator;
   userId: string;
   idempotencyKey: string | null;
+  /** سياسة التنفيذ المحسومة على الخادم — تمنع أي تنفيذ لا يطلبه المستخدم. */
+  executionPolicy: ExecutionPolicy;
   status: AgentTaskStatus;
   plan: AgentPlan | null;
   journal: AgentJournalEntry[];
@@ -217,6 +223,8 @@ export class AgentOrchestrator {
   createTask(input: AgentTaskInput): AgentTaskRecord {
     const task = normalizeTask(input.task);
     if (!task) throw new Error('نص المهمة مطلوب.');
+    // السياسة تُحسم على الخادم من النص + الطلب الصريح، وقيمة غير معروفة تُرفض.
+    const executionPolicy = requestedPolicy(task, input.executionPolicy);
     const plan = buildAgentPlan(task, { explicitKind: input.mode && input.mode !== 'auto' ? input.mode : undefined });
     const record: AgentTaskRecord = {
       id: this.newId(),
@@ -225,6 +233,7 @@ export class AgentOrchestrator {
       operator: input.operator,
       userId: input.userId,
       idempotencyKey: input.idempotencyKey || null,
+      executionPolicy,
       status: 'queued',
       plan,
       journal: [],
@@ -260,7 +269,7 @@ export class AgentOrchestrator {
   restore(records: AgentTaskRecord[]): void {
     for (const r of records) {
       if (!r?.id || this.tasks.has(r.id)) continue;
-      this.tasks.set(r.id, r);
+      this.tasks.set(r.id, { ...r, executionPolicy: r.executionPolicy === 'read_only' || r.executionPolicy === 'no_tools' ? r.executionPolicy : 'normal' });
       this.order.push(r.id);
     }
   }
@@ -285,9 +294,25 @@ export class AgentOrchestrator {
     task.status = 'executing';
     task.startedAt = new Date(this.now()).toISOString();
     const journal = task.journal;
+    const policy = task.executionPolicy || 'normal';
     // مخرَجات الخطوات الناجحة — تُغذّي المراجع (`AgentArgRef`) في الخطوات التالية
     // بلا اختلاق قيم: يُمرَّر معرّف حقيقي فقط من نتيجة أداة سابقة فعلية.
     const outputs: Record<string, any> = {};
+    // سياسة no_tools تُفرض هنا لا في الواجهة: صفر استدعاء أداة وصفر سجل تنفيذ.
+    if (policy === 'no_tools') {
+      for (let i = 0; i < task.plan.steps.length; i += 1) {
+        const stepDef = task.plan.steps[i];
+        journal.push(this.entry(i, stepDef, String(getAgentTool(stepDef.toolId)?.permission || ''), 'POLICY_DENIED', 'سياسة no_tools: لا يُسمح بتنفيذ أي أداة.', false, this.now(), 0, 'لم تُنفَّذ (سياسة no_tools)'));
+      }
+      task.status = 'blocked';
+      task.failureCode = 'POLICY_DENIED';
+      task.error = 'طلب بلا أدوات: لم تُنفَّذ أي أداة ولم يُنشأ أي أثر.';
+      task.verified = false;
+      task.result = { summary: 'لم يُنفَّذ شيء: الطلب يمنع تشغيل الأدوات.', data: [] };
+      task.finishedAt = new Date(this.now()).toISOString();
+      return task;
+    }
+    let policyDenied = false;
 
     for (let i = 0; i < task.plan.steps.length; i += 1) {
       const stepDef = task.plan.steps[i];
@@ -295,6 +320,12 @@ export class AgentOrchestrator {
       const started = this.now();
       if (!tool) {
         journal.push(this.entry(i, stepDef, 'NONE', 'TOOL_NOT_FOUND', 'أداة غير مسجّلة', false, started, 1));
+        continue;
+      }
+      // بوابة سياسة التنفيذ: read_only لا تنفّذ غير أدوات القراءة إطلاقاً.
+      if (!policyAllowsStep(policy, tool.permission)) {
+        policyDenied = true;
+        journal.push(this.entry(i, stepDef, tool.permission, 'POLICY_DENIED', `سياسة ${policy}: لا يُسمح بتنفيذ خطوة بصلاحية ${tool.permission}.`, false, started, 0, 'لم تُنفَّذ (السياسة)'));
         continue;
       }
       // بوابة الصلاحية.
@@ -357,14 +388,25 @@ export class AgentOrchestrator {
       }
     }
 
-    // التحقق النهائي: أي خطوة ok + الخطوة الحاسمة للمهمة.
+    // التحقق النهائي: نجاح المخرَج المطلوب نفسه (لا نجاح قراءة جانبية).
     const anyOk = journal.some((e) => e.ok);
     const wroteJob = journal.some((e) => e.toolId === 'job_create' && e.ok);
-    task.verified = anyOk;
-    if (task.status === 'waiting' || (task.plan.requiresApproval && wroteJob)) {
+    const primaryEntry = journal.find((e) => e.toolId === task.plan!.primaryToolId);
+    const primaryOk = Boolean(primaryEntry?.ok);
+    task.verified = primaryOk && !policyDenied;
+    if (policyDenied) {
+      task.status = 'blocked';
+      task.failureCode = 'POLICY_DENIED';
+      task.error = 'سياسة التنفيذ منعت خطوات في الخطة؛ لم يُنجز الطلب كما طُلب.';
+    } else if (task.status === 'waiting' || (task.plan.requiresApproval && wroteJob)) {
       task.status = 'waiting';
-    } else if (anyOk) {
+    } else if (primaryOk) {
       task.status = 'completed';
+    } else if (anyOk) {
+      // قراءة جانبية نجحت لكن المخرَج المطلوب لم يُسلَّم: لا إعلان اكتمال.
+      task.status = 'failed';
+      task.failureCode = task.failureCode === 'NONE' ? 'TOOL_EXECUTION_FAILED' : task.failureCode;
+      task.error = task.error || `لم يُسلَّم المخرَج المطلوب (${task.plan!.primaryToolId || 'غير محدد'}).`;
     } else {
       task.status = 'failed';
       task.failureCode = task.failureCode === 'NONE' ? 'TOOL_EXECUTION_FAILED' : task.failureCode;

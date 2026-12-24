@@ -10,9 +10,18 @@ export function requestedPolicy(task: string, requested: unknown): ExecutionPoli
   if (requested === 'read_only' || READ_ONLY.test(task)) return 'read_only';
   return 'normal';
 }
-export function isPlanAllowed(plan: AgentPlan | null, policy: ExecutionPolicy): boolean {
-  if (!plan) return false;
-  if (policy === 'no_tools') return plan.steps.length === 0;
-  if (policy === 'read_only') return plan.steps.every((s) => getAgentTool(s.toolId)?.permission === 'READ');
+/** هل تسمح السياسة بتنفيذ خطوة بهذه الصلاحية؟ بوابة المنسّق نفسها، لا الواجهة فقط. */
+export function policyAllowsStep(policy: ExecutionPolicy, permission: string): boolean {
+  if (policy === 'no_tools') return false;
+  if (policy === 'read_only') return permission === 'READ';
   return true;
 }
+export function isPlanAllowed(plan: AgentPlan | null, policy: ExecutionPolicy): boolean {
+  if (!plan) return false;
+  return plan.steps.every((s) => policyAllowsStep(policy, String(getAgentTool(s.toolId)?.permission || '')));
+}
+export const EXECUTION_POLICY_LABELS_AR: Readonly<Record<ExecutionPolicy, string>> = Object.freeze({
+  normal: 'تنفيذ عادي',
+  read_only: 'قراءة فقط',
+  no_tools: 'بلا أدوات',
+});
