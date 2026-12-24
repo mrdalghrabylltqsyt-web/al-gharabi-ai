@@ -1,0 +1,24 @@
+name: Engineer V3 ledger integration safeguards
+on:
+  pull_request:
+    paths:
+      - 'engine/ops/engineerKnowledge.ts'
+      - 'engine/tests/engineer.knowledge.ledger.test.ts'
+      - '.github/workflows/engineer-v3-ledger.yml'
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install tsx engine/tests/engineer.knowledge.test.ts
+      - run: npx --no-install tsx engine/tests/engineer.knowledge.ledger.test.ts
+      - run: npx --no-install tsc --noEmit

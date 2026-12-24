@@ -136,7 +136,8 @@ async function main(): Promise<void> {
     check('الربط نجح', patch.success === true, JSON.stringify(patch).slice(0, 200));
     check('الحالة بقيت published (لم تُصبح edited)', patch.post?.status === 'published', String(patch.post?.status));
     check('معرّف المنتج محفوظ على المنشور', patch.post?.productId === PRODUCT_ID, String(patch.post?.productId));
-    const rec1 = await waitForState(() => (readState().workspace.publishRecords || []).find((r: any) => String(r.postId) === postId));
+    // السجل موجود قبل الربط؛ انتظر تحديث productId نفسه لا مجرد وجود السجل (كان يتذبذب).
+    const rec1 = await waitForState(() => (readState().workspace.publishRecords || []).find((r: any) => String(r.postId) === postId && r.productId === PRODUCT_ID));
     check('سجل النشر المرتبط حُدِّث بالمنتج', rec1?.productId === PRODUCT_ID, JSON.stringify(rec1?.productId));
 
     group('3) محاولة تغيير حالة منشور منشور تُرفض (منع نشر مزدوج)');

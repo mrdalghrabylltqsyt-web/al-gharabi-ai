@@ -6396,7 +6396,7 @@ add('watcher-advisory-not-authority',
   // 11م) المهندس v2: التشخيص موصول بالواجهة والـAPI، ولا إغلاق بلا دليل تحقق.
   add('engineer-diagnosis-wired',
     server.includes('app.get("/api/engineer/diagnosis", requireOwner') &&
-    server.includes('engineerDiagnosisReports(engineerState)') &&
+    server.includes('engineerDiagnosisReports(engineerState, knowledgeFromDefectLedger(defectLedger))') &&
     server.includes('engineerDiagnosisSummaryAr(engineerState)') &&
     read('src/components/live/LiveBrainRoom.tsx').includes("patrolTab === 'diagnosis'") &&
     read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/diagnosis'"),
@@ -6409,6 +6409,25 @@ add('watcher-advisory-not-authority',
     read('engine/ops/siteEngineer.ts').includes('diagnosis?: Diagnosis') &&
     read('engine/ops/siteEngineer.ts').includes('normalizeDiagnosis(v.diagnosis, k)'),
     'لا يُغلق عطل إلا بتحقق فعلي بدليل، والتشخيص المحفوظ يُعاد بناؤه بأمان');
+
+  // 11ن) Engineer v3: المعرفة المتحققة والتكرار وفعالية الإصلاح موصولة بالـAPI والواجهة.
+  add('engineer-knowledge-wired',
+    server.includes('app.get("/api/engineer/knowledge", requireOwner') &&
+    server.includes('buildKnowledgeView(defectLedger)') &&
+    server.includes('engineerDiagnosisReports(engineerState, knowledgeFromDefectLedger(defectLedger))') &&
+    read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/knowledge'") &&
+    read('src/components/live/LiveBrainRoom.tsx').includes("patrolTab === 'knowledge'") &&
+    read('src/components/live/LiveBrainRoom.tsx').includes('d.hypotheses'),
+    'المعرفة المتحققة والتكرار وفعالية الإصلاح موصولة بالـAPI والواجهة والفحص الاستباقي');
+
+  // 11س) Engineer v3: مقترحات إصلاح الكود للمراجعة البشرية فقط، بلا تنفيذ تلقائي.
+  add('engineer-repair-proposals-wired',
+    server.includes('app.get("/api/engineer/repair-proposals", requireOwner') &&
+    server.includes('repairProposals(defectLedger)') &&
+    read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/repair-proposals'") &&
+    read('src/components/live/LiveBrainRoom.tsx').includes('codeProposals') &&
+    read('engine/ops/engineerRepairProposal.ts').includes('autoExecute: false'),
+    'مقترحات إصلاح الكود مراجعة بشرية فقط: مسار مالك + واجهة + فحص استباقي + لا تنفيذ تلقائي');
 
   // 12) AGENTS.md: عدد فحوصات final-audit مطابق للفعلي (يُعَدّ من نص الملف نفسه).
   const auditCount = (read('final-audit.mjs').match(/^\s*add\(/gm) || []).length;

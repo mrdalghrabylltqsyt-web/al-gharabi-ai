@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import { buildIncidentKnowledge, suggestHypotheses } from '../ops/engineerKnowledge';
+import { diagnoseIncident } from '../ops/engineerDiagnosis';
+const base = { fingerprint: 'storage-1', category: 'storage' as const, symptom: 'timeout', rootCause: 'connection pool exhausted', verified: true, verificationEvidence: 'read-write check passed', safeAction: 'review pool settings', observedAt: '2026-01-01' };
+assert.equal(buildIncidentKnowledge([{ ...base, verified: false }]).length, 0);
+assert.equal(buildIncidentKnowledge([{ ...base, verificationEvidence: '' }]).length, 0);
+assert.equal(buildIncidentKnowledge([base, base]).length, 1);
+assert.equal(buildIncidentKnowledge([base], 0).length, 0);
+const d = diagnoseIncident({ key: 'x', kind: 'persist_failing', module: 'storage', severity: 'critical', title: 'persist', evidence: ['timeout'] });
+const hypotheses = suggestHypotheses(d, [base]);
+assert.equal(hypotheses.length, 2);
+assert.equal(hypotheses[0].confidence, 'suspected');
+assert.ok(hypotheses[0].recommendedAction.includes('لا تنفذه تلقائياً'));
+assert.ok(!buildIncidentKnowledge([{ ...base, symptom: 'token=topsecret' }])[0].symptom.includes('topsecret'));
+console.log('engineer knowledge safeguards passed');
