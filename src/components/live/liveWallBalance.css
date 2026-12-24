@@ -1,6 +1,6 @@
-/* Owner live wall: presentation only; existing live room API remains sole source. */
-/* Existing wall markup uses lbr-wallgrid, with five lbr-col children. */
-.lbr-wallgrid {
+/* Wall-only visual enhancement. No data or API changes. */
+/* Higher specificity than LiveBrainRoom's embedded .lbr-wallgrid styles. */
+.lbr-wall .lbr-wallgrid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   grid-auto-flow: row dense;
@@ -8,25 +8,24 @@
   align-content: start;
   align-items: start;
   gap: 12px;
+  padding: 4px 14px 18px;
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  padding: 4px 14px 18px;
 }
-.lbr-wallgrid > .lbr-col { display: contents; }
-.lbr-wallgrid > .lbr-col > * { min-width: 0; max-width: 100%; margin: 0; align-self: start; }
-.lbr-wallgrid > .lbr-col:nth-child(2) > :first-child { grid-column: span 2; }
-.lbr-wallgrid > .lbr-col:first-child > :first-child { grid-column: span 2; }
+.lbr-wall .lbr-wallgrid > .lbr-col { display: contents; }
+.lbr-wall .lbr-wallgrid > .lbr-col > * { min-width: 0; max-width: 100%; margin: 0; align-self: start; }
+.lbr-wall .lbr-wallgrid > .lbr-col:nth-child(2) > :first-child { grid-column: span 2; }
+.lbr-wall .lbr-wallgrid > .lbr-col:first-child > :first-child { grid-column: span 2; }
 @media (min-width: 1800px) {
-  .lbr-wallgrid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .lbr-wall .lbr-wallgrid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (max-width: 1100px) {
-  .lbr-wallgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .lbr-wallgrid > .lbr-col:nth-child(2) > :first-child { grid-column: span 2; }
+  .lbr-wall .lbr-wallgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 }
 @media (max-width: 700px) {
-  .lbr-wallgrid { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 8px 12px 24px; }
-  .lbr-wallgrid > .lbr-col:first-child > :first-child,
-  .lbr-wallgrid > .lbr-col:nth-child(2) > :first-child { grid-column: span 1; }
+  .lbr-wall .lbr-wallgrid { grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 8px 12px 24px; }
+  .lbr-wall .lbr-wallgrid > .lbr-col:first-child > :first-child,
+  .lbr-wall .lbr-wallgrid > .lbr-col:nth-child(2) > :first-child { grid-column: span 1; }
 }
-.lbr-wallgrid :focus-visible { outline: 2px solid #6ee7b7; outline-offset: 2px; }
+.lbr-wall .lbr-wallgrid :focus-visible { outline: 2px solid #6ee7b7; outline-offset: 2px; }
