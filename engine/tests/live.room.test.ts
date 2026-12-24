@@ -185,6 +185,19 @@ check('لا تشغيل بلا نقرة (سياسة المتصفح) والاخت�
   check('★ سكون ليلي يحمي ساعات الخطة المجانية', ui.includes('NIGHT_IDLE_MS') && ui.includes("timeZone: 'Asia/Baghdad'") && ui.includes("(isWall || document.body.dataset.liveWall !== '1') && !sleepingRef.current;") && ui.includes('if (!active()) { await pause(1000); continue; }'));
 }
 
+// 12) بيانات الأعمال الصادقة + قدرات المنصات + تخطيط الشاشة الحية (2026-12-24)
+{
+  check('★ الشاشة تعرض المبيعات والأرباح والزبائن المؤهلين ومصادرهم', ui.includes('const businessEl = (') && ui.includes('المبيعات والأرباح') && ui.includes('زبائن مؤهلون') && ui.includes('مصادر الزبائن'));
+  check('★ قيمة المبيعات موسومة «ليست ربحاً» والربح لا يُعرض رقمياً بلا تحقق', ui.includes('قيمة المبيعات (ليست ربحاً)') && ui.includes('const profitVerified') && ui.includes('غير مؤكد') && ui.includes('missingInputs'));
+  check('★ آخر تحديث وحالة البث على بطاقة الأعمال', ui.includes('آخر تحديث ${ago(data.serverTime, now)}') && ui.includes('feedStale'));
+  check('★ الخادم يبني بيان الأعمال من السجلات الحقيقية فقط (سجل الربح + المحادثات)', server.includes('business: (() => {') && server.includes('buildProfitStatement({ monthKey: month, sales: commercialSales') && server.includes('leadSources: countBy(openLeads'));
+  check('★ قدرات كل منصة من سجل الموصلات (بلا ادعاء اتصال)', server.includes('capabilities: Array.isArray(p.capabilities) ? p.capabilities : []') && ui.includes('const CAP_AR') && ui.includes('capBadge') && ui.includes('لا موصل إرسال فعلي'));
+  check('★ وظائف المشروع ببطاقات مختصرة قابلة للفتح', ui.includes('const capabilitiesEl = (') && ui.includes('<details className="lbr-cap">') && ui.includes('patrolModuleDestination(m.key)'));
+  check('★ تخطيط الشاشة الحية: ملاءمة كاملة للشاشات الواسعة فقط + أعمدة قابلة للتمرير', ui.includes('wallBox.w >= 1500 && wallBox.h >= 820') && ui.includes('const dense = wall && fitMode') && ui.includes('overflow-y:auto;overflow-x:hidden') && ui.includes('scrollbar-gutter:stable'));
+  check('★ أكبر مقياس يملأ الشاشة بدل فراغ كبير (مسح تنازلي لا بحث ثنائي)', ui.includes('for (let s = hi; s >= 0.6; s -= 0.03)') && !ui.includes('for (let i = 0; i < 10; i++) { const m = (lo + hi) / 2'));
+  check('★ صفوف التبويبات تلتف فلا تنضغط الحروف عمودياً', ui.includes("gap: 6, margin: '6px 0', flexWrap: 'wrap'") && ui.includes('white-space:nowrap'));
+}
+
 console.log('\n' + '='.repeat(60));
 if (failures.length) {
   console.error(`FAILED: ${failures.length} — passed ${passed}`);

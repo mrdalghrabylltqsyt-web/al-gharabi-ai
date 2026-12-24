@@ -51,6 +51,8 @@ const LEVEL_COLOR: Record<string, string> = { ok: '#34D399', info: '#38BDF8', wa
 const PLATFORM_AR: Record<string, string> = { facebook: 'فيسبوك', instagram: 'إنستغرام', youtube: 'يوتيوب', threads: 'ثريدز', tiktok: 'تيك توك', telegram: 'تيليغرام', whatsapp: 'واتساب للأعمال', x: 'X', snapchat: 'سناب شات', google_business: 'Google Business' };
 const PLATFORM_COLOR: Record<string, string> = { facebook: '#3B82F6', instagram: '#E879F9', youtube: '#F43F5E', threads: '#A5B4FC', tiktok: '#22D3EE', telegram: '#38BDF8', whatsapp: '#34D399', x: '#E5E7EB', snapchat: '#FDE047', google_business: '#FBBF24' };
 const INTENT_COLOR: Record<string, string> = { business_inquiry: '#E879F9', question: '#38BDF8', praise: '#34D399', complaint: '#F87171', spam: '#64748B', other: '#A78BFA' };
+/** أسماء القدرات كما تعلنها موصلات المنصات (registry) — تُعرض بلا ادعاء اتصال. */
+const CAP_AR: Record<string, string> = { publish: 'نشر', comments: 'قراءة تعليقات', comment_reply: 'رد على تعليقات', messages: 'رسائل', message_reply: 'رد على رسائل', analytics: 'إحصاءات', scheduling: 'جدولة', audience_insights: 'بيانات الجمهور' };
 const STAGE_AR: Record<string, string> = { NEW: 'جديد', ENGAGED: 'متفاعل', QUALIFIED: 'مؤهّل', NEGOTIATING: 'تفاوض', PROPOSAL_PENDING: 'عرض بانتظارك', ESCALATED: 'مُصعَّد', WON: 'تمّ البيع', LOST: 'لم يتم' };
 const CORE_FNS = ['فهم الأمر', 'تخطيط المهام', 'اختيار الأدوات', 'التحقق من الصلاحيات', 'متابعة التنفيذ', 'التعلّم من النتائج', 'اقتراح التوصيات'];
 const JOURNEY = [
@@ -196,6 +198,12 @@ const CSS = `
 .lbr-panel:before{content:"";position:absolute;inset:-1px;border-radius:18px;padding:1px;background:linear-gradient(135deg,rgba(232,121,249,.45),transparent 35%,transparent 65%,rgba(56,189,248,.45));-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
 .lbr-h{margin:0;font-size:14px;font-weight:700;letter-spacing:.2px;display:flex;align-items:center;gap:8px}
 .lbr-h:before{content:"";width:6px;height:6px;border-radius:2px;background:#E879F9;box-shadow:0 0 10px #E879F9}
+.lbr-biz-tile{border:1px solid rgba(99,102,241,.22);border-radius:12px;background:rgba(6,9,24,.55);padding:8px 12px;min-width:0;display:flex;flex-direction:column;gap:3px}
+.lbr-eng,.lbr-eng *{min-width:0}
+.lbr-biz .lbr-biz-tile{min-height:76px;justify-content:center}
+.lbr-cap summary::-webkit-details-marker{display:none}
+.lbr-cap[open]{background:rgba(14,20,48,.9)!important}
+.lbr-cap summary:focus-visible{outline:2px solid #6ee7b7;outline-offset:2px;border-radius:8px}
 .lbr-kpi .v{font-size:30px;font-weight:700;text-shadow:0 0 18px currentColor}
 .lbr-ticker{animation:lbr-tick 40s linear infinite}
 .lbr-ticker:hover{animation-play-state:paused}
@@ -204,11 +212,11 @@ const CSS = `
 .lbr-heart{stroke-dasharray:6 400;animation:lbr-heart 2.4s linear infinite}
 @keyframes lbr-heart{from{stroke-dashoffset:406}to{stroke-dashoffset:0}}
 .lbr-still .lbr-stars,.lbr-still .lbr-scan,.lbr-still .lbr-flow-in,.lbr-still .lbr-flow-out,.lbr-still .lbr-flow-x,.lbr-still .lbr-halo,.lbr-still .lbr-halo2,.lbr-still .lbr-rot,.lbr-still .lbr-rot2,.lbr-still .lbr-rot3,.lbr-still .lbr-orbit,.lbr-still .lbr-counter,.lbr-still .lbr-radar,.lbr-still .lbr-blink,.lbr-still .lbr-core::before,.lbr-still .lbr-ticker,.lbr-still .lbr-heart{animation:none}
-.lbr-wallgrid{flex:1 1 0;min-height:0;display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1.5fr) minmax(0,.85fr) minmax(0,.85fr) minmax(0,.9fr);gap:10px;padding:0 12px}
-.lbr-col{display:flex;flex-direction:column;gap:10px;min-height:0;min-width:0;overflow:hidden}
+.lbr-wallgrid{flex:1 1 0;min-height:0;display:grid;grid-template-columns:minmax(0,1.06fr) minmax(0,1.6fr) minmax(0,1.02fr) minmax(0,1.02fr) minmax(0,1.04fr);gap:12px;padding:2px 14px 12px}
+.lbr-col{display:flex;flex-direction:column;gap:12px;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-gutter:stable}
 .lbr-col>*{flex-shrink:0}
-.lbr-wall .lbr-panel{padding:10px 12px}
-.lbr-wall .lbr-kpi{padding:8px 12px!important}
+.lbr-wall .lbr-panel{padding:12px 14px}
+.lbr-wall .lbr-kpi{padding:10px 13px!important}
 .lbr-wall .lbr-kpi .v{font-size:28px}
 .lbr-sel-wall>div{margin-top:8px!important;padding:10px 12px!important}
 .lbr-wall .lbr-gauges svg{width:78px;height:78px}
@@ -275,7 +283,7 @@ const CSS = `
 .lbr-sec i{flex:none;width:7px;height:7px;border-radius:50%}
 .lbr-sec.cur{background:rgba(6,78,59,.45);box-shadow:0 0 10px rgba(52,211,153,.4)}
 .lbr-sec.sel{outline:1px solid #F0ABFC}
-.lbr-tab{padding:3px 10px;border-radius:999px;font-size:11px;cursor:pointer;border:1px solid #1E2A5E;background:#0B1028;color:#C9D3EA}
+.lbr-tab{padding:3px 10px;border-radius:999px;font-size:11px;cursor:pointer;border:1px solid #1E2A5E;background:#0B1028;color:#C9D3EA;white-space:nowrap}
 .lbr-tab.on{background:#2A0F45;border-color:#E879F9;color:#fff}
 .lbr-gap{font-size:11.5px;line-height:1.6;padding:6px 8px;border-radius:10px;border:1px solid;background:rgba(6,9,24,.6)}
 .lbr-still .lbr-patrol.walking{animation-duration:.01s}.lbr-still .lbr-scanring,.lbr-still .lbr-scanning::after{animation:none}
@@ -447,12 +455,6 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const goto = useCallback((dest: ReturnType<typeof platformDestination>) => {
     if (goToDestination(dest, setActiveTab) && isWall) onCloseRef.current?.();
   }, [setActiveTab, isWall]);
-  const stageBox = useBox(stageWrap, { w: W, h: H });
-  const wrapW = stageBox.w;
-  const scale = wall
-    ? Math.max(0.2, Math.min(1, (stageBox.w - 4) / W, (stageBox.h - 4) / H))
-    : Math.min(1, Math.max(0.3, (wrapW - 4) / W));
-
   // ——— الشاشة الحية (wall) ———
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -462,7 +464,15 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const pageRootRef = useRef<HTMLDivElement>(null);
   const wallPageRef = useRef<HTMLDivElement>(null);
   const wallBox = useBox(wallRef, { w: typeof window !== 'undefined' ? window.innerWidth : 1920, h: typeof window !== 'undefined' ? window.innerHeight : 1080 });
-  const fitMode = wall && wallBox.w >= 900;
+  // الملاءمة في شاشة واحدة (بلا تمرير) تبقى للشاشات الواسعة التي تكفيها الأعمدة الخمسة.
+  // ما دون ذلك يُعرض التخطيط المقروء القابل للتمرير بدل تصغير كل شيء حتى لا يُقرأ.
+  const fitMode = wall && wallBox.w >= 1500 && wallBox.h >= 820;
+  const dense = wall && fitMode;
+  const stageBox = useBox(stageWrap, { w: W, h: H });
+  const wrapW = stageBox.w;
+  const scale = dense
+    ? Math.max(0.2, Math.min(1, (stageBox.w - 4) / W, (stageBox.h - 4) / H))
+    : Math.min(1, Math.max(0.3, (wrapW - 4) / W));
   // تصميم الشاشة على عرض 1680–1920 نقطة؛ الشاشات الأكبر (تلفاز/4K) تُكبَّر حتى 1.35.
   const baseScale = wallBox.w >= 1920 ? Math.min(1.35, wallBox.w / 1920) : Math.min(1, wallBox.w / 1680);
   const [fitScale, setFitScale] = useState<number | null>(null);
@@ -619,6 +629,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const ins = data?.insights || {};
   const tel = data?.telemetry || {};
   const appr = data?.approvals || {};
+  const bus: any = data?.business || null;
   const sel = MOD_BY_KEY[selected];
   const selView = modules[selected];
   // تدقيق 2026-10-26: لا تدوير وهمي — نص قلب العقل = آخر حدث حقيقي (خلال دقيقتين)، والحلقة
@@ -796,12 +807,16 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
       inner.style.height = `${wallBox.h / sc}px`;
       return (Array.from(grid.children) as HTMLElement[]).every((c) => c.scrollHeight <= c.clientHeight + 1);
     };
-    // الحد الأعلى: لا يقل عرض التصميم عن 1500 نقطة (حتى لا تنضغط الأعمدة)، ولا يتجاوز 1.6.
-    let lo = 0.45, hi = Math.max(lo, Math.min(1.6, wallBox.w / 1500));
-    if (fits(hi)) lo = hi;
-    else for (let i = 0; i < 10; i++) { const m = (lo + hi) / 2; if (fits(m)) lo = m; else hi = m; }
-    fits(lo);
-    setFitScale(Math.round(lo * 1000) / 1000);
+    // القياس من الأعلى للأسفل: ارتفاع المحتوى يتغيّر مع العرض (الأعمدة تُعاد لفّها)، فالبحث الثنائي
+    // قد يهبط لمقياس صغير ويترك فراغاً كبيراً. نختار أكبر مقياس يملأ الشاشة فعلاً (0.6 حدّ القراءة).
+    const hi = Math.max(0.6, Math.min(1.6, wallBox.w / 1500));
+    let chosen = 0.6;
+    for (let s = hi; s >= 0.6; s -= 0.03) {
+      const sc = Math.round(s * 100) / 100;
+      if (fits(sc)) { chosen = sc; break; }
+    }
+    fits(chosen);
+    setFitScale(Math.round(chosen * 1000) / 1000);
   });
 
   if (!isOwner) {
@@ -815,7 +830,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const feedStale = Boolean(data && lastOkAt && Date.now() - lastOkAt > (streamMode === 'stream' ? STALE_MS + 20000 : STALE_MS));
   const feedWarn = feedStale || sleeping;
   // لوحة تتمدّد لتملأ ما تبقّى من العمود في الشاشة الحية (قوائم تُمرَّر داخلها فقط).
-  const flexPanel: React.CSSProperties | undefined = wall ? { display: 'flex', flexDirection: 'column', flex: '1 1 0', minHeight: 190 } : undefined;
+  const flexPanel: React.CSSProperties | undefined = dense ? { display: 'flex', flexDirection: 'column', flex: '1 1 0', minHeight: 190 } : undefined;
 
 
   const headerEl = (
@@ -865,7 +880,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
         <LiveAlertStrip data={data} hideJump={wall} onJump={() => controlRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })} onOpenControl={openControl} />
   );
   const kpisEl = (
-        <section aria-label="المؤشرات الحية" data-mod="customers owner platforms" style={{ display: 'grid', gridTemplateColumns: wall ? 'repeat(6, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(170px, 1fr))', gap: wall ? 10 : 12 }}>
+        <section aria-label="المؤشرات الحية" data-mod="customers owner platforms" style={{ display: 'grid', gridTemplateColumns: dense ? 'repeat(6, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(150px, 1fr))', gap: dense ? 10 : 12 }}>
           <Kpi id="k1" station="check:customers.inbound" label="تفاعلات الزبائن · 24 ساعة" value={sum(hourly)} sub={`من كل المنصات — الإجمالي ${fmt(sum((ins.byPlatform || []).map((p: any) => p.total)))}`} color="#7DD3FC" spark={hourly} />
           <Kpi id="k2" station="check:customers.escalations,customers.leads" label="استفسارات تجارية · 24 ساعة" value={sum(hourlyInq)} sub="سعر · تقسيط · توفر" color="#F0ABFC" spark={hourlyInq} />
           <Kpi id="k3" station="check:owner.pending,owner.backlog" label="ردود بانتظار موافقتك" value={Number(appr.pending || 0)} sub="جاهزة للإرسال بنقرة" color="#FCD34D" onClick={() => goto({ tab: 'commercial_inbox', anchor: 'صندوق الزبائن', anchorKind: 'panel', label: 'افتح صندوق الزبائن' })} ariaLabel="افتح صندوق الزبائن لمراجعة الردود المعلّقة" />
@@ -874,8 +889,69 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
           <Kpi id="k6" station="check:core.events" label="نبض الأحداث · دقيقة" value={perMinute} sub="أحداث حقيقية آخر 60 ثانية" color="#22D3EE" spark={buckets} />
         </section>
   );
+  // المبيعات والأرباح والزبائن المؤهلون ومصادرهم: من سجلات حقيقية فقط. قيمة المبيعات ليست ربحاً،
+  // وصافي الربح لا يُعرض رقماً حتى تُسجَّل كل المدخلات (وإلا يُقال «غير مؤكد» صراحة).
+  const bizSales: any = bus?.sales || null;
+  const bizProfit: any = bus?.profit || null;
+  const bizLeads: any = bus?.leads || null;
+  const leadSources: any[] = Array.isArray(bus?.leadSources) ? bus.leadSources : [];
+  const profitVerified = bizProfit?.status === 'verified' && bizProfit?.netProfit != null;
+  const money = (n: number) => `${fmt(Number(n) || 0)} د.ع`;
+  const businessEl = (
+        <section className="lbr-panel lbr-biz" aria-label="المبيعات والأرباح والزبائن المؤهلون" data-mod="customers owner products" data-station="check:customers.leads,owner.pending,products.count" data-st-name="المبيعات والربح">
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
+            <h2 className="lbr-h">المبيعات والأرباح</h2>
+            <span data-station="check:core.events" data-st-name="آخر تحديث" style={{ fontSize: 11, color: feedWarn ? '#FCD34D' : '#93A1C3' }}>
+              {data ? `${bus?.month ? `${bus.month} · ` : ''}آخر تحديث ${ago(data.serverTime, now)}${feedStale ? ' · البث متأخر' : ''}` : 'جارٍ الاتصال…'}
+            </span>
+          </div>
+          {!bus ? (
+            <div style={{ fontSize: 12, color: '#93A1C3' }}>{data ? 'بيانات المبيعات غير متاحة من هذه النسخة من الخادم.' : 'جارٍ جلب بيانات المبيعات الحقيقية…'}</div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
+              <div className="lbr-biz-tile">
+                <div style={{ fontSize: 11, color: '#93A1C3' }}>قيمة المبيعات (ليست ربحاً)</div>
+                <div className="lbr-mono" dir="ltr" style={{ fontSize: 20, fontWeight: 800, color: '#7DD3FC' }}>{money(bizSales?.contractedSales || 0)}</div>
+                <div style={{ fontSize: 11, color: '#7C89AD' }}>{fmt(bizSales?.count || 0)} بيعة مسجّلة · مرتجع {money(bizSales?.returns || 0)}</div>
+              </div>
+              <div className="lbr-biz-tile">
+                <div style={{ fontSize: 11, color: '#93A1C3' }}>صافي الربح</div>
+                {profitVerified ? (
+                  <>
+                    <div className="lbr-mono" dir="ltr" style={{ fontSize: 20, fontWeight: 800, color: '#34D399' }}>{money(bizProfit.netProfit)}</div>
+                    <div style={{ fontSize: 11, color: '#6EE7B7' }}>✅ مؤكد — كل المدخلات مسجّلة</div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 16, fontWeight: 800, color: '#FBBF24' }}>غير مؤكد</div>
+                    <div style={{ fontSize: 11, color: '#FCD34D', lineHeight: 1.6 }} title={bizProfit?.note || ''}>
+                      {bizProfit?.status === 'incomplete' ? `ينقص ${fmt(bizProfit.missingInputs || 0)} مدخل (تكلفة/مصروف)` : 'لا ربح يُعلن بلا مدخلاته'}
+                      {bizProfit?.grossProfitKnownScope != null ? ` · إجمالي معلوم ${money(bizProfit.grossProfitKnownScope)}` : ''}
+                    </div>
+                  </>
+                )}
+              </div>
+              <div className="lbr-biz-tile">
+                <div style={{ fontSize: 11, color: '#93A1C3' }}>زبائن مؤهلون</div>
+                <div className="lbr-mono" style={{ fontSize: 20, fontWeight: 800, color: '#E879F9' }}>{fmt(bizLeads?.qualified || 0)}</div>
+                <div style={{ fontSize: 11, color: '#7C89AD' }}>من {fmt(bizLeads?.open || 0)} محادثة مفتوحة · تمّ البيع {fmt(bizLeads?.won || 0)}</div>
+              </div>
+              <div className="lbr-biz-tile">
+                <div style={{ fontSize: 11, color: '#93A1C3' }}>مصادر الزبائن (محادثات مفتوحة)</div>
+                {leadSources.length ? leadSources.slice(0, 3).map((s: any) => (
+                  <div key={s.platform} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, marginTop: 3 }}>
+                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: PLATFORM_COLOR[s.platform] || '#A5B4FC', boxShadow: `0 0 6px ${PLATFORM_COLOR[s.platform] || '#A5B4FC'}` }} />
+                    <span style={{ flex: 1, color: '#C9D3EA', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.label}</span>
+                    <span className="lbr-mono" style={{ color: '#E7ECF8' }}>{fmt(s.count)}</span>
+                  </div>
+                )) : <div style={{ fontSize: 11, color: '#7C89AD' }}>لا مصادر بعد — تُقرأ من المحادثات الحقيقية.</div>}
+              </div>
+            </div>
+          )}
+        </section>
+  );
   const controlEl = (
-        <LiveControlCenter data={data} refresh={() => { void poll(); }} now={now} anchorRef={controlRef} compact={wall} onLeave={isWall ? () => onCloseRef.current?.() : undefined} openIntent={controlIntent} />
+        <LiveControlCenter data={data} refresh={() => { void poll(); }} now={now} anchorRef={controlRef} compact={dense} onLeave={isWall ? () => onCloseRef.current?.() : undefined} openIntent={controlIntent} />
   );
   const selectedBlock = (
               <div style={{ marginTop: 12, border: '1px solid rgba(192,132,252,.35)', borderRadius: 16, background: 'linear-gradient(110deg, rgba(42,15,69,.55), rgba(10,16,38,.7))', padding: '14px 16px', display: 'flex', flexWrap: 'wrap', gap: 18 }}>
@@ -901,12 +977,12 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
               </div>
   );
   const mapEl = (
-            <section aria-label="المخطط الحي" data-mod="agents" className="lbr-panel" style={wall ? { padding: 10, flex: '1 1 0', minHeight: 420, display: 'flex', flexDirection: 'column' } : { padding: 12 }}>
+            <section aria-label="المخطط الحي" data-mod="agents" className="lbr-panel" style={dense ? { padding: 10, flex: '1 1 0', minHeight: 420, display: 'flex', flexDirection: 'column' } : { padding: 12 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, padding: '2px 6px 8px' }}>
                 <h2 className="lbr-h">المخطط الهندسي الحي — 13 قسماً حول العقل المركزي</h2>
                 <span style={{ fontSize: 11, color: '#93A1C3' }}>الخط المتدفق = قسم يعمل · الوميض الأبيض = حدث حقيقي لحظة وقوعه · التوهّج = نشاط آخر 10 دقائق</span>
               </div>
-              <div ref={stageWrap} style={wall ? { width: '100%', flex: '1 1 0', minHeight: 0, overflow: 'hidden', display: 'flex', alignItems: 'center' } : { width: '100%' }}>
+              <div ref={stageWrap} style={dense ? { width: '100%', flex: '1 1 0', minHeight: 0, overflow: 'hidden', display: 'flex', alignItems: 'center' } : { width: '100%' }}>
                 <div style={{ position: 'relative', width: '100%', height: H * scale }}>
                   <div style={{ position: 'absolute', left: '50%', top: 0, width: W, height: H, transform: `translateX(-50%) scale(${scale})`, transformOrigin: 'top center' }}>
                     <div className="lbr-radar" />
@@ -1019,7 +1095,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                 </div>
               </div>
 
-              {scale < 0.7 && !wall && (
+              {scale < 0.7 && !dense && (
                 <div aria-label="الأقسام الثلاثة عشر" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, marginTop: 10 }}>
                   {MODS.map((m) => {
                     const v = modules[m.key]; const st: Status = v?.status || 'partial'; const c = STATUS_COLOR[st];
@@ -1034,7 +1110,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                 </div>
               )}
 
-              {wall ? <div className="lbr-sel-wall" style={{ flex: 'none', maxHeight: '30%', overflowY: 'auto' }}>{selectedBlock}</div> : selectedBlock}
+              {dense ? <div className="lbr-sel-wall" style={{ flex: 'none', maxHeight: '30%', overflowY: 'auto' }}>{selectedBlock}</div> : selectedBlock}
             </section>
   );
   const pulseEl = (
@@ -1183,7 +1259,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const voicesEl = (
             <section aria-label="أصوات الزبائن" className="lbr-panel" data-mod="customers" data-station="check:customers.inbound,platforms.webhook" data-st-name="أصوات الزبائن" style={flexPanel}>
               <h2 className="lbr-h" style={{ marginBottom: 10 }}>أصوات الزبائن — آخر ما وصل</h2>
-              <div style={{ ...(wall ? { flex: '1 1 0', minHeight: 60 } : { height: 170 }), overflow: 'hidden', maskImage: 'linear-gradient(180deg, transparent, #000 15%, #000 85%, transparent)' }}>
+              <div style={{ ...(dense ? { flex: '1 1 0', minHeight: 60 } : { height: 170 }), overflow: 'hidden', maskImage: 'linear-gradient(180deg, transparent, #000 15%, #000 85%, transparent)' }}>
                 <div className={(ins.latestComments || []).length > 3 ? 'lbr-ticker' : ''}>
                   {[...(ins.latestComments || []), ...((ins.latestComments || []).length > 3 ? ins.latestComments : [])].map((c: any, i: number) => (
                     <div key={i} style={{ display: 'flex', gap: 10, padding: '8px 4px', borderBottom: '1px solid rgba(27,37,80,.6)' }}>
@@ -1201,12 +1277,12 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   );
   const journeyEl = (
             <section aria-label="السير العام" data-mod="owner automation" data-station="check:automation.jobs,automation.failed" data-st-name="السير العام" className="lbr-panel">
-              <h2 className="lbr-h" style={{ marginBottom: wall ? 6 : 10 }}>{wall ? 'السير العام — يضيء مع آخر حدث' : 'السير العام — تضيء الخطوة التي وقع فيها آخر حدث'}</h2>
-              <div style={{ display: 'grid', gridTemplateColumns: wall ? 'repeat(2, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(150px, 1fr))', gap: wall ? 6 : 10 }}>
+              <h2 className="lbr-h" style={{ marginBottom: dense ? 6 : 10 }}>{dense ? 'السير العام — يضيء مع آخر حدث' : 'السير العام — تضيء الخطوة التي وقع فيها آخر حدث'}</h2>
+              <div style={{ display: 'grid', gridTemplateColumns: dense ? 'repeat(2, minmax(0, 1fr))' : 'repeat(auto-fit, minmax(150px, 1fr))', gap: dense ? 6 : 10 }}>
                 {JOURNEY.map((j, i) => (
-                  <div key={j.title} data-station={JOURNEY_ST[i % JOURNEY_ST.length]} data-st-name={j.title} title={wall ? j.detail : undefined} className={'lbr-step' + (i === journeyIdx ? ' on' : '')} style={{ padding: wall ? '5px 10px' : '10px 12px', border: '1px solid rgba(99,102,241,.25)', borderRadius: 14, display: 'flex', gap: 10, alignItems: 'flex-start', background: 'rgba(6,9,24,.6)', transition: 'all .4s' }}>
+                  <div key={j.title} data-station={JOURNEY_ST[i % JOURNEY_ST.length]} data-st-name={j.title} title={dense ? j.detail : undefined} className={'lbr-step' + (i === journeyIdx ? ' on' : '')} style={{ padding: dense ? '6px 10px' : '10px 12px', border: '1px solid rgba(99,102,241,.25)', borderRadius: 14, display: 'flex', gap: 10, alignItems: 'flex-start', background: 'rgba(6,9,24,.6)', transition: 'all .4s' }}>
                     <span className="lbr-mono" style={{ width: 28, height: 28, flex: 'none', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, fontWeight: 800, background: j.badge, color: '#05070F', boxShadow: `0 0 14px ${j.badge}` }}>{i + 1}</span>
-                    <div><div style={{ fontSize: 13, fontWeight: 700 }}>{j.title}</div>{!wall && <div style={{ fontSize: 11, color: '#93A1C3' }}>{j.detail}</div>}</div>
+                    <div><div style={{ fontSize: 13, fontWeight: 700 }}>{j.title}</div>{!dense && <div style={{ fontSize: 11, color: '#93A1C3' }}>{j.detail}</div>}</div>
                   </div>
                 ))}
               </div>
@@ -1230,7 +1306,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const inspections: any[] = inspCache.current;
   const selInsp = patrolSel ? inspections.find((x) => x.module === patrolSel) : null;
   const engineerEl = (
-            <section className="lbr-panel lbr-eng" aria-label="المهندس المشرف" data-station="check:storage.ready,storage.tls,core.scope" data-st-name="المهندس المشرف" style={wall ? { ...flexPanel, minHeight: 360, overflow: 'hidden' } : undefined}>
+            <section className="lbr-panel lbr-eng" aria-label="المهندس المشرف" data-station="check:storage.ready,storage.tls,core.scope" data-st-name="المهندس المشرف" style={dense ? { ...flexPanel, minHeight: 360 } : undefined}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
                 <h2 className="lbr-h">المهندس المشرف — حارس المشروع</h2>
                 <span style={{ display: 'inline-flex', gap: 6 }}>
@@ -1253,12 +1329,12 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                         : <><b>🕸 يستعد للدورية…</b><div style={{ fontSize: 11, color: '#93A1C3' }}>تبدأ بعد دقيقة من الإقلاع</div></>}
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 6, margin: '6px 0' }}>
+                  <div style={{ display: 'flex', gap: 6, margin: '6px 0', flexWrap: 'wrap' }}>
                     {([['defects', `الأعطال الحقيقية (${defects?.summary?.open ?? 0})`], ['proactive', `الاستباقي (${(pro?.forecasts || []).length + (pro?.lastRound?.failed || 0)})`], ['guard', `🛡 الحارس${guardianAlerts ? ` (${guardianAlerts})` : ''}`], ['gaps', `ثغرات الإعداد (${(patrol?.gaps || []).length})`], ['reports', `التقارير (${(eng.reports || []).length})`], ['diagnosis', `التشخيص (${diag?.total ?? 0})`], ['knowledge', `المعرفة (${knowSummary?.total ?? 0})`], ['v3', `الجاهزية والارتباط${v3Issues ? ` (${v3Issues})` : ''}`], ['sections', 'تفاصيل القسم']] as const).map(([k, t]) => (
                       <button key={k} type="button" className={'lbr-tab' + (patrolTab === k ? ' on' : '')} onClick={() => setPatrolTab(k)}>{t}</button>
                     ))}
                   </div>
-                  <div style={{ ...(wall ? { flex: '1 1 0', minHeight: 0 } : { maxHeight: 380 }), overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ ...(dense ? { flex: '1 1 0', minHeight: 0 } : { maxHeight: 380 }), overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 6 }}>
                     {patrolTab === 'defects' && (
                       !(defects?.open || []).length
                         ? <div style={{ fontSize: 12, color: '#6EE7B7', lineHeight: 1.8 }}>لا أعطال حقيقية مفتوحة. المهندس يرى كل طلب يفشل على الخادم، كل استثناء، كل انهيار شاشة، كل رفض من مزوّد، وكل عملية بطيئة — لحظة وقوعها{defects?.summary?.events ? ` (${fmt(defects.summary.events)} حدثاً سُجّل حتى الآن)` : ''}.</div>
@@ -1612,7 +1688,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const gaugesEl = (
             <section className="lbr-panel" data-mod="monitor storage">
               <h2 className="lbr-h" style={{ marginBottom: 12 }}>جسد الخادم — مقاييس حيّة</h2>
-              <div className="lbr-gauges" style={{ display: 'grid', gridTemplateColumns: wall ? 'repeat(4, minmax(0, 1fr))' : 'repeat(2, minmax(0, 1fr))', gap: wall ? 6 : 10 }}>
+              <div className="lbr-gauges" style={{ display: 'grid', gridTemplateColumns: dense ? 'repeat(4, minmax(0, 1fr))' : 'repeat(2, minmax(0, 1fr))', gap: dense ? 6 : 10 }}>
                 <Gauge value={tel.rssMb ?? null} max={tel.limitMb || 512} station="check:monitor.memory,monitor.heap,monitor.leak" label="الذاكرة" text={`${tel.rssMb ?? '—'} / ${tel.limitMb || 512} ميغا`} color={(tel.rssMb || 0) > 400 ? '#F87171' : '#34D399'} />
                 <Gauge value={tel.geminiLimit ? tel.geminiUsedToday : null} max={tel.geminiLimit || 1} station="check:external.geminiQuota,external.gemini" label="Gemini اليوم" text={`${tel.geminiUsedToday ?? 0} / ${tel.geminiLimit || '—'} طلب`} color="#A78BFA" />
                 <Gauge value={tel.pressurePercent} max={100} station="check:monitor.pressure" label="استهلاك الخطة" text={tel.pressurePercent == null ? `${tel.pressureLevel || '—'}` : `${tel.pressureProvider || ''} · ${tel.pressureLevel}`} color={tel.pressureLevel === 'normal' ? '#22D3EE' : '#FBBF24'} />
@@ -1631,7 +1707,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                 <span className="lbr-blink" style={{ fontSize: 11, color: '#6EE7B7' }}>● مباشر</span>
               </div>
               {events.length === 0 && <div style={{ fontSize: 12, color: '#93A1C3', padding: '8px 0' }}>{data ? 'لم يقع حدث منذ إقلاع الخادم بعد — سيظهر هنا لحظة وقوعه.' : 'جارٍ الاتصال بالخادم…'}</div>}
-              <div style={{ ...(wall ? { flex: '1 1 0', minHeight: 0 } : { maxHeight: 560 }), overflowY: 'auto' }}>
+              <div style={{ ...(dense ? { flex: '1 1 0', minHeight: 0 } : { maxHeight: 560 }), overflowY: 'auto' }}>
                 {events.slice(0, 30).map((e) => {
                   const c = LEVEL_COLOR[e.level] || '#93A1C3';
                   return (
@@ -1653,17 +1729,21 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
             <section className="lbr-panel" data-mod="platforms external">
               <h2 className="lbr-h" style={{ marginBottom: 8 }}>حالة المنصات العشر</h2>
               {/* في الشاشة الحية: عمودان متجاوران بدل قائمة طويلة، لتوفير الارتفاع. */}
-              <div style={wall ? { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', columnGap: 14 } : undefined}>
+              <div style={dense ? { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', columnGap: 14 } : undefined}>
               {plats.map((p: any) => {
                 const c = p.connected ? (p.partial ? STATUS_COLOR.partial : STATUS_COLOR.ok) : STATUS_COLOR.off;
                 const txt = p.connected ? (p.partial ? `متصل — ${p.partial}` : `متصل${typeof p.followers === 'number' ? ` · ${fmt(p.followers)}` : ''}`) : 'غير مربوط';
+                const caps: string[] = Array.isArray(p.capabilities) ? p.capabilities : [];
+                const capText = caps.length ? caps.map((k) => CAP_AR[k] || k).join(' · ') : 'لا قدرات نشر/تعليق معلنة';
+                const capBadge = caps.length ? `${caps.length} قدرة` : 'بلا قدرات';
                 return (
                   <button type="button" key={p.id} data-station={p.connected ? 'check:platforms.token,platforms.expiry,platforms.reauth' : 'check:platforms.verified'} data-st-name={PLATFORM_AR[p.id] || p.id}
                     onClick={() => goto(platformDestination(p.id))}
-                    aria-label={p.connected ? `افتح ربط ${PLATFORM_AR[p.id] || p.id} وحالته` : `اربط ${PLATFORM_AR[p.id] || p.id} — غير مربوط`}
-                    style={{ display: 'flex', width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', textAlign: 'right', cursor: 'pointer', minHeight: 44, justifyContent: 'space-between', alignItems: wall ? 'flex-start' : 'center', flexDirection: wall ? 'column' : 'row', gap: wall ? 2 : 8, padding: wall ? '5px 0' : '7px 0', borderBottom: '1px solid rgba(27,37,80,.6)', fontSize: wall ? 11.5 : 12 }}>
+                    title={`${capText}${p.realConnector ? '' : ' · لا موصل إرسال فعلي في الكود'}`}
+                    aria-label={p.connected ? `افتح ربط ${PLATFORM_AR[p.id] || p.id} وحالته — ${capBadge}` : `اربط ${PLATFORM_AR[p.id] || p.id} — غير مربوط · ${capBadge}`}
+                    style={{ display: 'flex', width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', textAlign: 'right', cursor: 'pointer', minHeight: 44, justifyContent: 'space-between', alignItems: dense ? 'flex-start' : 'center', flexDirection: dense ? 'column' : 'row', gap: dense ? 2 : 8, padding: dense ? '6px 0' : '7px 0', borderBottom: '1px solid rgba(27,37,80,.6)', fontSize: dense ? 12 : 13 }}>
                     <span style={{ color: PLATFORM_COLOR[p.id] || '#E7ECF8', fontWeight: 600 }}>{PLATFORM_AR[p.id] || p.id}</span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: c, textAlign: 'left' }}><span className={p.connected && !p.partial ? '' : 'lbr-blink'} style={{ width: 8, height: 8, flex: 'none', borderRadius: '50%', background: c, boxShadow: `0 0 8px ${c}` }} />{txt}{!p.connected && <span style={{ fontSize: 10, color: '#93A1C3' }}> · اربط الآن ←</span>}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: c, textAlign: 'left', flexWrap: 'wrap' }}><span className={p.connected && !p.partial ? '' : 'lbr-blink'} style={{ width: 8, height: 8, flex: 'none', borderRadius: '50%', background: c, boxShadow: `0 0 8px ${c}` }} />{txt}<span style={{ fontSize: 10, color: '#7C89AD' }}>· {capBadge}</span>{!p.connected && <span style={{ fontSize: 10, color: '#93A1C3' }}> · اربط الآن ←</span>}</span>
                   </button>
                 );
               })}
@@ -1717,6 +1797,37 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
             </section>
   );
 
+  // قدرات المشروع: كل قسم/وظيفة ببطاقة مختصرة قابلة للفتح تعرض أجزاءه وحالته الحقيقية.
+  const capabilitiesEl = (
+            <section className="lbr-panel" aria-label="قدرات المشروع ووظائفه" data-mod="core owner" data-station="check:core.scope,owner.pending" data-st-name="قدرات المشروع">
+              <details className="lbr-cap">
+                <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, listStyle: 'none' }}>
+                  <h2 className="lbr-h" style={{ margin: 0 }}>قدرات المشروع — 13 قسماً</h2>
+                  <span style={{ fontSize: 11, color: '#93A1C3', marginInlineStart: 'auto' }}>افتح للتفاصيل ←</span>
+                </summary>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 6, marginTop: 8 }}>
+                {MODS.map((m) => {
+                  const st: Status = modules[m.key]?.status || 'partial';
+                  const c = STATUS_COLOR[st];
+                  return (
+                    <details key={m.key} className="lbr-cap" style={{ border: `1px solid ${c}44`, borderRadius: 10, background: 'rgba(6,9,24,.6)', padding: '6px 10px' }}>
+                      <summary style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, listStyle: 'none' }}>
+                        <span style={{ width: 8, height: 8, flex: 'none', borderRadius: '50%', background: c, boxShadow: `0 0 8px ${c}` }} />
+                        <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.title}</span>
+                        <span style={{ fontSize: 10, color: '#7C89AD', flex: 'none' }}>{STATUS_TEXT[st]}</span>
+                      </summary>
+                      <div style={{ paddingTop: 6, display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                        {m.parts.map((p) => <span key={p} style={{ fontSize: 10.5, padding: '2px 8px', borderRadius: 999, border: `1px solid ${m.color}55`, color: '#DDE4F5', background: `${m.color}10` }}>{p}</span>)}
+                      </div>
+                      <button type="button" onClick={() => goto(patrolModuleDestination(m.key))} style={{ marginTop: 6, fontSize: 11, color: '#6EE7B7', background: 'transparent', border: 0, cursor: 'pointer', minHeight: 32 }}>افتح القسم ←</button>
+                    </details>
+                  );
+                })}
+              </div>
+              </details>
+            </section>
+  );
+
   // العنكبوت المتجوّل على كل الواجهة: يتبع الدورية الحقيقية، والإصلاح يتقدّم عليها.
   const spiderEl = (root: React.RefObject<HTMLDivElement>) => eng ? (
     <SpiderPatrol
@@ -1747,6 +1858,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
         {sleepEl}
         {alertEl}
         {kpisEl}
+        {businessEl}
 
         {controlEl}
 
@@ -1764,6 +1876,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
             </div>
             {voicesEl}
             {journeyEl}
+            {capabilitiesEl}
           </main>
 
           <aside aria-label="اللوحات الحية" style={{ flex: '1 1 300px', maxWidth: 400, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -1788,6 +1901,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
         {alertEl}
         {engineerEl}
         {kpisEl}
+        {businessEl}
         {controlEl}
         {voicesEl}
         {interEl}
@@ -1803,6 +1917,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
         {pulseEl}
         {mapEl}
         {journeyEl}
+        {capabilitiesEl}
         {legendEl}
       </div>
     </div>
@@ -1833,14 +1948,14 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
     <div style={{ position: 'relative', height: '100%', display: 'flex', flexDirection: 'column', gap: 10, padding: '0 0 10px' }}>
       {headerEl}
       {sleepEl}
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.25fr) minmax(0, 3.2fr)', gap: 10, padding: '0 12px', flex: 'none', alignItems: 'stretch' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1.1fr) minmax(0, 3.4fr)', gap: 10, padding: '0 12px', flex: 'none', alignItems: 'stretch' }}>
         {alertEl}
-        {kpisEl}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, minWidth: 0 }}>{kpisEl}{businessEl}</div>
       </div>
       <div ref={wallGridRef} className="lbr-wallgrid">
         <div className="lbr-col">{controlEl}</div>
         <div className="lbr-col">{mapEl}{pulseEl}</div>
-        <div className="lbr-col">{interEl}{intentsEl}{topicsEl}{prodsEl}{voicesEl}</div>
+        <div className="lbr-col">{interEl}{intentsEl}{topicsEl}{prodsEl}{voicesEl}{capabilitiesEl}</div>
         <div className="lbr-col">{engineerEl}{platInsEl}{leadsEl}{journeyEl}</div>
         <div className="lbr-col">{gaugesEl}{cyclesEl}{platStatusEl}{eventsEl}</div>
       </div>
