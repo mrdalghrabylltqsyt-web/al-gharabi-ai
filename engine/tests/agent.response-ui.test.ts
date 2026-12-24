@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import { classifyAgentResponse } from '../../src/components/agent/agentResponse';
+const task = classifyAgentResponse({ success: true, task: { id: 't1', task: 'مهمة تجريبية', status: 'completed' } });
+assert.equal(task.kind, 'task');
+const report = classifyAgentResponse({ success: true, source: 'stored_task_only', toolsExecutedForReport: 0, report: { taskId: 'old', result: { summary: 'saved' } } });
+assert.equal(report.kind, 'report');
+assert.equal(report.kind === 'report' && report.toolsExecutedForReport, 0);
+const tasks = classifyAgentResponse({ success: true, source: 'stored_tasks_only', tasks: [] });
+assert.equal(tasks.kind, 'tasks');
+const status = classifyAgentResponse({ success: true, source: 'agent_status_only', status: { ready: true } });
+assert.equal(status.kind, 'status');
+for (const bad of [null, {}, { success: false }, { success: true, task: {} }, { success: true, task: { id: 't1', status: 'completed' } }, { success: true, source: 'stored_task_only', toolsExecutedForReport: 1, report: {} }, { success: true, source: 'stored_tasks_only', tasks: {} }, { success: true, source: 'agent_status_only', status: null }]) assert.throws(() => classifyAgentResponse(bad));
+console.log('PASS agent UI response discrimination and fail-closed handling');

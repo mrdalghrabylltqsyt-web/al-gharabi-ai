@@ -1,0 +1,28 @@
+name: agent-replay-guard
+on:
+  pull_request:
+    paths:
+      - 'engine/agent/replayGuard.ts'
+      - 'engine/agent/routes.ts'
+      - 'engine/tests/agent.replay-guard.test.ts'
+      - '.github/workflows/agent-replay-guard.yml'
+  push:
+    paths:
+      - 'engine/agent/replayGuard.ts'
+      - 'engine/agent/routes.ts'
+      - 'engine/tests/agent.replay-guard.test.ts'
+      - '.github/workflows/agent-replay-guard.yml'
+permissions:
+  contents: read
+jobs:
+  replay-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx engine/tests/agent.replay-guard.test.ts

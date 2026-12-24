@@ -1,0 +1,27 @@
+name: agent-administrative-intent
+on:
+  pull_request:
+    paths:
+      - 'engine/agent/administrativeIntent.ts'
+      - 'engine/tests/agent.administrative-intent.test.ts'
+      - 'engine/agent/routes.ts'
+      - '.github/workflows/agent-administrative-intent.yml'
+  push:
+    paths:
+      - 'engine/agent/administrativeIntent.ts'
+      - 'engine/tests/agent.administrative-intent.test.ts'
+      - 'engine/agent/routes.ts'
+      - '.github/workflows/agent-administrative-intent.yml'
+permissions:
+  contents: read
+jobs:
+  administrative-intent:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx engine/tests/agent.administrative-intent.test.ts

@@ -1,0 +1,45 @@
+name: agent-build-diagnostics
+on:
+  pull_request:
+    paths:
+      - 'engine/agent/**'
+      - 'engine/tests/agent.*'
+      - '.github/workflows/agent-build-diagnostics.yml'
+  push:
+    paths:
+      - 'engine/agent/**'
+      - 'engine/tests/agent.*'
+      - '.github/workflows/agent-build-diagnostics.yml'
+permissions:
+  contents: read
+jobs:
+  typescript:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+  production-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm audit --omit=dev --audit-level=critical
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
