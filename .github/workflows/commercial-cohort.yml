@@ -1,0 +1,23 @@
+name: Commercial verified cohort safeguards
+on:
+  pull_request:
+    paths:
+      - 'engine/commercial/verifiedCohort.ts'
+      - 'engine/tests/commercial.verified.cohort.test.ts'
+      - '.github/workflows/commercial-cohort.yml'
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  cohort:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install tsx engine/tests/commercial.verified.cohort.test.ts
+      - run: npx --no-install tsc --noEmit
