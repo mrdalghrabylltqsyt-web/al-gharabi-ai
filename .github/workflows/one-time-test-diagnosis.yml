@@ -1,0 +1,54 @@
+name: One-time test failure diagnosis
+on:
+  push:
+    branches: [feat/engineer-incident-triage-v2]
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_DB: testdb
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd 'pg_isready -U postgres' --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/testdb
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - name: Run test and report sanitized failure markers
+        shell: bash
+        run: |
+          set +e
+          npm test > "$RUNNER_TEMP/test.log" 2>&1
+          result=$?
+          set -e
+          python3 - "$RUNNER_TEMP/test.log" "$result" > "$RUNNER_TEMP/summary.md" <<'PY'
+          import sys,re
+          lines=open(sys.argv[1],errors='replace').read().splitlines()
+          matches=[(i,line) for i,line in enumerate(lines) if re.search(r'FAILED:|FAIL\b|AssertionError|Error:|not ok|exit code|searchIndex.generated.ts',line,re.I)]
+          chosen=matches[-18:]
+          print('### Automated test diagnosis (exit '+sys.argv[2]+')')
+          print('Sanitized error markers only; full logs remain in GitHub Actions.')
+          print('```text')
+          for i,line in chosen:
+            line=re.sub(r'(?i)(bearer\s+|token[=:]\s*|password[=:]\s*|secret[=:]\s*|api[_-]?key[=:]\s*)\S+',r'\1[REDACTED]',line)
+            print(f'{i+1}: {line[:240]}')
+          print('```')
+          PY
+          gh pr comment 197 --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/summary.md"
+          exit "$result"
