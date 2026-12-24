@@ -1,0 +1,28 @@
+name: Engineer diagnosis safeguards
+on:
+  pull_request:
+    paths:
+      - 'engine/ops/engineerDiagnosis.ts'
+      - 'engine/tests/engineer.diagnosis.test.ts'
+      - '.github/workflows/engineer-diagnosis.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/ops/engineerDiagnosis.ts'
+      - 'engine/tests/engineer.diagnosis.test.ts'
+      - '.github/workflows/engineer-diagnosis.yml'
+permissions:
+  contents: read
+jobs:
+  diagnosis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install tsx engine/tests/engineer.diagnosis.test.ts
+      - run: npx --no-install tsc --noEmit
