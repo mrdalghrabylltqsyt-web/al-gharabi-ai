@@ -1,0 +1,57 @@
+name: One-time guarded final audit update
+on:
+  push:
+    branches: [fix/p0-agent-execution-intent-guard]
+permissions:
+  contents: write
+jobs:
+  update-audit:
+    if: github.repository == 'mrdalghrabylltqsyt-web/al-gharabi-ai'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Replace obsolete audit assertion without changing other checks
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('final-audit.mjs')
+          original = p.read_text()
+          lines = original.splitlines(keepends=True)
+          matches = [i for i, line in enumerate(lines) if "add('agent-ui-no-fake-success'," in line]
+          if len(matches) != 1:
+              raise SystemExit(f'Expected one agent-ui audit check; got {len(matches)}')
+          old = lines[matches[0]]
+          if 'agentUi.includes("res.task")' not in old:
+              raise SystemExit('Old audit assertion changed; refusing migration')
+          check = '''add('agent-ui-no-fake-success',
+            agentUi.includes('classifyAgentResponse(res)') &&
+            agentUi.includes("response.kind === 'task'") &&
+            agentUi.includes('setReadOnly(response)') &&
+            (() => {
+              const source = (await import('node:fs')).readFileSync('src/components/agent/agentResponse.ts', 'utf8');
+              return source.includes('response.success !== true') &&
+                source.includes('response.toolsExecutedForReport === 0') &&
+                source.includes("kind: 'task'") &&
+                source.includes("throw new Error('استجابة غير معروفة");
+            })(),
+            'الواجهة تتحقق من استجابة الخادم وتفصل القراءة عن التنفيذ');\n'''
+          # No await inside non-async callback: use synchronous fs import at module scope via createRequire-free top-level import.
+          check = check.replace("(await import('node:fs')).readFileSync", "globalThis.__auditReadFileSync")
+          # Install read function immediately before check, without altering other checks.
+          check = "const { readFileSync: __auditReadFileSync } = await import('node:fs');\nglobalThis.__auditReadFileSync = __auditReadFileSync;\n" + check
+          lines[matches[0]] = check
+          p.write_text(''.join(lines))
+          PY
+          node --check final-audit.mjs
+          npm ci
+          npm run final-audit
+      - name: Commit updated audit and remove temporary workflow
+        run: |
+          rm .github/workflows/one-time-final-audit-fix.yml
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add final-audit.mjs .github/workflows/one-time-final-audit-fix.yml
+          git commit -m 'fix(audit): verify classified server responses instead of res.task literal'
+          git push
