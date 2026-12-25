@@ -17,6 +17,7 @@
  */
 import crypto from 'node:crypto';
 import { redactSecretsFromText } from '../runtime/errorSafety';
+import { centerVerdictPlan, type CenterVerdict } from './centerProbe';
 
 export type DefectKind = 'code' | 'client' | 'provider' | 'config' | 'performance';
 export type DefectSeverity = 'critical' | 'warning';
@@ -302,6 +303,30 @@ export function classifyFailure(ev: FailureEvent): Diagnosis | null {
       title: verdict === 'down' ? `${target === 'public' ? 'الموقع العام' : 'خادم Render'} لا يُفتح من الإنترنت` : tls ? `شهادة ${host} ${verdict === 'tls_expired' ? 'منتهية' : 'قاربت الانتهاء'}` : `ترويسات الحماية لا تصل عبر ${host}`,
       diagnosis: String(detail).slice(0, 200),
       fix: 'المهندس يعيد الفحص الخارجي ويقارن العنوانين (Netlify/Render) فيحدد مكان العطل؛ ما يبقى معطّلاً بعد ذلك يُصعَّد لمالكه بالإجراء الدقيق.',
+    };
+  }
+  // 4أ-ب) مركز الاستعادة المستقل: عطله لا يظهر في سجلات هذا الخادم — يُرصد بفحص خارجي.
+  //  كان فشل تفويض Drive في المركز صامتاً أسبوعاً حتى فتحه المالك؛ الآن يصير عطلاً هنا.
+  gm = /^\[center-probe\]\s+outcome=failed\s+verdict=(\w+)\s+host=(\S*)\s+detail=(.*)$/i.exec(text);
+  if (gm) {
+    const verdict = gm[1] as CenterVerdict;
+    const plan = centerVerdictPlan(verdict);
+    let detail = gm[3]; try { detail = JSON.parse(detail); } catch { /* */ }
+    return {
+      kind: plan.kind, severity: plan.severity, owner: plan.owner, key: `center:${verdict}`,
+      title: plan.title,
+      diagnosis: String(detail).slice(0, 200),
+      fix: verdict === 'drive_client_changed'
+        ? 'وحّد DRIVE_OAUTH_CLIENT_ID وDRIVE_OAUTH_CLIENT_SECRET بين خدمة التطبيق الرئيسي وخدمة المركز (نفس العميل حرفياً) ثم أعد الربط مرة واحدة — لا تُبقِ مزيجاً بين عميلين.'
+        : verdict === 'drive_auth_missing' || verdict === 'unverified'
+          ? 'أعد ربط Google Drive من التطبيق الرئيسي: صفّ التحكّم نفسه يقرأه المركز، فتعود قراءة النقاط وتُسجَّل بصمة العميل فيصير الحكم قاطعاً.'
+          : verdict === 'drive_not_configured'
+            ? 'اضبط DRIVE_OAUTH_CLIENT_ID وDRIVE_OAUTH_CLIENT_SECRET في بيئة خدمة المركز (نفس عميل التطبيق) ثم أعد نشرها.'
+            : verdict === 'alert_channel_missing'
+              ? 'أضف TELEGRAM_BOT_TOKEN وOWNER_TELEGRAM_CHAT_ID إلى بيئة خدمة المركز كي ينبّهك بنفسه عند أي عطل.'
+              : verdict === 'down' || verdict === 'unhealthy' || verdict === 'wrong_service'
+                ? 'افتح لوحة Render لخدمة المركز: نشر فاشل/خدمة موقوفة/ذاكرة. والمهندس يعيد الفحص ويغلق العطل بتقرير متى عاد المركز يعلن ok:true.'
+                : 'لا إجراء على المركز: الرصد محجوب من Cloudflare، والمركز نفسه يعلن صحته وينبّه المالك.',
     };
   }
   // 4ب) فشل OAuth بعد العودة من المزوّد.
@@ -673,6 +698,8 @@ export type RepairPlan =
   | { action: 'verify_guard'; guard: string }
   /** الموقع/الشهادة من الخارج: إعادة الفحص الخارجي. */
   | { action: 'verify_edge'; target: string }
+  /** مركز الاستعادة المستقل: إعادة فحص صحته من الخارج وإغلاق العطل متى عاد يعلن ok:true. */
+  | { action: 'verify_center'; target: string }
   /** إذن قياس ناقص: التحقق هل النطاق مطلوب أصلاً في الإعداد، وهل مُنح بعد إعادة الربط. */
   | { action: 'verify_scope_setup'; platform: string; scope: string }
   /** النسخ الاحتياطي كان بطيئاً: المهندس يقيس أول نسخة بعد آخر ظهور ويغلقه إن صارت تحت الحد. */
@@ -701,6 +728,8 @@ export function repairPlanFor(g: Pick<DefectGroup, 'kind' | 'owner' | 'rule' | '
   // إذن قياس تيك توك: المهندس يتحقق بنفسه (مطلوب في الإعداد؟ مُنح؟) ولا يحيل للمالك ما ليس عطلاً.
   if (rule.startsWith('guard:') && rule !== 'guard:session_secret') return { action: 'verify_guard', guard: rule.slice('guard:'.length) };
   if (rule.startsWith('edge:')) return { action: 'verify_edge', target: rule.split(':')[1] || 'public' };
+  // عطل المركز: أعطال الخدمة يعيد المهندس فحصها ويغلقها بتقرير؛ ما بيد المالك يُصعَّد بالإجراء الدقيق.
+  if (rule.startsWith('center:')) return g.owner === 'engineer' ? { action: 'verify_center', target: rule.slice('center:'.length) } : { action: 'owner', instructions: g.fix };
   if (rule === 'metrics-perm:tiktok') return { action: 'verify_scope_setup', platform: 'tiktok', scope: 'video.list' };
   if (rule.startsWith('http:') && g.kind === 'provider') return getPath ? { action: 'replay_route', method: 'GET', path: getPath } : { action: 'verify_server', path: null };
   if (rule.startsWith('refresh:')) {

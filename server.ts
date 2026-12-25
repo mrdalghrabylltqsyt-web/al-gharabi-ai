@@ -763,6 +763,7 @@ import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScor
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
 import { edgeTargets, judgeEdge, edgeRound, edgeFailureLine, edgeRemedy, EDGE_POLICY, hostOf, type EdgeRound, type EdgeHttpResult, type EdgeTlsResult } from "./engine/ops/edgeProbe";
+import { centerProbeUrl, probeCenterHealth, centerProbeFailureLine, CENTER_PROBE_POLICY, type CenterProbeResult } from "./engine/ops/centerProbe";
 import { judgePlans, judgeStorage, bytesGrowthPerDay, PLAN_LABELS, type PlanQuota, type StorageSizeReport } from "./engine/ops/resourceWatch";
 import { judgePace, pacedAllows, paceAllowedPercent, catchUpInMs, type PacePeriod } from "./engine/ops/quotaPacing";
 import { PeriodicFlushScheduler, FLUSH_INTERVAL_MS as PERIODIC_FLUSH_INTERVAL_MS } from "./engine/ops/periodicFlush";
@@ -16576,6 +16577,16 @@ function defectRepairPlaybook(fp: string): EngineerPlan | null {
       } }],
       verify: () => last,
     };
+    case "verify_center": return {
+      // عطل المركز لا يُصلح من هنا (خدمة منفصلة): المهندس يعيد فحصه ويغلق العطل بتقرير متى عاد يعلن ok:true.
+      steps: [{ label: `إعادة فحص صحة مركز الاستعادة (${plan.target})`, timeoutMs: 90000, run: async () => {
+        const r = await runCenterRound({ manual: true });
+        if (!r) return keep({ ok: true, detail: "الرصد موقوف (DR_CENTER_PROBE=off أو عنوان غير صالح) — لا عطل قائم من هنا" });
+        const good = r.verdict === "ok";
+        return keep({ ok: good, detail: good ? r.detail : `${r.detail} — ${r.action}` });
+      } }],
+      verify: () => last,
+    };
     case "verify_backup_speed": return {
       steps: [{ label: "قياس زمن أول نسخة احتياطية بعد آخر ظهور للبطء", run: async () => {
         const v = backupSpeedVerdict({ state: drControl.driveAutoBackup, defectLastAt: g.lastAt, ok: (r) => isSuccessfulBackupResult(r as any) });
@@ -17271,6 +17282,9 @@ const GUARDIAN_POLICY = Object.freeze({ canaryMs: 30 * 60000, firstCanaryMs: 600
 let guardRound: GuardRound | null = null;
 let edgeLast: EdgeRound | null = null;
 let edgeRunning = false;
+let centerLast: CenterProbeResult | null = null;
+let centerRunning = false;
+let centerSkippedIdle = 0;
 let edgeSkippedIdle = 0;
 let storageSizeLast: (StorageSizeReport & { growthPerDay: number | null }) | null = null;
 let dbSamples: Array<{ t: number; v: number }> = [];
@@ -17398,6 +17412,28 @@ async function runEdgeRound(opts: { manual?: boolean } = {}): Promise<EdgeRound 
   } finally { edgeRunning = false; }
 }
 
+/**
+ * فحص مركز الاستعادة المستقل: عطله لا يظهر في سجلات هذا الخادم إطلاقاً (خدمة منفصلة).
+ * كان فشل تفويض Drive فيه صامتاً حتى يفتحه المالك — الآن يصير عطلاً في السجل نفسه.
+ * لا يوقظ المركز بلا زوار حقيقيين (حصص مجانية)، وحجب Cloudflare يُعلن تحذيراً لا عطلاً.
+ */
+async function runCenterRound(opts: { manual?: boolean } = {}): Promise<CenterProbeResult | null> {
+  if (centerRunning) return centerLast;
+  const url = centerProbeUrl(process.env);
+  if (!url) return (centerLast = null);
+  // بلا DR_CENTER_URL صريح: لا نداء شبكة خارج التشغيل الإنتاجي (اختبارات/تطوير لا تلمس الإنترنت).
+  if (!String(process.env.DR_CENTER_URL || "").trim() && process.env.NODE_ENV !== "production") return centerLast;
+  if (!opts.manual && Date.now() - lastExternalTrafficAt > CENTER_PROBE_POLICY.selfWakeGuardMs) { centerSkippedIdle += 1; return centerLast; }
+  centerRunning = true;
+  try {
+    const r = await probeCenterHealth({ url });
+    centerLast = r;
+    const line = centerProbeFailureLine(r);
+    if (line) console.warn(line);
+    return r;
+  } finally { centerRunning = false; }
+}
+
 /** حجم الخزن الحقيقي (قراءة فقط) — يُؤجَّل عند ضغط الخطة الحرج كي لا يوقظ القاعدة بلا داعٍ. */
 async function runStorageSize(opts: { manual?: boolean } = {}): Promise<void> {
   if (!storageReady || typeof storageAdapter.sizeReport !== "function") return;
@@ -17477,6 +17513,10 @@ function guardianView(full = true) {
     guards: guardRound ? { ...guardRound, catalog: GUARD_PROBES.length } : null,
     edge: edgeLast ? { ...edgeLast, results: edgeLast.results.map((r) => ({ ...r, remedy: r.verdict === "ok" ? null : edgeRemedy(r.verdict, r.id) })) } : null,
     edgeConfigured: edgeTargetList().map((t) => ({ id: t.id, label: t.label, host: hostOf(t.baseUrl) })),
+    // مركز الاستعادة المستقل: آخر حكم + عنوانه + كم مرة أُجّل الفحص (لا إيقاظ بلا زوار).
+    center: centerLast ? { ...centerLast, ageMin: Math.round((nowMs - Date.parse(centerLast.at)) / 60000) } : null,
+    centerConfigured: centerProbeUrl(process.env),
+    centerSkippedIdle,
     plans: { status: plans.status, verdicts: plans.verdicts },
     pacing: quotaPacingView(),
     selfCost: { edgeSkippedIdle, lastExternalTrafficAt: lastExternalTrafficAt ? new Date(lastExternalTrafficAt).toISOString() : null, storageSizePending, persistEveryHours: GUARDIAN_POLICY.persistMinMs / 3600000 },
@@ -17497,6 +17537,8 @@ function startGuardian(): void {
   every(() => runGuardRound(), GUARDIAN_POLICY.canaryMs);
   once(() => runEdgeRound().catch(() => undefined), GUARDIAN_POLICY.firstEdgeMs);
   every(() => runEdgeRound(), EDGE_POLICY.intervalMs);
+  once(() => runCenterRound().catch(() => undefined), GUARDIAN_POLICY.firstEdgeMs + 20000);
+  every(() => runCenterRound(), CENTER_PROBE_POLICY.intervalMs);
   once(() => runStorageSize().catch(() => undefined), GUARDIAN_POLICY.firstStorageMs);
   every(() => runStorageSize(), GUARDIAN_POLICY.storageMs);
   every(() => { persistGuardian(); if (storageSizePending) void runStorageSize().catch(() => undefined); try { maybeSecurityAlert(Date.now(), false); } catch { /* */ } }, 60000);
@@ -17591,7 +17633,7 @@ app.get("/api/owner/neon-budget", requireOwner, (_req, res) => {
 app.post("/api/engineer/guardian/run", requireOwner, async (req, res) => {
   const user = (req as any).user as ServerUser;
   runGuardRound();
-  await Promise.all([runEdgeRound({ manual: true }).catch(() => null), runStorageSize({ manual: true }).catch(() => undefined)]);
+  await Promise.all([runEdgeRound({ manual: true }).catch(() => null), runCenterRound({ manual: true }).catch(() => null), runStorageSize({ manual: true }).catch(() => undefined)]);
   audit(user.id, "engineer_guardian_run", "manual");
   res.json({ success: true, guardian: guardianView(true) });
 });

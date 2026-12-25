@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 245 مجموعة · `final-audit` = 2013 فحصاً.
+**الأعداد الحالية:** `npm test` = 247 مجموعة · `final-audit` = 2022 فحصاً.
 
 **ربط رمز Drive بعميل OAuth — سبب الرفض بدليل لا بتخمين (2026-12-25، `tools/dr/token-binding.mjs`):**
 `invalid_grant` كان يُشخَّص دائماً بـ«أعد الربط» بلا تمييز بين سببين مختلفين: تغيّر عميل OAuth بعد
@@ -53,6 +53,20 @@
 **عند إضافة مسار يكشف بنية/حساب Drive: أضفه في `RECOVERY_CENTER_DIAGNOSTIC_PATHS`.** الاختبار:
 `test:dr-recovery-center-structure` (62 فحصاً: بنية قديمة، جذر مُعاد تسميته، هوية من القاعدة، أكواد الأخطاء،
 سقف طلبات، قراءة فقط، استقلال بلا قاعدة) + فحوص `dr-structure-*`/`dr-points-*` في final-audit.
+
+**رصد مركز الاستعادة المستقل من المشرف + تنبيهه بنفسه (2026-12-25، Issue #206، `engine/ops/centerProbe.ts`):**
+عطل المركز خدمة منفصلة لا يظهر في سجلات هذا الخادم، وكان `backup.auth` يقيس وجود الرمز لا صلاحيته فيعلن «مفوّض»
+بينما Google يرفضه. الآن: (أ) `runCenterRound` في الحارس كل 30 د **وبزوار حقيقيين فقط** (لا يوقظ Render المجاني)
++ أول فحص بعد الإقلاع + «افحص الآن»؛ (ب) حكم واحد `ok|down|challenge_blocked|wrong_service|unhealthy|
+drive_client_changed|drive_auth_missing|drive_not_configured|alert_channel_missing|unverified` — **لا «سليم» بلا
+`ok:true` و`service` الصحيح**، وحجب Cloudflare تحذير لا عطل؛ (ج) سطر `[center-probe] outcome=failed` يُصنَّف عطلاً
+بمفتاح `center:<verdict>`: أعطال الخدمة بيد المهندس بخطة `verify_center` (إعادة فحص تُغلق العطل بتقرير)، وأعطال
+الإعداد/الربط بيد المالك بالإجراء الدقيق؛ (د) `tools/dr/centerAlerts.mjs` ينبّه المالك **من داخل المركز** ويعلن
+`alert_channel_not_configured` بدل ادّعاء تسليم؛ (هـ) `backup.auth` في الدورية يفشل عند `driveReauthNeeded` بدل
+«مفوّض» كاذب، و`backup.fresh` يُتخطّى. العنوان `DR_CENTER_URL` (افتراضياً نشر المركز المعروف) و`DR_CENTER_PROBE=off`
+يوقف الرصد صراحةً. الاختباران: `test:dr-oauth-binding` (55) و`test:dr-center-probe` (53) + 9 فحوص `center-probe-*`.
+**قاعدة:** كل فحص خارجي جديد يحتاج حكماً صريحاً، سطر سجل قابلاً للتصنيف، خطة تحقق تُغلق العطل، ودورية ≥15 د مع زوار
+حقيقيين. ولا يُعرض تاريخ تفويض أو بصمة في نقطة عامة — الحالة فقط.
 
 **الإقلاع الآمن عند تعذّر القاعدة (2026-12-20، `engine/storage/bootRecovery.ts`):** لم يعد تعذّر تحميل
 الحالة من Postgres يُسقط العملية. الخادم يقلع في **وضع صيانة آمن**: `/healthz`=200 مع `mode=maintenance`
@@ -306,7 +320,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2013 فحصاً)
+npm run final-audit    # node final-audit.mjs (2022 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
