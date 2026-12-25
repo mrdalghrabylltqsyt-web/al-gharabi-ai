@@ -96,6 +96,12 @@ export interface SnapshotValidationOptions {
    * نُقلع بحالة فارغة فوق تاريخ المشروع. أول إقلاع مشروع (بلا حالة) يبقى مسموحاً.
    */
   requireExisting?: boolean;
+  /**
+   * هل توجد مفاتيح حالة أخرى (control/usage/watcher…) في نفس القاعدة؟ إن وُجدت
+   * ومفتاح الحالة غائب فالقاعدة ليست جديدة: مفتاح الحالة حُذف/ضاع، أو الرابط
+   * يشير إلى قاعدة أخرى. الإقلاع بحالة فارغة هنا يطمس تاريخ المشروع عند أول كتابة.
+   */
+  otherStatePresent?: boolean;
 }
 
 export interface SnapshotValidation {
@@ -112,6 +118,7 @@ export interface SnapshotValidation {
 export function validateStateSnapshotForBoot(snapshot: unknown, options: SnapshotValidationOptions = {}): SnapshotValidation {
   if (snapshot === null || snapshot === undefined) {
     if (options.requireExisting) return { ok: false, reason: "state_missing", detail: "مفتاح الحالة غير موجود في القاعدة بعد عودتها — لا نُقلع بحالة فارغة." };
+    if (options.otherStatePresent) return { ok: false, reason: "state_missing_partial", detail: "مفاتيح حالة أخرى موجودة لكن مفتاح الحالة غائب — القاعدة ليست جديدة؛ لا نُقلع بحالة فارغة ولا نكتب فوق تاريخ قائم." };
     return { ok: true, present: false };
   }
   if (typeof snapshot !== "object" || Array.isArray(snapshot)) {

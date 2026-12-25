@@ -20115,7 +20115,16 @@ async function loadPostgresState(options: { requireExisting: boolean }): Promise
   const startedAtMs = Date.now();
   try {
       const snapshot = await storageAdapter.read<any>(STORAGE_KEY_STATE);
-      const validation = validateStateSnapshotForBoot(snapshot, { requireExisting: options.requireExisting });
+      // قاعدة «جديدة» تعني بلا أي مفتاح حالة إطلاقاً. إن غاب مفتاح الحالة ووُجد
+      // control/usage/watcher فالقاعدة ليست جديدة (حذف/رابط خاطئ) — لا إقلاع فارغ.
+      let otherStatePresent = false;
+      if (snapshot === null || snapshot === undefined) {
+        for (const probeKey of [STORAGE_KEY_CONTROL, STORAGE_KEY_USAGE, WATCHER_STATE_KEY, META_POLLING_STATE_KEY, TELEGRAM_POLLING_STATE_KEY]) {
+          const value = await storageAdapter.read<any>(probeKey);
+          if (value !== null && value !== undefined) { otherStatePresent = true; break; }
+        }
+      }
+      const validation = validateStateSnapshotForBoot(snapshot, { requireExisting: options.requireExisting, otherStatePresent });
       if (!validation.ok) return { ok: false, failure: snapshotValidationFailure(validation, startedAtMs) };
       if (snapshot) applyStateSnapshot(snapshot);
       const usage = await storageAdapter.read<any>(STORAGE_KEY_USAGE);
