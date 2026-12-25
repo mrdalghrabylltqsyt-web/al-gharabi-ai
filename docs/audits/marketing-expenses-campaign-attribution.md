@@ -74,6 +74,9 @@ amount=true => 1 | "1e9" => 1000000000 | MAX_SAFE_INTEGER+2 => مقبول (غي�
 
 ## 5) النتائج
 
+> أرقام الأسطر أدناه على الخط الأساسي `b14f24a` (قبل الإصلاح). بعد تنفيذ §7 تغيّرت المواضع؛
+> والمرجع الدائم هو أسماء الدوال/الرموز المذكورة لا رقم السطر.
+
 ### F-01 · حرج · قيد مالي يُعلن «سُجّل» ثم يضيع
 
 - **الدليل:** `server.ts:17559` و`17573` (`void persistCommercialLeads()`)، `server.ts:10561-10587`
@@ -203,22 +206,28 @@ amount=true => 1 | "1e9" => 1000000000 | MAX_SAFE_INTEGER+2 => مقبول (غي�
 - `campaignLink` على المنشورات (‏25504): الرابط الدائم الوحيد حملة↔منشور، وهو أساس أي إسناد `verified` مستقبلي.
 - التحقق من الصلاحيات: كل مسارات المال مالك-فقط، وأُثبت 401/403 فعلياً (لا تغيير مطلوب).
 
-## 7) خطة الإصلاح المقترحة (بانتظار التفويض — لا شيء نُفّذ)
+## 7) حالة الإصلاح (نُفِّذ بتفويض المالك — 2026-12-25)
 
-| الأولوية | العمل | معيار القبول |
+كل ما يلي منفَّذ في الشيفرة ومثبَت باختبارات تنفيذ لا بقراءة. القرارات الملزمة: **دينار عراقي صحيح فقط** ·
+**إسناد بثلاث حالات** (`verified`/`owner_asserted`/`unattributed`) · **لا إعلان نجاح قبل حفظ دائم**.
+
+| البند | الإصلاح | الدليل |
 |---|---|---|
-| P0 | عقد حفظ صارم للقيود المالية (F-01) | اختبار: خادم بمجلد غير قابل للكتابة ⇒ 503 بلا ادعاء تسجيل؛ وبعد إعادة التشغيل لا يظهر القيد الفاشل وتظهر الناجحة فقط |
-| P1 | توحيد تطبيع المبلغ (F-05) | تقرير شهري وبند ربح يعطيان نفس `contractedSales` لكل حالات الحدود (كسر، boolean، غير آمن، سالب، صفر) |
-| P1 | `campaignId` + `campaignAttribution` في البيع (F-02) | إسناد `verified` مستحيل بلا سلسلة دليل؛ اختبار يرفض الاشتقاق من المنتج |
-| P1 | `campaignId` في المصروف (F-03) | تكلفة حملة = مجموع مصروفاتها المسجّلة فقط، و`null` عند غيابها |
-| P1 | cohort في التقرير وإزالة قسمة الواجهة (F-04) | الرقم المعروض مصدره الخادم وموسوم «مسجّل بأدلة، لا سببية» |
-| P2 | قائمة منصات + تحقق lead + منع ازدواج + idempotency (F-06/07/08) | اختبارات HTTP: `Facbook`⇒`unknown`، lead مفقود⇒400، نقرتان⇒قيد واحد |
-| P2 | فضاء حملة واحد + توثيق (F-09) | مسودة غير محفوظة لا تُعلن قابلة للإسناد |
-| P3 | تسميات، سقف معلن، مسار عرض/تصحيح، `PROBE_ROUTES` (F-10/11/12) | فحوص final-audit و`test:feature-search` تبقى خضراء |
+| F-01 | `withCommercialLedgerLock` + `persistCommercialLedgerStrict` في `server.ts`: الحفظ **قبل** تعديل الذاكرة، وفشله ⇒ 503 `PERSIST_FAILED` بلا تغيير رصيد | `test:commercial-ledger`: 503 عند مجلد غير قابل للكتابة، الرصيد ثابت، وبعد SIGKILL كل ما أُعلن موجود والفاشل غائب |
+| F-02 | `CommercialSaleRecord.campaignId/campaignAttribution/campaignEvidence` + `resolveCampaignAttribution` بسلسلة دليل المزوّد | `test:campaign-attribution` + `test:commercial-ledger`: البيع من تعليق `cm-1` ⇒ `verified` على `camp-1`، والدليل محفوظ على السجل |
+| F-03 | `ProfitExpense.campaignId` (إقرار مالك فقط) + `GET /api/ai/marketing-campaigns/:id/finance` | `buildCampaignFinance`: المتحقق منفصل، المصروف المسجّل فقط، ولا ربح عند غياب التكلفة |
+| F-04 | `cohort` يُحسب على الخادم في التقرير الشهري، والواجهة تعرضه بدل قسمة المجاميع | `test:commercial-ledger`: `leads=3/convertedLeads=3/attributedSales=4` من `leadId`؛ `CommercialMonthlyReport.tsx` بلا قسمة |
+| F-05 | `engine/commercial/money.ts` قاعدة واحدة للبيع والمصروف والمرتجع والتقارير؛ الكسر/المنطقي/غير الآمن مرفوض | `test:commercial-money` (22 فحصاً) + `test:commercial-ledger`: `2,250,000` في التقرير = `contractedSales` في الربح، والصفقة الكسرية القديمة مستبعدة ومُعلنة |
+| F-06 | `normalizeSalePlatform` ضد قائمة المنصات الحقيقية؛ المجهول ⇒ `unknown` + تحذير | `Facbook` ⇒ `sourcePlatform=unknown`، ولا صف `facbook` في التقرير |
+| F-07 | `leadId` غير الموجود ⇒ 400 `LEAD_NOT_FOUND`؛ بيع ثانٍ لنفس الـlead ⇒ 409 `SALE_ALREADY_RECORDED` إلا بـ`confirmRepeatSale` مُدقَّق | `test:commercial-ledger` |
+| F-08 | `requestId` (200 `replayed`) + نافذة تكرار دقيقتين ⇒ 409 + سقف مرتجع ⇒ 409 `RETURN_EXCEEDS_SALE` | `test:commercial-ledger` (تكرار المصروف/المرتجع/البيع) |
+| F-09 | مسودة `/api/campaigns/draft` تُعلن `persisted:false` و`attributable:false` بسبب صريح | مسار الحملات القابل للإسناد واحد: `workspace.marketingCampaigns` |
+| F-10 | `inputs` صارت `expensesInMonth`/`returnsInMonth`/`returnsAllTime`/`voidedExpensesInMonth`/`productsSoldWithCost` | `test:commercial-ledger` قسم 8 |
+| F-11 | `limits` معلنة في القائمة والتقرير (max/stored/reached) + تحذير واجهة | `statement.limits.expenses.max === 2000` |
+| F-12 | `GET /api/owner/profit/expenses` + `POST .../:id/void` (قيد عكسي، لا حذف) + `ProfitLedgerPanel` + المسارات الثلاثة في `PROBE_ROUTES` | `test:commercial-ledger` قسم 7 و9 (61 فحصاً)، و`test:engineer-proactive` (111 فحصاً) |
 
-**قرارات مطلوبة من المالك قبل P1:** (1) المبالغ بالدينار الصحيح فقط أم تُقبل الكسور في البيع؟
-(2) هل يُقبل `owner_asserted` كإسناد معلن منفصل عن `verified`؟ (3) عند فشل حفظ قيد مالي: 503 مع بقاء القيد
-معلَّماً `unsaved` أم 503 مع تراجعه؟
+قيود صريحة باقية: `verified` لا يعمل إلا لعميل جاء من **تعليق** على منشور حملة (رسالة خاصة بلا منشور ⇒
+`owner_asserted` أو `unattributed`)؛ وإلغاء **المرتجع** غير مدعوم كقيد عكسي بعد (الإلغاء للمصروف).
 
 ## 8) ما لا تثبته هذه المراجعة
 

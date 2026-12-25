@@ -1,0 +1,195 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { AlertTriangle, Loader2, Plus, RefreshCw, Wallet } from 'lucide-react';
+import { apiService } from '../../services/api';
+
+/**
+ * مصروفات التسويق + بند الربح (للمالك): المصروف يُحفظ قبل الرد، والتكلفة تُنسب
+ * لحملة بإقرار المالك فقط، والإلغاء قيد عكسي موثّق بلا حذف.
+ */
+function monthOptions(n = 6): string[] {
+  const out: string[] = [];
+  const d = new Date();
+  for (let i = 0; i < n; i += 1) {
+    const x = new Date(d.getFullYear(), d.getMonth() - i, 1);
+    out.push(`${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, '0')}`);
+  }
+  return out;
+}
+
+export function ProfitLedgerPanel() {
+  const months = monthOptions();
+  const [month, setMonth] = useState(months[0]);
+  const [list, setList] = useState<any>(null);
+  const [statement, setStatement] = useState<any>(null);
+  const [campaigns, setCampaigns] = useState<Array<{ id: string; name: string }>>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const [amount, setAmount] = useState('');
+  const [noteText, setNoteText] = useState('');
+  const [campaignId, setCampaignId] = useState('');
+  const [voidingId, setVoidingId] = useState<string | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+
+  const load = useCallback(async () => {
+    setBusy(true); setError(null);
+    try {
+      const [expenses, stmt] = await Promise.all([
+        apiService.listProfitExpenses(month),
+        apiService.getProfitStatement(month),
+      ]);
+      setList(expenses);
+      setStatement(stmt?.statement || null);
+    } catch (e: any) {
+      setError(e?.message || 'تعذر تحميل المصروفات والربح');
+    } finally {
+      setBusy(false);
+    }
+  }, [month]);
+
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    let alive = true;
+    apiService.listMarketingCampaigns(50)
+      .then((rows) => { if (alive) setCampaigns((rows || []).map((r) => ({ id: r.id, name: r.name }))); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
+
+  const submit = async () => {
+    const value = Number(amount);
+    if (!Number.isSafeInteger(value) || value <= 0) { setError('المبلغ بالدينار العراقي الصحيح فقط (بلا كسور).'); return; }
+    if (!noteText.trim()) { setError('بيان المصروف مطلوب.'); return; }
+    setBusy(true); setError(null); setNote(null);
+    try {
+      const res = await apiService.recordProfitExpense({
+        month, amount: value, note: noteText.trim(), campaignId: campaignId || null,
+        requestId: `${month}-${value}-${Date.now()}`,
+      });
+      const attribution = res?.attribution?.campaignAttribution;
+      setNote(`حُفظ المصروف: ${value.toLocaleString('ar-IQ')} د.ع • ${attribution === 'owner_asserted' ? 'منسوب للحملة بإقرارك' : 'غير منسوب'}`);
+      setAmount(''); setNoteText(''); setCampaignId('');
+      await load();
+    } catch (e: any) {
+      setError(e?.message || 'تعذر تسجيل المصروف');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const submitVoid = async (id: string) => {
+    const reason = voidReason.trim();
+    if (reason.length < 3) { setError('سبب الإلغاء مطلوب (3 أحرف على الأقل).'); return; }
+    setBusy(true); setError(null);
+    try {
+      await apiService.voidProfitExpense(id, reason);
+      setVoidingId(null); setVoidReason('');
+      setNote('أُلغي المصروف بقيد عكسي موثّق — لم يُحذف، واستُبعد من حساب الشهر.');
+      await load();
+    } catch (e: any) {
+      setError(e?.message || 'تعذر إلغاء المصروف');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const rows: any[] = Array.isArray(list?.expenses) ? list.expenses : [];
+  const totals = statement?.totals || null;
+  const missing: any[] = Array.isArray(statement?.missingInputs) ? statement.missingInputs : [];
+  const limits = statement?.limits || null;
+  const campaignName = (id: string | null | undefined) => (id ? campaigns.find((c) => c.id === id)?.name || id : '—');
+  const fmt = (n: unknown) => Number(n || 0).toLocaleString('ar-IQ');
+  const reached = Boolean(limits?.expenses?.reached);
+
+  return (
+    <section className="glass rounded-2xl p-5 space-y-3" dir="rtl" aria-label="مصروفات التسويق والربح">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <h3 className="font-semibold text-slate-100 flex items-center gap-2"><Wallet className="w-4 h-4 text-amber-300" /> مصروفات التسويق والربح</h3>
+        <div className="flex items-center gap-2">
+          <select value={month} onChange={(e) => setMonth(e.target.value)} className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white" aria-label="الشهر">
+            {months.map((m) => <option key={m} value={m}>{m}</option>)}
+          </select>
+          <button type="button" onClick={() => void load()} disabled={busy} className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-xs text-white flex items-center gap-1">
+            <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} /> تحديث
+          </button>
+        </div>
+      </div>
+
+      {error && <p className="text-xs text-rose-300">{error}</p>}
+      {note && <p className="text-xs text-emerald-300">{note}</p>}
+
+      <div className="flex flex-wrap gap-2 items-center">
+        <input
+          type="number" inputMode="numeric" min={1} step={1} value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          placeholder="مبلغ المصروف (د.ع)"
+          className="w-40 text-xs rounded-xl bg-slate-950 border border-slate-700 text-slate-100 p-2"
+        />
+        <input
+          type="text" value={noteText} onChange={(e) => setNoteText(e.target.value)}
+          placeholder="البيان (مثال: إعلان فيسبوك)"
+          className="w-56 text-xs rounded-xl bg-slate-950 border border-slate-700 text-slate-100 p-2"
+        />
+        <select
+          value={campaignId} onChange={(e) => setCampaignId(e.target.value)} aria-label="الحملة (اختياري)"
+          className="w-52 text-xs rounded-xl bg-slate-950 border border-slate-700 text-slate-100 p-2"
+        >
+          <option value="">بدون حملة (غير منسوب)</option>
+          {campaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <button
+          type="button" disabled={busy || !amount || !noteText.trim()} onClick={() => void submit()}
+          className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold disabled:opacity-50 flex items-center gap-1"
+        >
+          {busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />} تسجيل مصروف
+        </button>
+      </div>
+
+      <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3">
+        <p className="text-[11px] font-bold text-slate-200">
+          الربح: {statement?.status === 'verified' ? `صافي ${fmt(totals?.netProfit)} د.ع` : 'غير متاح (مدخلات ناقصة)'}
+        </p>
+        <p className="text-[10px] text-slate-500">
+          مسجّل: {fmt(totals?.expenses)} د.ع • ملغى: {fmt(totals?.voidedExpenses)} • ناقص: {missing.length} • {statement?.note || 'لا ربح بلا بيانات'}
+        </p>
+        {reached && (
+          <p className="text-[10px] text-amber-300 flex items-center gap-1 mt-1">
+            <AlertTriangle className="w-3 h-3" /> بلغت سقف المصروفات ({fmt(limits?.expenses?.stored)}/{fmt(limits?.expenses?.max)}) — يُسقَط الأقدم عند الكتابة.
+          </p>
+        )}
+      </div>
+
+      {rows.length === 0 ? (
+        <p className="text-xs text-slate-500 text-center py-3">{busy ? 'جارٍ التحميل…' : 'لا مصروفات مسجّلة لهذا الشهر — غيابها لا يعني صفر إنفاق.'}</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead><tr className="text-slate-400"><th className="text-right p-2">المبلغ</th><th className="text-right p-2">البيان</th><th className="p-2">الحملة</th><th className="p-2">الحالة</th><th className="p-2">إجراء</th></tr></thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id} className="border-t border-slate-800 text-slate-200">
+                  <td className="p-2">{fmt(row.amount)}</td>
+                  <td className="p-2">{row.note}</td>
+                  <td className="p-2 text-center text-slate-400">{campaignName(row.campaignId)}</td>
+                  <td className="p-2 text-center">{row.voidedAt ? <span className="text-rose-300">ملغى: {row.voidReason}</span> : <span className="text-emerald-300">مسجّل</span>}</td>
+                  <td className="p-2 text-center">
+                    {row.voidedAt ? '—' : voidingId === row.id ? (
+                      <span className="flex items-center gap-1 justify-center">
+                        <input value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="سبب الإلغاء" className="w-28 text-[10px] rounded-lg bg-slate-950 border border-slate-700 text-slate-100 p-1" />
+                        <button type="button" onClick={() => void submitVoid(row.id)} className="text-[10px] text-rose-300">تأكيد</button>
+                        <button type="button" onClick={() => { setVoidingId(null); setVoidReason(''); }} className="text-[10px] text-slate-400">إلغاء</button>
+                      </span>
+                    ) : (
+                      <button type="button" onClick={() => setVoidingId(row.id)} className="text-[10px] text-rose-300">إلغاء بقيد عكسي</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p className="text-[10px] text-slate-500">المصروف يُحفظ قبل الرد؛ إن فشل الحفظ لا يُسجَّل شيء. الإلغاء لا يحذف: يبقى الأثر ويُستبعد من الشهر.</p>
+    </section>
+  );
+}

@@ -1,6 +1,6 @@
 /**
  * مُولَّد آلياً بواسطة scripts/build-search-index.mjs — لا تعدّله يدوياً.
- * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (271 عنصراً).
+ * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (272 عنصراً).
  */
 export interface GeneratedSearchEntry { title: string; tab: string; kind: 'panel' | 'tab'; file: string }
 export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
@@ -411,6 +411,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "tab": "commercial_inbox",
   "kind": "panel",
   "file": "src/components/agent/CommercialInbox.tsx"
+ },
+ {
+  "title": "مصروفات التسويق والربح",
+  "tab": "commercial_inbox",
+  "kind": "panel",
+  "file": "src/components/agent/ProfitLedgerPanel.tsx"
  },
  {
   "title": "مفتاح الإيقاف الطارئ — العقل التجاري",

@@ -1937,10 +1937,56 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
     return data;
   },
   /** B8: تسجيل بيع حقيقي مرتبط بالمحادثة/الـlead (زر «تم البيع») — للمالك/المدير. */
-  async recordCommercialSale(input: { leadId?: string; productId?: string; productName?: string; amount: number; platform?: string; customerName?: string }): Promise<any> {
+  async recordCommercialSale(input: {
+    leadId?: string; productId?: string; productName?: string; amount: number; platform?: string;
+    customerName?: string; campaignId?: string | null; requestId?: string; confirmRepeatSale?: boolean;
+  }): Promise<any> {
     const res = await fetch('/api/commercial/sales', { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(input) });
     const data = await res.json();
     if (!res.ok || !data.success) throw new Error(data.error || 'تعذر تسجيل البيع');
+    return data;
+  },
+
+  /** قائمة الربح الشهرية (للمالك): ربح لا يُعلن إلا بكل المدخلات المسجّلة. */
+  async getProfitStatement(month?: string): Promise<any> {
+    const q = month ? `?month=${encodeURIComponent(month)}` : '';
+    const res = await fetch(`/api/owner/profit/statement${q}`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جلب قائمة الربح');
+    return data;
+  },
+
+  /** مصروفات التسويق المسجّلة (للمالك) — قراءة صريحة المصدر لحساب الربح. */
+  async listProfitExpenses(month?: string): Promise<any> {
+    const q = month ? `?month=${encodeURIComponent(month)}` : '';
+    const res = await fetch(`/api/owner/profit/expenses${q}`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جلب المصروفات');
+    return data;
+  },
+
+  /** تسجيل مصروف تسويق (دينار صحيح) مع حملة اختيارية — يُحفظ قبل الرد. */
+  async recordProfitExpense(input: { month: string; amount: number; note: string; campaignId?: string | null; requestId?: string }): Promise<any> {
+    const res = await fetch('/api/owner/profit/expenses', { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(input) });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر تسجيل المصروف');
+    return data;
+  },
+
+  /** إلغاء مصروف بقيد عكسي موثّق (لا حذف). */
+  async voidProfitExpense(id: string, reason: string): Promise<any> {
+    const res = await fetch(`/api/owner/profit/expenses/${encodeURIComponent(id)}/void`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ reason }) });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر إلغاء المصروف');
+    return data;
+  },
+
+  /** مالية حملة واحدة: متحقق/إقرار مالك منفصلان والمصروف المسجّل فقط. */
+  async getCampaignFinance(campaignId: string, month?: string): Promise<any> {
+    const q = month ? `?month=${encodeURIComponent(month)}` : '';
+    const res = await fetch(`/api/ai/marketing-campaigns/${encodeURIComponent(campaignId)}/finance${q}`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جلب مالية الحملة');
     return data;
   },
   /** B8: التقرير الشهري الحتمي (استفسارات/مبيعات لكل منصة). */

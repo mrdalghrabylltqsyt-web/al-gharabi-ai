@@ -11,6 +11,8 @@
  *     فلا تغيير في مخطط قاعدة البيانات. (قرار المالك: أي جدول جديد يتوقف لموافقته.)
  *   - **حتمي بالكامل**: بلا شبكة، بلا أسرار، بلا ساعة حقيقية (الزمن يُمرَّر).
  */
+import { isValidIqdAmount } from './money';
+import type { AttributionEvidence, CampaignAttribution } from './campaignAttribution';
 
 export interface CommercialSaleRecord {
   id: string;
@@ -22,8 +24,15 @@ export interface CommercialSaleRecord {
   customerName: string | null;
   productId: string | null;
   productName: string;
-  /** مبلغ البيع (د.ع) — من إدخال المالك، لا يُخترع. */
+  /** مبلغ البيع (د.ع صحيح) — من إدخال المالك، لا يُخترع. */
   amount: number;
+  /** الحملة المنسوبة + نوع الإسناد (متحقق/إقرار مالك/غير منسوب) — اختيارية لسجلات قديمة. */
+  campaignId?: string | null;
+  campaignAttribution?: CampaignAttribution;
+  /** سلسلة الدليل المحفوظة وقت التسجيل (تثبت `verified` ولو تغيّر المنشور لاحقاً). */
+  campaignEvidence?: AttributionEvidence | null;
+  /** مفتاح منع تكرار الطلب نفسه (اختياري من العميل). */
+  requestId?: string | null;
   /** مُنشئ السجل (معرّف المستخدم) + طابعه الزمني. */
   recordedBy: string;
   recordedAt: string;
@@ -50,13 +59,25 @@ export function buildCommercialSaleRecord(input: {
   productId?: unknown;
   productName?: unknown;
   amount: unknown;
+  campaignId?: unknown;
+  campaignAttribution?: unknown;
+  campaignEvidence?: AttributionEvidence | null;
+  requestId?: unknown;
   recordedBy: string;
   recordedAt: string;
 }): CommercialSaleRecord | null {
+  // الدينار الصحيح فقط: الكسر/المنطقي/العدد غير الآمن لا يصبح بيعة.
+  if (!isValidIqdAmount(input.amount)) return null;
   const amount = Number(input.amount);
   const productName = String(input.productName == null ? '' : input.productName).trim().slice(0, 200);
-  if (!Number.isFinite(amount) || amount <= 0) return null;
   if (!productName) return null;
+  const campaignId = input.campaignId == null || String(input.campaignId).trim() === '' ? null : String(input.campaignId).trim();
+  const attribution = input.campaignAttribution === 'verified' || input.campaignAttribution === 'owner_asserted'
+    ? input.campaignAttribution
+    : (campaignId ? 'owner_asserted' : 'unattributed');
+  // لا `verified` بلا سلسلة دليل محفوظة، ولا حملة بلا إسناد.
+  const evidence = attribution === 'verified' && input.campaignEvidence ? input.campaignEvidence : null;
+  const finalAttribution: CampaignAttribution = attribution === 'verified' && !evidence ? (campaignId ? 'owner_asserted' : 'unattributed') : attribution;
   return {
     id: String(input.id),
     sourcePlatform: normalizeSourcePlatform(input.sourcePlatform),
@@ -66,6 +87,10 @@ export function buildCommercialSaleRecord(input: {
     productId: input.productId == null || String(input.productId).trim() === '' ? null : String(input.productId).trim(),
     productName,
     amount,
+    campaignId: finalAttribution === 'unattributed' ? null : campaignId,
+    campaignAttribution: finalAttribution,
+    campaignEvidence: evidence,
+    requestId: input.requestId == null || String(input.requestId).trim() === '' ? null : String(input.requestId).trim().slice(0, 100),
     recordedBy: String(input.recordedBy),
     recordedAt: String(input.recordedAt),
   };
@@ -77,9 +102,22 @@ export function normalizeCommercialSaleRecord(raw: unknown): CommercialSaleRecor
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== 'string' || !r.id) return null;
   const amount = Number(r.amount);
+  // توافق خلفي: السجل القديم يبقى كما هو؛ تصفية المبلغ غير الصالح تحدث في التقارير.
   if (!Number.isFinite(amount) || amount <= 0) return null;
   const productName = String(r.productName || '').trim();
   if (!productName) return null;
+  const campaignId = typeof r.campaignId === 'string' && r.campaignId.trim() ? r.campaignId.trim() : null;
+  const rawAttribution = r.campaignAttribution;
+  const evidence = r.campaignEvidence && typeof r.campaignEvidence === 'object'
+    ? (r.campaignEvidence as AttributionEvidence)
+    : null;
+  const campaignAttribution: CampaignAttribution = evidence && campaignId
+    ? 'verified'
+    : rawAttribution === 'owner_asserted' && campaignId
+      ? 'owner_asserted'
+      : campaignId && rawAttribution === 'verified'
+        ? 'owner_asserted'
+        : 'unattributed';
   return {
     id: r.id,
     sourcePlatform: normalizeSourcePlatform(r.sourcePlatform),
@@ -89,6 +127,10 @@ export function normalizeCommercialSaleRecord(raw: unknown): CommercialSaleRecor
     productId: typeof r.productId === 'string' && r.productId ? r.productId : null,
     productName,
     amount,
+    campaignId: campaignAttribution === 'unattributed' ? null : campaignId,
+    campaignAttribution,
+    campaignEvidence: campaignAttribution === 'verified' ? evidence : null,
+    requestId: typeof r.requestId === 'string' && r.requestId ? r.requestId : null,
     recordedBy: typeof r.recordedBy === 'string' ? r.recordedBy : 'unknown',
     recordedAt: typeof r.recordedAt === 'string' ? r.recordedAt : '',
   };
@@ -116,6 +158,26 @@ export interface MonthlyCommercialReport {
   month: string;
   rows: MonthlyPlatformRow[];
   totals: { inquiries: number; sales: number; salesValue: number };
+  /** صفقات مستبعدة من المجاميع لأن مبلغها غير صالح (كسر/غير آمن) — تعلن ولا تُخفى. */
+  excluded: { invalidAmountSales: number };
+  noteAr: string;
+}
+
+export interface AttributedSplit { sales: number; value: number }
+
+/** مجاميع الإسناد الثلاثة لشهر محدد — منفصلة ولا تُجمع في رقم واحد. */
+export function summarizeSaleAttribution(sales: readonly CommercialSaleRecord[], monthKey: string): {
+  verified: AttributedSplit; ownerAsserted: AttributedSplit; unattributed: AttributedSplit;
+} {
+  const out = { verified: { sales: 0, value: 0 }, ownerAsserted: { sales: 0, value: 0 }, unattributed: { sales: 0, value: 0 } };
+  for (const sale of sales || []) {
+    if (!sale || monthKeyOf(sale.recordedAt) !== monthKey || !isValidIqdAmount(sale.amount)) continue;
+    const bucket = sale.campaignAttribution === 'verified' ? out.verified
+      : sale.campaignAttribution === 'owner_asserted' ? out.ownerAsserted : out.unattributed;
+    bucket.sales += 1;
+    bucket.value += Number(sale.amount);
+  }
+  return out;
 }
 
 /**
@@ -140,13 +202,24 @@ export function buildMonthlyCommercialReport(input: {
     if (monthKeyOf(lead?.createdAt) !== input.monthKey) continue;
     ensure(normalizeSourcePlatform(lead?.platform)).inquiries += 1;
   }
+  let invalidAmountSales = 0;
   for (const sale of input.sales || []) {
     if (monthKeyOf(sale.recordedAt) !== input.monthKey) continue;
+    // نفس قاعدة بند الربح: المبلغ غير الصالح لا يدخل أي مجموع، ويُعلن مستبعداً.
+    if (!isValidIqdAmount(sale.amount)) { invalidAmountSales += 1; continue; }
     const row = ensure(sale.sourcePlatform);
     row.sales += 1;
     row.salesValue += sale.amount;
   }
   const list = Array.from(rows.values()).sort((a, b) => (b.sales - a.sales) || (b.inquiries - a.inquiries) || a.platform.localeCompare(b.platform));
   const totals = list.reduce((acc, r) => ({ inquiries: acc.inquiries + r.inquiries, sales: acc.sales + r.sales, salesValue: acc.salesValue + r.salesValue }), { inquiries: 0, sales: 0, salesValue: 0 });
-  return { month: input.monthKey, rows: list, totals };
+  return {
+    month: input.monthKey,
+    rows: list,
+    totals,
+    excluded: { invalidAmountSales },
+    noteAr: invalidAmountSales > 0
+      ? `${invalidAmountSales} صفقة مستبعدة لأن مبلغها غير صالح (الدينار الصحيح فقط).`
+      : 'المجاميع من السجلات الحقيقية فقط، والمبالغ بالدينار الصحيح.',
+  };
 }

@@ -56,6 +56,9 @@ export const PROBE_ROUTES: readonly ProbeRoute[] = Object.freeze([
   { path: '/api/engineer/readiness', label: 'جاهزية ما بعد النشر وتصعيدات المالك', screen: 'غرفة المهندس' },
   { path: '/api/engineer/repair-cycles', label: 'دورات الإصلاح والتصعيدات', screen: 'غرفة المهندس' },
   { path: '/api/engineer/platform-status', label: 'حالة المنصات بدليل', screen: 'مركز ربط المنصات' },
+  { path: '/api/commercial/monthly-report', label: 'التقرير الشهري والإسناد والـcohort', screen: 'صندوق الزبائن' },
+  { path: '/api/owner/profit/statement', label: 'قائمة الربح الشهرية', screen: 'صندوق الزبائن' },
+  { path: '/api/owner/profit/expenses', label: 'مصروفات التسويق المسجّلة', screen: 'صندوق الزبائن' },
 ]);
 
 export const PROACTIVE_POLICY = Object.freeze({

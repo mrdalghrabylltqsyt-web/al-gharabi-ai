@@ -9,6 +9,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiService } from '../../services/api';
 import { CommercialMonthlyReport } from './CommercialMonthlyReport';
+import { ProfitLedgerPanel } from './ProfitLedgerPanel';
 import { ReadyRepliesPanel } from './ReadyRepliesPanel';
 import { useApp } from '../../context/AppContext';
 import {
@@ -249,11 +250,14 @@ export function CommercialInbox() {
   // PR-S5: تشخيص قراءة-فقط لاسم الكاتب (from).
   const [diagBusy, setDiagBusy] = useState(false);
   const [diagResult, setDiagResult] = useState<any>(null);
-  // B8: نموذج «تم البيع» (ربط البيع بالمحادثة/الـlead).
+  // B8: نموذج «تم البيع» (ربط البيع بالمحادثة/الـlead + حملة اختيارية).
   const [saleBusy, setSaleBusy] = useState(false);
   const [saleAmount, setSaleAmount] = useState('');
   const [saleProductName, setSaleProductName] = useState('');
   const [saleNote, setSaleNote] = useState<string | null>(null);
+  const [saleCampaignId, setSaleCampaignId] = useState('');
+  const [saleRepeat, setSaleRepeat] = useState(false);
+  const [saleCampaigns, setSaleCampaigns] = useState<Array<{ id: string; name: string }>>([]);
 
   const load = useCallback(async () => {
     try {
@@ -267,6 +271,14 @@ export function CommercialInbox() {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+  // الحملات القابلة للإسناد فقط (المحفوظة في workspace) — تُعرض لاختيار المالك.
+  useEffect(() => {
+    let alive = true;
+    apiService.listMarketingCampaigns(50)
+      .then((rows) => { if (alive) setSaleCampaigns((rows || []).map((r) => ({ id: r.id, name: r.name }))); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, []);
 
   const openLead = async (id: string) => {
     try {
@@ -328,11 +340,20 @@ export function CommercialInbox() {
   const recordSale = async (leadId: string, productName?: string | null, productId?: string | null) => {
     const amount = Number(saleAmount);
     const name = (saleProductName || productName || '').trim();
+    if (!Number.isSafeInteger(amount) || amount <= 0) { setError('المبلغ بالدينار العراقي الصحيح فقط (بلا كسور).'); return; }
     setSaleBusy(true); setSaleNote(null); setError(null);
     try {
-      const res = await apiService.recordCommercialSale({ leadId, amount, productName: name, productId: productId || undefined });
-      setSaleNote(`سُجّل البيع: ${Number(res?.sale?.amount || amount).toLocaleString('ar-IQ')} د.ع — ${res?.sale?.sourcePlatform || ''}`);
-      setSaleAmount(''); setSaleProductName('');
+      const res = await apiService.recordCommercialSale({
+        leadId, amount, productName: name, productId: productId || undefined,
+        campaignId: saleCampaignId || null, confirmRepeatSale: saleRepeat || undefined,
+      });
+      const attribution = res?.attribution?.campaignAttribution;
+      const attributionAr = attribution === 'verified' ? 'متحقق بسلسلة دليل'
+        : attribution === 'owner_asserted' ? 'منسوب بإقرارك' : 'غير منسوب';
+      const campaignName = res?.attribution?.campaignName ? ` — ${res.attribution.campaignName}` : '';
+      const warning = Array.isArray(res?.warnings) && res.warnings.length ? ` • ${res.warnings.join(' ')}` : '';
+      setSaleNote(`سُجّل البيع بعد حفظه: ${Number(res?.sale?.amount || amount).toLocaleString('ar-IQ')} د.ع — ${res?.sale?.sourcePlatform || ''} • الإسناد: ${attributionAr}${campaignName}${warning}`);
+      setSaleAmount(''); setSaleProductName(''); setSaleCampaignId(''); setSaleRepeat(false);
       await load();
       await openLead(leadId);
     } catch (e: any) {
@@ -645,16 +666,29 @@ export function CommercialInbox() {
                 placeholder={selectedLead.proposal?.productName || 'اسم المنتج'}
                 className="w-48 text-xs rounded-xl bg-slate-950 border border-slate-700 text-slate-100 p-2"
               />
+              <select
+                value={saleCampaignId}
+                onChange={(e) => setSaleCampaignId(e.target.value)}
+                aria-label="الحملة (اختياري)"
+                className="w-52 text-xs rounded-xl bg-slate-950 border border-slate-700 text-slate-100 p-2"
+              >
+                <option value="">بدون حملة (غير منسوب)</option>
+                {saleCampaigns.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+              <label className="flex items-center gap-1 text-[10px] text-slate-400">
+                <input type="checkbox" checked={saleRepeat} onChange={(e) => setSaleRepeat(e.target.checked)} />
+                صفقة جديدة مؤكدة لهذا الزبون
+              </label>
               <button
                 type="button"
-                disabled={saleBusy || !saleAmount || Number(saleAmount) <= 0}
+                disabled={saleBusy || !saleAmount || !Number.isSafeInteger(Number(saleAmount)) || Number(saleAmount) <= 0}
                 onClick={() => void recordSale(selectedLead.lead.id, selectedLead.proposal?.productName, selectedLead.proposal?.productId)}
                 className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold disabled:opacity-50 flex items-center gap-1"
               >
                 {saleBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Package className="w-3.5 h-3.5" />} تم البيع
               </button>
             </div>
-            <div className="text-[10px] text-slate-500 mt-1">المنصة المصدر: {selectedLead.lead.platform} • يُسجَّل مرتبطاً بهذا الزبون. لا تعديل مخزون ولا عقد تلقائي.</div>
+            <div className="text-[10px] text-slate-500 mt-1">المنصة المصدر: {selectedLead.lead.platform} • المبلغ بالدينار الصحيح فقط • الحملة اختيارية وتُعلن حالتها (متحقق/إقرارك/غير منسوب). لا تعديل مخزون ولا عقد تلقائي.</div>
             {saleNote ? <div className="text-[11px] text-emerald-300 mt-1">{saleNote}</div> : null}
           </div>
 
@@ -692,6 +726,7 @@ export function CommercialInbox() {
         </section>
       ) : null}
       <CommercialMonthlyReport />
+      <ProfitLedgerPanel />
     </div>
   );
 }
