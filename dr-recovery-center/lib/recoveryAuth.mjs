@@ -102,6 +102,11 @@ function clearFailedAuthAttempts(key) {
  * أي مسار آخر (صحة/واجهة/تفويض المالك) يبقى عاماً أو محكوماً بمنطقه الخاص.
  */
 export const RECOVERY_CENTER_PROTECTED_PATHS = ['/api/points', '/api/verify', '/api/restore'];
+/**
+ * مسارات تشخيص إضافية تكشف بنية Drive والحساب (مقنّعاً) — محميّة بنفس مفتاح
+ * المالك. مفصولة عن القائمة أعلاه كي يبقى عقد المسارات الأساسية مقروءاً وثابتاً.
+ */
+export const RECOVERY_CENTER_DIAGNOSTIC_PATHS = ['/api/drive/diagnostics'];
 
 function sha256Hex(value) {
   return crypto.createHash('sha256').update(String(value), 'utf8').digest('hex');
@@ -132,7 +137,7 @@ export function inspectRecoveryOwnerAuth(env = process.env) {
     allowUnauthenticated,
     allowUnauthenticatedRequested: flagRaw,
     hosted,
-    protectedPaths: [...RECOVERY_CENTER_PROTECTED_PATHS],
+    protectedPaths: [...RECOVERY_CENTER_PROTECTED_PATHS, ...RECOVERY_CENTER_DIAGNOSTIC_PATHS],
   };
 }
 
@@ -193,7 +198,8 @@ export function checkRecoveryOwnerAuth(req, env = process.env) {
 
 /** يُعلن ما إذا كان مسار معيّن محمياً (مصدر واحد للحقيقة في الخادم والاختبار). */
 export function isProtectedRecoveryPath(pathname) {
-  return RECOVERY_CENTER_PROTECTED_PATHS.includes(String(pathname));
+  const p = String(pathname);
+  return RECOVERY_CENTER_PROTECTED_PATHS.includes(p) || RECOVERY_CENTER_DIAGNOSTIC_PATHS.includes(p);
 }
 
 /** كتلة حالة عامة (بلا سرّ) تُعرض في /api/health لتوضيح أن الحماية فعّالة. */

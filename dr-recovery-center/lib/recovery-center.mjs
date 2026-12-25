@@ -43,12 +43,14 @@ import {
   buildRecoveryClient,
   buildRecoveryStore,
   inspectRecoveryReadiness,
+  inspectRecoveryStructure,
   listRecoveryPoints,
   inspectTargetEnvironment,
   runStandaloneRestore,
   openKeyVault,
   verifyRecoveryPoint,
 } from './standalone-recovery.mjs';
+import { loadStoredFolderIdentity } from './token-source.mjs';
 import { injectPwaIntoHtml, servePwaAsset } from './recoveryPwa.mjs';
 import { refuseProductionDatabaseTarget } from './cloud-lib.mjs';
 import {
@@ -67,7 +69,7 @@ const PORT = Number.parseInt(process.env.PORT || process.env.RECOVERY_CENTER_POR
  * بين «إصلاح منشور» و«خدمة ما زالت تخدم نسخة قديمة» — وهو بالضبط ما أخفى سابقاً
  * أن مركز الاستعادة لم يستلم إصلاح قراءة رمز التجديد من قاعدة الحالة.
  */
-export const RECOVERY_CENTER_BUILD = 'points-timeout-1';
+export const RECOVERY_CENTER_BUILD = 'points-structure-2';
 
 /** الحالات الصادقة للاستعادة (تُعرض للمالك كما هي؛ لا ادّعاء نجاح غير مُثبت). */
 export const RECOVERY_HONEST_STATES = [
@@ -150,12 +152,79 @@ async function readBody(req) {
 
 /** يبني عميلاً/مخزناً قراءة فقط من بيئة الخدمة (قابل للحقن في الاختبار). */
 async function makeStore(env, clientFactory, tokenOptions) {
-  const client = await buildRecoveryClient(env, { clientFactory, ...(tokenOptions || {}) });
-  if (!client) return { store: null, code: 'drive_not_configured' };
-  if (client.ok === false) return { store: null, code: client.code || 'no_refresh_token' };
-  let storedIdentity = null;
-  try { if (env.DR_FOLDER_IDENTITY) storedIdentity = JSON.parse(env.DR_FOLDER_IDENTITY); } catch { /* تجاهل */ }
-  return { store: buildRecoveryStore(client, { storedIdentity, readOnlyStructure: true }), code: null };
+  const opts = tokenOptions || {};
+  // هوية مجلدات Drive: بيئة الخدمة، ثم **صف التحكّم** (نفس صف رمز التجديد) — لا
+  // نعتمد على البحث بالاسم وحده لأنه هشّ تحت drive.file وعند إعادة تسمية المجلد.
+  const identityInfo = await loadStoredFolderIdentity(
+    env,
+    clientFactory && opts.controlValue === undefined ? { ...opts, loadFromDatabase: false } : opts,
+  );
+  const client = await buildRecoveryClient(env, {
+    clientFactory,
+    ...opts,
+    ...(identityInfo.controlValue ? { controlValue: identityInfo.controlValue } : {}),
+  });
+  if (!client) return { store: null, code: 'drive_not_configured', identitySource: identityInfo.source, identityCode: identityInfo.code || null };
+  if (client.ok === false) return { store: null, code: client.code || 'no_refresh_token', identitySource: identityInfo.source, identityCode: identityInfo.code || null };
+  const store = buildRecoveryStore(client, { storedIdentity: identityInfo.identity, readOnlyStructure: true });
+  return { store, code: null, identitySource: identityInfo.source, identityCode: identityInfo.code || null };
+}
+
+/** عدد النقاط التي تُتحقق بصماتها فعلياً في كل جلب (الباقي تحقق حضور سريع). */
+export function resolveFullVerifyLimit(env = process.env) {
+  const n = Number(env && env.RECOVERY_CENTER_FULL_VERIFY_LIMIT);
+  if (!Number.isFinite(n) || n < 0) return 3;
+  return Math.floor(n);
+}
+
+/** مهلة التحقق داخل الطلب: أقل من مهلة الرد بخمس ثوانٍ فلا نقطع استجابةً طبيعية. */
+export function resolvePointsDeadlineMs(env = process.env) {
+  return Math.max(2000, resolvePointsTimeoutMs(env) - 5000);
+}
+
+/**
+ * حكم تشخيصي واحد غير سرّي يحوّل غموض `no_structure` إلى سبب وإجراء دقيق.
+ * ترتيب الفحص مقصود: الرفض/انتهاء التفويض أولاً، ثم بنية المجلدات، ثم المحتوى.
+ */
+export function recoveryDiagnosticsVerdict(input = {}) {
+  const code = input.code || null;
+  const structure = input.structure || null;
+  const history = input.history || null;
+  const missing = structure?.missingSubdirs || [];
+  const base = { code, verdict: 'unknown', nextAction: 'review', message: 'راجع التفاصيل.' };
+  const byCode = {
+    drive_not_configured: { verdict: 'misconfigured', nextAction: 'configure_env', message: 'اعتماد OAuth لـDrive غير مضبوط في بيئة الخدمة (DRIVE_OAUTH_CLIENT_ID/SECRET).' },
+    no_refresh_token: { verdict: 'misconfigured', nextAction: 'configure_env', message: 'لا رمز تجديد متاح: اضبط DR_STATE_DATABASE_URL (الرمز المشفّر في صف التحكّم) أو DRIVE_OAUTH_REFRESH_TOKEN في بيئة الخدمة.' },
+    state_db_not_configured: { verdict: 'misconfigured', nextAction: 'configure_env', message: 'DR_STATE_DATABASE_URL غير مضبوط: لا يمكن قراءة رمز التجديد المشفّر.' },
+    state_db_error: { verdict: 'dependent_service_down', nextAction: 'check_state_database', message: 'تعذّر قراءة صف الحالة من قاعدة Neon (شبكة/اتصال). أعد المحاولة أو اضبط رمزاً في بيئة الخدمة.' },
+    refresh_token_not_found: { verdict: 'misconfigured', nextAction: 'reauthorize_drive', message: 'صف التحكّم لا يحمل driveRefreshToken: أعد ربط Drive من التطبيق الرئيسي.' },
+    refresh_token_undecryptable: { verdict: 'misconfigured', nextAction: 'align_token_key', message: 'الرمز المشفّر لا يُفكّ بمفتاح DRIVE_TOKEN_ENCRYPTION_KEY الحالي: يجب أن يكون نفس مفتاح التطبيق الرئيسي.' },
+    drive_reauth_required: { verdict: 'authorization_expired', nextAction: 'reauthorize_drive', message: 'تفويض Google Drive منتهٍ أو مرفوض (invalid_grant): أعد الربط من التطبيق الرئيسي، ثم لا حاجة لتغيير أي شيء هنا.' },
+    unauthorized: { verdict: 'authorization_expired', nextAction: 'reauthorize_drive', message: 'Drive رفض الرمز (401): أعد الربط من التطبيق الرئيسي.' },
+    forbidden: { verdict: 'permission_denied', nextAction: 'check_scope_and_identity', message: 'Drive رفض الصلاحية (403): تأكد أن التفويض من نوع drive.file وأن المجلد أُنشئ بنفس عميل OAuth.' },
+    drive_root_missing: { verdict: 'folder_not_visible', nextAction: 'set_folder_identity', message: 'لا مجلد DR مرئياً: اضبط DR_FOLDER_IDENTITY بمعرّفات المجلدات من إعدادات التطبيق (أو من /api/dr/health.dr.sourceCollection)، وتأكد أن عميل OAuth والحساب هما نفس عميل/حساب النسخ.' },
+    history_missing: { verdict: 'wrong_root', nextAction: 'set_folder_identity', message: 'وُجد جذر لكن بلا مجلد history: هذا ليس جذر نسخ الغرابي. اضبط DR_FOLDER_IDENTITY بالجذر الصحيح.' },
+    structure_unavailable: { verdict: 'unknown', nextAction: 'review', message: 'تعذّر حسم بنية Drive: راجع التفاصيل.' },
+    rate_limited: { verdict: 'transient', nextAction: 'retry_later', message: 'تجاوز حد طلبات Drive (429): أعد المحاولة بعد قليل.' },
+    server_error: { verdict: 'transient', nextAction: 'retry_later', message: 'عطل مؤقت لدى Drive (5xx): أعد المحاولة.' },
+    network_error: { verdict: 'network', nextAction: 'retry_later', message: 'تعذّر الوصول إلى Google Drive من الخدمة (شبكة): أعد المحاولة.' },
+    timeout: { verdict: 'slow', nextAction: 'retry_later', message: 'انتهت مهلة الاتصال بـ Drive: أعد المحاولة؛ إن تكرر فقلّل RECOVERY_CENTER_FULL_VERIFY_LIMIT.' },
+    manifest_invalid: { verdict: 'corrupt_point', nextAction: 'select_another_point', message: 'بيان نقطة استعادة غير صالح (JSON تالف): اختر نقطة أخرى أو أعد التحقق منها.' },
+    manifest_missing: { verdict: 'incomplete_point', nextAction: 'select_another_point', message: 'نقطة استعادة بلا بيان: ناقصة ولا تُستخدم.' },
+    no_points: { verdict: 'empty_history', nextAction: 'wait_for_backup', message: 'البنية سليمة لكن مجلد history بلا نقاط: لم تُنشأ نسخة بعد أو الاحتفاظ أزالها.' },
+  };
+  const verdict = byCode[code];
+  if (verdict) return { ...base, ...verdict, code };
+  if (history && history.present === true) {
+    return {
+      ...base, code: 'ok', verdict: 'ready', nextAction: 'none',
+      message: `البنية سليمة: الجذر "${structure?.rootName || '—'}" وُجد عبر ${structure?.rootSource || '—'}، و${history.count ?? 0} نقطة في history.`,
+    };
+  }
+  if (missing.length) {
+    return { ...base, verdict: 'structure_incomplete', nextAction: 'verify_backup', message: `بنية Drive ناقصة (${missing.join(', ')}): نفّذ نسخة احتياطية من التطبيق الرئيسي لتُستكمل.` };
+  }
+  return base;
 }
 
 /** يحلّل كتلة متغيّرات الهدف (KEY=VALUE أو JSON) — قيمها تُستخدم في الذاكرة فقط. */
@@ -234,8 +303,9 @@ function page() {
 </div>
 
 <div class="card">
-  <div class="row"><button id="load">🔄 تحديث الحالة ونقاط الاستعادة</button><span id="ready" class="muted"></span></div>
+  <div class="row"><button id="load">🔄 تحديث الحالة ونقاط الاستعادة</button><button id="diag" class="sec">🩺 تشخيص Drive</button><span id="ready" class="muted"></span></div>
   <div id="drivestate" class="muted" style="margin-top:8px"></div>
+  <div id="diagstate" class="muted" style="margin-top:6px"></div>
 </div>
 
 <div class="card"><h3>1) نقاط الاستعادة (من Google Drive)</h3><div id="points" class="muted">اضغط «تحديث» لعرض النقاط.</div></div>
@@ -313,16 +383,22 @@ async function load(){
     d=await j('/api/points',undefined,POINTS_FETCH_TIMEOUT_MS);
     if(!d.ok){
       // تمييز صريح للحالات: مهلة، تعذّر اتصال Drive، انتهاء جلسة، أو خطأ Drive حقيقي.
+      const dx=d.diagnostics||{};
+      const why=(dx.message?('<br><span class="muted">'+esc(dx.message)+'</span>'):'');
       if(d.code==='UNAUTHORIZED'){$('drivestate').innerHTML='<span class="bad">يتطلب مصادقة المالك — أدخل مفتاح المالك أعلاه واحفظه.</span>';}
-      else if(d.code==='TIMEOUT'||d.code==='client_timeout'){$('drivestate').innerHTML='<span class="bad">انتهت مهلة الاتصال بـ Google Drive — اضغط «تحديث» لإعادة المحاولة.</span>';}
+      else if(d.code==='TIMEOUT'||d.code==='client_timeout'){$('drivestate').innerHTML='<span class="bad">انتهت مهلة الاتصال بـ Google Drive — اضغط «تحديث» لإعادة المحاولة.</span>'+why;}
       else if(d.code==='network_error'||d.code==='bad_response'){$('drivestate').innerHTML='<span class="bad">تعذّر الاتصال بالخدمة — تحقّق من الشبكة ثم أعد المحاولة.</span>';}
-      else{$('drivestate').innerHTML='<span class="bad">تعذّر جلب نقاط الاستعادة من Google Drive ('+esc(d.reason||d.code||'—')+') — أعد المحاولة.</span>';}
+      else{$('drivestate').innerHTML='<span class="bad">تعذّر جلب نقاط الاستعادة من Google Drive ('+esc(d.reason||d.code||'—')+') — أعد المحاولة.</span>'+why;}
       $('out').textContent=JSON.stringify(d,null,2);return;
     }
     const r=d.readiness||{};
+    const st=d.structure||{};
+    const vf=d.verification||{};
     $('drivestate').innerHTML='Google Drive: <span class="ok">متاح</span> · عميل: '+esc(r.drive.clientIdFingerprint||'—')+
       ' · خزنة: '+(r.vaultKey.present?'<span class="ok">مضبوط</span>':'<span class="warn">يُدخل الآن</span>')+
-      ' · مفتاح الأسرار: '+esc(r.masterKey.state||'—');
+      ' · مفتاح الأسرار: '+esc(r.masterKey.state||'—')+
+      (st.rootSource?(' · جذر: '+esc(st.rootName||'—')+' ('+esc(st.rootSource)+')'):'')+
+      (vf.mode?(' · تحقق بصمي: '+esc(vf.hashVerified||0)+'، حضور: '+esc(vf.presenceVerified||0)):'');
     $('ready').textContent=(d.points||[]).length+' نقطة';
     $('points').innerHTML='';
     (d.points||[]).forEach(p=>{
@@ -336,7 +412,7 @@ async function load(){
         '<div><b>قاعدة البيانات:</b> '+(p.database.encrypted?'مشفّرة':'—')+'</div>'+
         '<div><b>الأسرار المشفّرة:</b> '+esc(p.secrets.count??'—')+'</div>'+
         '<div><b>خزنة المفاتيح:</b> —</div>'+
-        '<div><b>التحقق:</b> '+esc((p.verification.problems||[]).join(', ')||'سليم')+'</div>'+
+        '<div><b>التحقق:</b> '+esc((p.verification.problems||[]).join(', ')||'سليم')+(p.verification.mode==='presence'?' (حضور)':' (بصمات)')+'</div>'+
         '</div>';
       el.onclick=()=>{[...document.querySelectorAll('.pt')].forEach(x=>x.classList.remove('sel'));el.classList.add('sel');
         selected=p;verified=false;$('verdict').textContent='النقطة المختارة: '+p.id+' — اضغط «التحقق من النسخة».';updateBtns();};
@@ -349,6 +425,18 @@ async function load(){
   }
 }
 $('load').onclick=load;
+$('diag').onclick=async()=>{
+  $('diagstate').textContent='جارٍ التشخيص (قراءة فقط)...';
+  const d=await j('/api/drive/diagnostics',undefined,POINTS_FETCH_TIMEOUT_MS);
+  const dx=d.diagnostics||{};
+  const st=d.structure||null;
+  $('diagstate').innerHTML=(d.ok?'<span class="ok">سليم ✅</span>':'<span class="bad">يحتاج إجراء ⛔</span>')+
+    ' · '+esc(dx.verdict||d.code||'—')+' · الإجراء: '+esc(dx.nextAction||'—')+
+    (dx.message?('<br><span class="muted">'+esc(dx.message)+'</span>'):'')+
+    (st?('<br><span class="muted">جذر: '+esc(st.rootName||'—')+' ('+esc(st.rootSource||'—')+') · حاضرة: '+esc((st.presentSubdirs||[]).join(', '))+' · غائبة: '+esc((st.missingSubdirs||[]).join(', ')||'لا شيء')+'</span>'):'')+
+    (d.account&&d.account.emailMasked?('<br><span class="muted">الحساب: '+esc(d.account.emailMasked)+'</span>'):'');
+  $('out').textContent=JSON.stringify(d,null,2);
+};
 $('vaultKey').oninput=()=>{verified=false;updateBtns();};
 $('verify').onclick=async()=>{
   if(!selected)return;
@@ -411,7 +499,8 @@ export function createRecoveryCenterServer(options = {}) {
         }
       }
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        const readiness = await inspectRecoveryReadiness(env, tokenOptions || {});
+        // الهوية لا تُقرأ من القاعدة هنا: الصحة تبقى سريعة (ولا توقظ Neon بلا داعٍ).
+        const readiness = await inspectRecoveryReadiness(env, { ...(tokenOptions || {}), skipIdentity: true });
         return json(res, 200, {
           ok: true, service: 'gharabi-recovery-center', standalone: true,
           build: RECOVERY_CENTER_BUILD,
@@ -422,10 +511,12 @@ export function createRecoveryCenterServer(options = {}) {
             refreshTokenSource: readiness.drive.refreshTokenSource,
             refreshTokenCode: readiness.drive.refreshTokenCode,
             stateDatabaseConfigured: readiness.drive.stateDatabaseConfigured,
+            folderIdentityEnvPresent: Boolean(env.DR_FOLDER_IDENTITY),
           },
           vaultKeyInEnv: false, // المركز لا يحمل مفتاح الخزنة في بيئته إطلاقاً.
           ownerAuth: recoveryOwnerAuthStatus(env), // منطقي فقط — بلا أي قيمة سرّية.
           honestStates: RECOVERY_HONEST_STATES.map((s) => s.key),
+          diagnosticsRoute: '/api/drive/diagnostics', // للمالك: سبب دقيق لإصلاح أي فشل
           target: inspectTargetEnvironment(env, {}),
         });
       }
@@ -440,17 +531,41 @@ export function createRecoveryCenterServer(options = {}) {
         // بلا نهاية عند تعثّر الشبكة/Drive. عند التجاوز نُعلن السبب صراحةً ونجرّب لاحقاً.
         try {
           const result = await settleWithTimeoutLocal((async () => {
-            const readiness = await inspectRecoveryReadiness(env, tokenOptions || {});
-            if (!readiness.drive.configured) return { ok: false, reason: 'drive_not_configured', readiness };
-            const { store, code } = await makeStore(env, clientFactory, tokenOptions);
-            if (!store) return { ok: false, reason: code || 'drive_client_unavailable', readiness };
-            const listed = await listRecoveryPoints(store);
+            // skipIdentity: makeStore يقرأ الهوية (من القاعدة مرة واحدة) ويُعيدها.
+            const readiness = await inspectRecoveryReadiness(env, { ...(tokenOptions || {}), skipIdentity: true });
+            if (!readiness.drive.configured) {
+              return { ok: false, reason: 'drive_not_configured', points: [], readiness, diagnostics: recoveryDiagnosticsVerdict({ code: 'drive_not_configured' }) };
+            }
+            const built = await makeStore(env, clientFactory, tokenOptions);
+            if (!built.store) {
+              const reason = built.code || 'drive_client_unavailable';
+              return { ok: false, reason, points: [], readiness, diagnostics: recoveryDiagnosticsVerdict({ code: reason }) };
+            }
+            const listed = await listRecoveryPoints(built.store, {
+              mode: 'adaptive',
+              fullVerifyLimit: resolveFullVerifyLimit(env),
+              deadlineMs: resolvePointsDeadlineMs(env),
+            });
+            const structure = listed.structure ?? (built.store.structureSummary ? built.store.structureSummary() : null);
             // فشل قراءة Drive لا يُعاد كخطأ 500 ولا يُخفى: يُعلن الكود الصريح مع الجاهزية،
             // فيرى المالك السبب الحقيقي (لا رسالة عامة تبدو كعطل غير معروف).
             if (listed.ok !== true) {
-              return { ok: false, reason: listed.code || 'list_failed', points: [], readiness };
+              return {
+                ok: false,
+                reason: listed.code || 'list_failed',
+                message: listed.message ?? null,
+                points: [], readiness, structure,
+                diagnostics: recoveryDiagnosticsVerdict({ code: listed.code || 'list_failed', structure }),
+              };
             }
-            return { ok: true, points: listed.points || [], readiness };
+            const points = listed.points || [];
+            return {
+              ok: true, points, readiness, structure,
+              verification: listed.verification || null,
+              diagnostics: points.length
+                ? recoveryDiagnosticsVerdict({ code: 'ok', structure, history: { present: true, count: points.length } })
+                : recoveryDiagnosticsVerdict({ code: 'no_points', structure, history: { present: true, count: 0 } }),
+            };
           })(), resolvePointsTimeoutMs(env));
           return json(res, 200, result);
         } catch (e) {
@@ -461,6 +576,41 @@ export function createRecoveryCenterServer(options = {}) {
             reason: timedOut ? 'timeout' : 'points_unavailable',
             code: timedOut ? 'TIMEOUT' : 'POINTS_UNAVAILABLE',
             retryable: true,
+            diagnostics: recoveryDiagnosticsVerdict({ code: timedOut ? 'timeout' : 'points_unavailable' }),
+          });
+        }
+      }
+      // تشخيص Drive كامل للمالك (قراءة فقط): يثبت الحساب والجذر والمجلدات الحاضرة/الغائبة
+      // ويُسمّي السبب الواحد وإجرائه — بدل رمز غامض مثل no_structure.
+      if (req.method === 'GET' && url.pathname === '/api/drive/diagnostics') {
+        try {
+          const result = await settleWithTimeoutLocal((async () => {
+            const readiness = await inspectRecoveryReadiness(env, { ...(tokenOptions || {}), skipIdentity: true });
+            const built = await makeStore(env, clientFactory, tokenOptions);
+            if (!built.store) {
+              const reason = readiness.drive.configured ? (built.code || 'drive_client_unavailable') : 'drive_not_configured';
+              return { ok: false, code: reason, readiness, structure: null, history: { present: false, count: null }, diagnostics: recoveryDiagnosticsVerdict({ code: reason }) };
+            }
+            const inspected = await inspectRecoveryStructure(built.store, { includeAccount: true });
+            return {
+              ok: inspected.ok === true,
+              code: inspected.code || 'ok',
+              message: inspected.message ?? null,
+              readiness,
+              identity: { source: built.identitySource, code: built.identityCode },
+              structure: inspected.structure,
+              history: inspected.history,
+              account: inspected.account, // بريد مقنّع فقط
+              diagnostics: recoveryDiagnosticsVerdict({ code: inspected.code || 'ok', structure: inspected.structure, history: inspected.history }),
+            };
+          })(), resolvePointsTimeoutMs(env));
+          return json(res, 200, result);
+        } catch (e) {
+          const timedOut = String(e?.code || '') === 'timeout';
+          return json(res, timedOut ? 504 : 500, {
+            ok: false, code: timedOut ? 'TIMEOUT' : 'DIAGNOSTICS_UNAVAILABLE',
+            retryable: true,
+            diagnostics: recoveryDiagnosticsVerdict({ code: timedOut ? 'timeout' : 'structure_unavailable' }),
           });
         }
       }
@@ -468,10 +618,18 @@ export function createRecoveryCenterServer(options = {}) {
         const body = await readBody(req);
         const { store, code } = await makeStore(env, clientFactory, tokenOptions);
         if (!store) return json(res, 200, { ok: false, code: code || 'drive_client_unavailable' });
-        const listed = await listRecoveryPoints(store);
-        const point = (listed.points || []).find((p) => p.id === body.point);
+        // سرد البيان فقط (بلا تنزيل أي حزمة): التحقق البصمي يجري للنقطة المختارة وحدها.
+        const listed = await store.listRestorePoints();
+        if (listed.ok !== true) {
+          const reason = listed.code || 'list_failed';
+          return json(res, 200, {
+            ok: false, code: reason, message: listed.message ?? null,
+            structure: listed.structure ?? null,
+            diagnostics: recoveryDiagnosticsVerdict({ code: reason, structure: listed.structure }),
+          });
+        }
+        const point = (listed.data || []).find((p) => p.id === body.point);
         if (!point) return json(res, 404, { ok: false, code: 'RECOVERY_POINT_NOT_FOUND' });
-        // تحقق قراءة فقط: البيان + البصمات + الحزم، ثم محاولة فكّ الخزنة بالمفتاح المُدخَل.
         const v = await verifyRecoveryPoint(store, point);
         const envWithKey = body.vaultKey ? { ...env, DR_RECOVERY_VAULT_KEY: String(body.vaultKey) } : env;
         const vault = await openKeyVault(store, envWithKey);
@@ -500,8 +658,16 @@ export function createRecoveryCenterServer(options = {}) {
         if (body.confirm !== true) return json(res, 428, { ok: false, code: 'OWNER_CONFIRMATION_REQUIRED' });
         const { store, code } = await makeStore(env, clientFactory, tokenOptions);
         if (!store) return json(res, 200, { ok: false, code: code || 'drive_client_unavailable' });
-        const listed = await listRecoveryPoints(store);
-        const point = (listed.points || []).find((p) => p.id === body.point);
+        const listed = await store.listRestorePoints();
+        if (listed.ok !== true) {
+          const reason = listed.code || 'list_failed';
+          return json(res, 200, {
+            ok: false, code: reason, message: listed.message ?? null,
+            structure: listed.structure ?? null,
+            diagnostics: recoveryDiagnosticsVerdict({ code: reason, structure: listed.structure }),
+          });
+        }
+        const point = (listed.data || []).find((p) => p.id === body.point);
         if (!point) return json(res, 404, { ok: false, code: 'RECOVERY_POINT_NOT_FOUND' });
         const targetEnv = parseTargetEnv(body.targetEnv);
         const targetDb = targetEnv.DR_RECOVERY_TEST_DATABASE_URL || targetEnv.DATABASE_URL_TARGET || env.DR_RECOVERY_TEST_DATABASE_URL || null;

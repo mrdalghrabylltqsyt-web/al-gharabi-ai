@@ -56,6 +56,27 @@ function md5Hex(content) {
   return crypto.createHash('md5').update(Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8')).digest('hex');
 }
 
+/**
+ * تنفيذ متوازٍ محدود (بلا تبعية خارجية). يُستخدم لسرد بيانات النقاط بمتوازٍ
+ * معقول: 150+ نقطة بتسلسل تام تتجاوز مهلة الجلب، وبلا حدّ نستهلك حصة Drive.
+ */
+export async function mapLimit(items, limit, fn) {
+  const list = Array.from(items || []);
+  const out = new Array(list.length);
+  const max = Math.max(1, Math.min(Number.isFinite(limit) ? Math.floor(limit) : 6, list.length || 1));
+  let cursor = 0;
+  const worker = async () => {
+    for (;;) {
+      const i = cursor;
+      cursor += 1;
+      if (i >= list.length) return;
+      out[i] = await fn(list[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: max }, worker));
+  return out;
+}
+
 export class DriveStore {
   constructor({ client, folderName = DR_FOLDER_NAME, storedIdentity = null, readOnlyStructure = false }) {
     if (!client) throw new Error('DriveStore يحتاج DriveClient.');
@@ -87,6 +108,18 @@ export class DriveStore {
     if (!res.ok) return res;
     this.structure = res.data;
     return { ok: true, data: this.structure };
+  }
+
+  /** ملخص بنية غير سرّي للتشخيص: كيف وُجد الجذر وما المجلدات الحاضرة/الغائبة. */
+  structureSummary() {
+    if (!this.structure) return null;
+    return {
+      rootId: this.structure.rootId ?? null,
+      rootName: this.structure.rootName ?? null,
+      rootSource: this.structure.rootSource ?? null,
+      presentSubdirs: Object.keys(this.structure.subdirs || {}).sort(),
+      missingSubdirs: [...(this.structure.missing || [])].sort(),
+    };
   }
 
   /**
@@ -182,17 +215,37 @@ export class DriveStore {
   // ------------------------------------------------------------------
 
   async listRestorePoints() {
-    const historyId = await this.subdirId('history');
-    if (!historyId) return { ok: false, code: 'no_structure' };
-    const list = await this.listChildren(historyId);
-    if (!list.ok) return list;
-    const points = [];
-    for (const folder of list.data.filter((f) => f.mimeType === 'application/vnd.google-apps.folder')) {
-      const manifest = await this.readJsonChild(folder.id, RESTORE_MANIFEST_NAME);
-      points.push({ id: folder.name, folderId: folder.id, manifest: manifest.ok ? manifest.data : null });
+    const structure = await this.ensureStructure();
+    if (!structure.ok) return { ...structure, code: structure.code || 'structure_unavailable', structure: null };
+    const historyId = structure.data.subdirs?.history || null;
+    if (!historyId) {
+      return {
+        ok: false, code: 'history_missing',
+        message: 'وُجد جذر Drive لكن مجلد history غائب: هذا ليس جذر نسخ الغرابي أو بنيته ناقصة.',
+        structure: this.structureSummary(),
+      };
     }
+    const list = await this.listChildren(historyId);
+    if (!list.ok) return { ...list, structure: this.structureSummary() };
+    const folders = list.data.filter((f) => f.mimeType === 'application/vnd.google-apps.folder');
+    const points = await mapLimit(folders, 6, async (folder) => {
+      let manifest;
+      try {
+        manifest = await this.readJsonChild(folder.id, RESTORE_MANIFEST_NAME);
+      } catch (e) {
+        manifest = { ok: false, code: String(e?.code || 'manifest_unreadable') };
+      }
+      return {
+        id: folder.name,
+        folderId: folder.id,
+        manifest: manifest.ok ? manifest.data : null,
+        // الكود الصريح لكل نقطة: ok | manifest_missing | invalid_json | خطأ Drive.
+        manifestCode: manifest.ok ? (manifest.data ? 'ok' : 'manifest_missing') : (manifest.code || 'manifest_unreadable'),
+        modifiedTime: folder.modifiedTime ?? null,
+      };
+    });
     points.sort((a, b) => (a.id < b.id ? -1 : 1));
-    return { ok: true, data: points };
+    return { ok: true, data: points, structure: this.structureSummary() };
   }
 
   async getRestorePoint(id) {

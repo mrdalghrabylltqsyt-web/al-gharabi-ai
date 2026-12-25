@@ -281,11 +281,45 @@ export class DriveClient {
     return this.request({ url, method: 'GET' });
   }
 
-  async listChildren(parentId) {
+  /**
+   * يسرد كل الأبناء مع متابعة `nextPageToken`. بلا متابعة كانت أي نقطة/مجلد
+   * يتجاوز 1000 عنصر يظهر ناقصاً بصمت (سرد أول صفحة فقط).
+   */
+  async listChildren(parentId, options = {}) {
     const q = `'${parentId}' in parents and trashed = false`;
     const fields = 'files(id,name,mimeType,size,md5Checksum,parents,modifiedTime),nextPageToken';
     const url = `${this.apiBase}/drive/v3/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&pageSize=1000`;
-    return this.request({ url, method: 'GET' });
+    return this.listAllPages(url, options);
+  }
+
+  /** كل مجلدات التطبيق المرئية بهذا التفويض (بلا شرط أب ولا شرط اسم). */
+  async listAllFolders(options = {}) {
+    const q = "mimeType = 'application/vnd.google-apps.folder' and trashed = false";
+    const fields = 'files(id,name,parents,mimeType),nextPageToken';
+    const url = `${this.apiBase}/drive/v3/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&pageSize=1000`;
+    const res = await this.listAllPages(url, options);
+    if (!res.ok) return res;
+    return { ok: true, status: res.status, data: res.data.files };
+  }
+
+  /** متابعة صفحات سرد Drive بحدّ أقصى صريح (لا حلقة بلا نهاية). */
+  async listAllPages(url, options = {}) {
+    const maxPages = Number.isFinite(options.maxPages) ? Math.max(1, options.maxPages) : 20;
+    const files = [];
+    let pageToken = null;
+    let pages = 0;
+    let last = { status: 0, headers: {} };
+    do {
+      const pageUrl = pageToken ? `${url}&pageToken=${encodeURIComponent(pageToken)}` : url;
+      const res = await this.request({ url: pageUrl, method: 'GET' });
+      if (!res.ok) return res;
+      last = res;
+      const batch = Array.isArray(res.data?.files) ? res.data.files : [];
+      files.push(...batch);
+      pageToken = res.data?.nextPageToken || null;
+      pages += 1;
+    } while (pageToken && pages < maxPages);
+    return { ok: true, status: last.status, headers: last.headers || {}, data: { files, pages, nextPageToken: pageToken, truncated: Boolean(pageToken) } };
   }
 
   async findFolder(name, parentId) {
@@ -406,49 +440,99 @@ export class DriveClient {
   }
 
   /**
-   * يضمن وجود المجلد الجذري والمجلدات الفرعية الثلاثة، **متوافقاً مع `drive.file`**.
+   * يضمن وجود المجلد الجذري والمجلدات الفرعية، **متوافقاً مع `drive.file`**.
    *
    * القواعد الملزمة (منع 403):
    *  - لا نستخدم أبداً مرجع `root` (ليس ملفاً أنشأه التطبيق => مرفوض بـdrive.file).
    *  - الجذر يُنشأ **بلا أب** (Drive يضعه في My Drive) ما لم نكن نحفظ معرّفه.
-   *  - نعتمد أولاً على المعرّفات المحفوظة، ثم مجرد البحث بالاسم (بلا شرط أب)،
-   *    وأخيراً الإنشاء. الفشل يوقف بوضوح، ولا يُلمس أي عنصر غير مملوك للتطبيق.
+   *  - نعتمد أولاً على المعرّفات المحفوظة، ثم البحث بالاسم (بلا شرط أب)، ثم
+   *    **البحث بالتوقيع** (مجلد مرئي للتطبيق يحوي `history` أو `current`) فلا
+   *    يضيع الجذر إن أُعيدت تسميته، وأخيراً الإنشاء.
+   *  - في وضع القراءة (create:false) **لا يُعدّ غياب مجلد فرعي فشلاً**: يُعاد ما
+   *    وُجد مع قائمة `missing`، لأن سرد النقاط يحتاج `history` وحده. الفشل
+   *    الحقيقي (لا جذر مرئي) يُعلن `drive_root_missing` صراحةً.
    *
    * @param {{ rootId?: string, subdirs?: Record<string,string> } | null} [stored]
-   * @param {{ create?: boolean }} [options] create=false => بحث فقط بلا إنشاء (قراءة آمنة).
+   * @param {{ create?: boolean, discoverByName?: boolean }} [options]
    */
   async ensureStructure(stored = null, options = {}) {
     const create = options.create !== false;
+    const discoverByName = options.discoverByName !== false;
     let rootId = stored?.rootId || null;
-    if (rootId && !(await this.folderExists(rootId))) rootId = null;
-    if (!rootId) {
+    let rootName = null;
+    let rootSource = null;
+
+    if (rootId) {
+      const meta = await this.getFile(rootId);
+      if (meta.ok && meta.data?.id) { rootName = meta.data.name ?? null; rootSource = 'identity'; }
+      else rootId = null;
+    }
+    if (!rootId && discoverByName) {
       const found = await this.listFoldersByName(DR_FOLDER);
       if (!found.ok) return found;
-      if (found.data.length) rootId = found.data[0].id;
+      if (found.data.length) { rootId = found.data[0].id; rootName = found.data[0].name; rootSource = 'name_search'; }
     }
     if (!rootId) {
-      if (!create) return { ok: false, status: 0, code: 'no_structure', message: 'بنية Drive غير موجودة بعد.' };
+      // خيار أخير قبل الإنشاء: مجلد مرئي للتطبيق يحمل توقيع بنية DR (history/current).
+      const bySignature = await this.findStructureRootBySignature();
+      if (!bySignature.ok) return bySignature;
+      if (bySignature.data) { rootId = bySignature.data.rootId; rootName = bySignature.data.rootName; rootSource = 'signature'; }
+    }
+    if (!rootId) {
+      if (!create) {
+        return {
+          ok: false, status: 0, code: 'drive_root_missing',
+          message: `لا مجلد DR مرئياً لهذا التفويض (لا بالمعرّف المحفوظ ولا بالاسم "${DR_FOLDER}" ولا بالتوقيع).`,
+          diagnostics: { folderName: DR_FOLDER, identityProvided: Boolean(stored?.rootId), discovery: ['identity', 'name_search', 'signature'], scopeHint: 'drive.file' },
+        };
+      }
       const created = await this.createFolder(DR_FOLDER, null);
       if (!created.ok) return created;
       rootId = created.data?.id;
+      rootName = created.data?.name ?? DR_FOLDER;
+      rootSource = 'created';
     }
+
     const ids = {};
+    const missing = [];
     for (const sub of DR_SUBDIRS) {
       let id = stored?.subdirs?.[sub] || null;
-      if (id && !(await this.folderExists(id))) id = null;
+      if (id) {
+        const meta = await this.getFile(id);
+        if (!meta.ok || !meta.data?.id) id = null;
+      }
       if (!id) {
         const found = await this.findFolder(sub, rootId);
         if (!found.ok) return found;
         id = found.data?.id || null;
       }
       if (!id) {
-        if (!create) return { ok: false, status: 0, code: 'no_structure', message: 'بنية Drive غير مكتملة بعد.' };
+        if (!create) { missing.push(sub); continue; }
         const created = await this.createFolder(sub, rootId);
         if (!created.ok) return created;
         id = created.data?.id;
       }
       ids[sub] = id;
     }
-    return { ok: true, status: 200, data: { rootId, subdirs: ids } };
+    return { ok: true, status: 200, data: { rootId, rootName, rootSource, subdirs: ids, missing } };
+  }
+
+  /**
+   * يبحث عن جذر بنية DR بين المجلدات التي يراها التطبيق: المجلد الذي يحوي
+   * مجلداً فرعياً باسم `history` أو `current` هو الجذر — حتى لو تغيّر اسمه.
+   * محدود صراحةً (≤25 مجلداً) كي لا يستهلك حصة بلا داعٍ.
+   */
+  async findStructureRootBySignature() {
+    const all = await this.listAllFolders({ maxPages: 5 });
+    if (!all.ok) return all;
+    for (const folder of (all.data || []).slice(0, 25)) {
+      for (const marker of ['history', 'current']) {
+        const found = await this.findFolder(marker, folder.id);
+        if (found.ok && found.data) {
+          return { ok: true, status: 200, data: { rootId: folder.id, rootName: folder.name ?? null, matched: marker } };
+        }
+      }
+    }
+    return { ok: true, status: 200, data: null };
   }
 }

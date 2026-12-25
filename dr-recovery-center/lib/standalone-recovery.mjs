@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DriveClient, createGaxiosTransport } from './drive-client.mjs';
-import { DriveStore } from './drive-store.mjs';
+import { DriveStore, mapLimit } from './drive-store.mjs';
 import {
   inspectDriveAuthEnv,
   createRefreshTokenProvider,
@@ -26,11 +26,14 @@ import { verifyRecoveryPoint, extractSourceBundle, materializeSource, applyDatab
 import { decryptSecretsPackage, inspectMasterKey } from './secret-crypto.mjs';
 import { decryptDbDump } from './db-crypto.mjs';
 import { decryptKeyVault, inspectVaultKey } from './key-vault-crypto.mjs';
-import { inspectRefreshTokenSource, resolveRefreshTokenSource } from './token-source.mjs';
+import { inspectRefreshTokenSource, resolveRefreshTokenSource, loadStoredFolderIdentity } from './token-source.mjs';
 import {
   hashContent,
   refuseProductionDatabaseTarget,
   DRIVE_OAUTH_REFRESH_TOKEN_ENV,
+  SOURCE_BUNDLE_NAME,
+  DB_DUMP_NAME,
+  SECRETS_PACKAGE_NAME,
 } from './cloud-lib.mjs';
 
 /**
@@ -83,6 +86,11 @@ export async function inspectRecoveryReadiness(env = process.env, options = {}) 
   const vaultKey = inspectVaultKey(env);
   const vaultKeyPresent = Boolean(env.DR_RECOVERY_VAULT_KEY && String(env.DR_RECOVERY_VAULT_KEY).length > 0);
   const tokenSource = await inspectRefreshTokenSource(env, options);
+  // هوية المجلدات: من بيئة الخدمة أو من صف الحالة المشفّر — بلا قيمة سرّية (المعرّفات فقط).
+  // skipIdentity: مسار الصحة لا يقرأ القاعدة (يبقى سريعاً بلا استهلاك حصة).
+  const identity = options.skipIdentity
+    ? { source: 'not_checked', identity: null }
+    : await loadStoredFolderIdentity(env, options);
   return {
     drive: {
       configured: Boolean(auth.configured),
@@ -94,6 +102,8 @@ export async function inspectRecoveryReadiness(env = process.env, options = {}) 
       clientSecretPresent: oauth.clientSecretPresent,
       clientIdFingerprint: oauth.clientIdFingerprint,
       effectiveClientIdSource: oauth.effectiveClientIdSource,
+      folderIdentitySource: identity.source || 'none',
+      folderIdentityRootKnown: Boolean(identity.identity?.rootId),
     },
     masterKey: { state: master.state, envNames: master.envNames ?? null },
     vaultKey: { state: vaultKey.state, present: vaultKeyPresent },
@@ -122,19 +132,100 @@ export function buildRecoveryStore(client, options = {}) {
   return new DriveStore({ client, storedIdentity: options.storedIdentity || null, readOnlyStructure: options.readOnlyStructure !== false });
 }
 
-/** يعرض نقاط الاستعادة مع حالة التحقق الفعلي (بلا أسرار) — كل ما يحتاجه المالك للاختيار. */
-export async function listRecoveryPoints(store) {
+/**
+ * تحقق **حضور** سريع لنقطة استعادة: سرد واحد لمجلد النقطة (بلا تنزيل أي حزمة).
+ * الغرض: مع 150+ نقطة كان التحقق الكامل ينزّل حزمة المصدر والقاعدة والأسرار لكل
+ * نقطة (مئات الميغابايت) فيتجاوز المهلة ويستهلك حصة Drive بلا داعٍ.
+ * الصدق محفوظ: النتيجة تحمل `mode:'presence'` فلا تُقدَّم كتحقق بصمات.
+ */
+export async function verifyRecoveryPointPresence(store, point) {
+  const manifest = point?.manifest || null;
+  const checks = [];
+  const problems = [];
+  if (!manifest) {
+    return {
+      ok: false, mode: 'presence', checks, problems: [point?.manifestCode === 'invalid_json' ? 'manifest_invalid' : 'manifest_missing'], manifest: null,
+    };
+  }
+  checks.push('manifest_present');
+  const list = await store.listChildren(point.folderId);
+  if (!list.ok) return { ok: false, mode: 'presence', checks, problems: [list.code || 'point_listing_failed'], manifest };
+  const byName = new Map((list.data || []).map((f) => [f.name, f]));
+  const sizeOf = (name) => {
+    const f = byName.get(name);
+    if (!f) return null;
+    const n = Number(f.size);
+    return Number.isFinite(n) ? n : null;
+  };
+  const bundle = byName.get(SOURCE_BUNDLE_NAME);
+  if (bundle) checks.push('source_bundle_present'); else problems.push('source_bundle_missing');
+  const db = byName.get(DB_DUMP_NAME);
+  if (db) checks.push('database_present'); else problems.push('database_missing');
+  if (db && Number.isFinite(manifest.encryptedDatabaseSize) && sizeOf(DB_DUMP_NAME) !== manifest.encryptedDatabaseSize) problems.push('database_size_mismatch');
+  const secrets = byName.get(SECRETS_PACKAGE_NAME);
+  if (secrets) checks.push('secrets_present'); else problems.push('secrets_missing');
+  if (secrets && Number.isFinite(manifest.encryptedSecretsSize) && sizeOf(SECRETS_PACKAGE_NAME) !== manifest.encryptedSecretsSize) problems.push('secrets_size_mismatch');
+  return { ok: problems.length === 0, mode: 'presence', checks, problems, manifest };
+}
+
+/**
+ * يعرض نقاط الاستعادة مع حالة التحقق الفعلي (بلا أسرار) — كل ما يحتاجه المالك.
+ *
+ * @param {object} store
+ * @param {{mode?:'full'|'adaptive'|'presence', fullVerifyLimit?:number, deadlineMs?:number}} [options]
+ *   full: تحقق بصمات لكل النقاط (السلوك التاريخي — للاختبار والتحقق اليدوي).
+ *   adaptive: تحقق بصمات لأحدث N نقطة ضمن مهلة، والباقي تحقق حضور (افتراضي الواجهة).
+ *   presence: حضور فقط.
+ */
+export async function listRecoveryPoints(store, options = {}) {
   const listed = await store.listRestorePoints();
-  if (!listed.ok) return { ok: false, code: listed.code || 'list_failed', points: [] };
+  if (!listed.ok) {
+    return {
+      ok: false, code: listed.code || 'list_failed', message: listed.message ?? null,
+      points: [], structure: listed.structure ?? null, diagnostics: listed.diagnostics ?? null,
+    };
+  }
+  const structure = listed.structure ?? null;
+  const all = [...(listed.data || [])].sort((a, b) => (a.id < b.id ? 1 : -1));
+  const mode = options.mode === 'presence' ? 'presence' : options.mode === 'adaptive' ? 'adaptive' : 'full';
+  const hashLimit = mode === 'full'
+    ? Number.POSITIVE_INFINITY
+    : mode === 'presence'
+      ? 0
+      : (Number.isFinite(options.fullVerifyLimit) ? Math.max(0, options.fullVerifyLimit) : 3);
+  const deadline = Number.isFinite(options.deadlineMs) ? Date.now() + options.deadlineMs : Number.POSITIVE_INFINITY;
+  const hashTarget = Math.min(all.length, Number.isFinite(hashLimit) ? hashLimit : all.length);
+  const verifications = [];
+  // أحدث النقاط: تحقق بصمي كامل (تنزيل + مطابقة) — تسلسلياً داخل ميزانية المهلة.
+  for (let i = 0; i < hashTarget; i += 1) {
+    if (Date.now() >= deadline) break;
+    const p = all[i];
+    let v;
+    try {
+      v = { ...(await verifyRecoveryPoint(store, p)), mode: 'hash' };
+    } catch (e) {
+      v = { ok: false, mode: 'hash', checks: [], problems: [String(e?.code || 'verify_error')] };
+    }
+    verifications.push(v);
+  }
+  // الباقي: تحقق حضور سرد واحد لكل نقطة، بمتوازٍ محدود (لا تنزيل جماعي).
+  const rest = all.slice(verifications.length);
+  const restVerifications = await mapLimit(rest, 6, (p) => verifyRecoveryPointPresence(store, p));
+  const allVerifications = [...verifications, ...restVerifications];
+  let hashVerified = 0;
+  let presenceVerified = 0;
   const points = [];
-  for (const p of listed.data || []) {
-    let verification = { ok: false, checks: [], problems: ['not_verified'] };
-    try { verification = await verifyRecoveryPoint(store, p); } catch (e) { verification = { ok: false, checks: [], problems: [String(e?.code || 'verify_error')] }; }
+  for (let i = 0; i < all.length; i += 1) {
+    const p = all[i];
+    const verification = allVerifications[i];
+    if (verification.mode === 'hash') hashVerified += 1; else presenceVerified += 1;
     const m = p.manifest || {};
     points.push({
       id: p.id,
       folderId: p.folderId ?? null,
       manifest: p.manifest ?? null,
+      manifestCode: p.manifestCode ?? null,
+      modifiedTime: p.modifiedTime ?? null,
       commit: m.commit ?? null,
       createdAt: m.createdAt ?? null,
       fileCount: m.fileCount ?? null,
@@ -142,14 +233,64 @@ export async function listRecoveryPoints(store) {
       database: { present: true, encrypted: true, hash: m.encryptedDatabaseHash ?? null, size: m.encryptedDatabaseSize ?? null },
       secrets: { present: true, encrypted: true, hash: m.encryptedSecretsHash ?? null, size: m.encryptedSecretsSize ?? null, count: m.secretsCount ?? null },
       hashes: { treeHash: m.treeHash ?? null, sourceHash: m.sourceHash ?? null },
-      verification: { ok: verification.ok === true, checks: verification.checks || [], problems: verification.problems || [] },
+      verification: { ok: verification.ok === true, mode: verification.mode ?? 'hash', checks: verification.checks || [], problems: verification.problems || [] },
       restorable: verification.ok === true,
       status: verification.ok === true ? 'verified' : 'incomplete',
     });
   }
-  // الأحدث أولاً (أعلى رتبة رقمية).
-  points.sort((a, b) => (a.id < b.id ? 1 : -1));
-  return { ok: true, points };
+  return { ok: true, points, structure, verification: { mode, hashVerified, presenceVerified } };
+}
+
+/** قناع بريد: يكفي لإثبات الحساب الصحيح بلا كشف كامل. */
+export function maskEmail(email) {
+  const text = String(email ?? '').trim();
+  const at = text.indexOf('@');
+  if (at <= 0) return null;
+  const local = text.slice(0, at);
+  const domain = text.slice(at + 1);
+  const head = local.slice(0, Math.min(2, local.length));
+  return `${head}${'*'.repeat(Math.max(3, local.length - head.length))}@${domain}`;
+}
+
+/**
+ * تشخيص بنية Drive بلا أي سرّ: كيف وُجد الجذر، أي المجلدات حاضرة/غائبة، عدد
+ * مجلدات history، والحساب المتصل (مقنّعاً). هذا ما يحوّل `no_structure` الغامض
+ * إلى سبب واحد قابل للتنفيذ.
+ */
+export async function inspectRecoveryStructure(store, options = {}) {
+  const s = await store.ensureStructure();
+  if (!s.ok) {
+    return {
+      ok: false, code: s.code || 'structure_unavailable', message: s.message ?? null,
+      structure: null, diagnostics: s.diagnostics ?? null, history: { present: false, count: null, code: null }, account: null,
+    };
+  }
+  const structure = typeof store.structureSummary === 'function' ? store.structureSummary() : null;
+  const historyId = s.data.subdirs?.history || null;
+  let history = { present: Boolean(historyId), count: null, code: null };
+  if (historyId) {
+    const list = await store.listChildren(historyId);
+    if (list.ok) {
+      history = { present: true, count: (list.data || []).filter((f) => f.mimeType === 'application/vnd.google-apps.folder').length, code: null };
+    } else {
+      history = { present: true, count: null, code: list.code || 'history_list_failed' };
+    }
+  }
+  let account = null;
+  if (options.includeAccount && store.client && typeof store.client.getAbout === 'function') {
+    const about = await store.client.getAbout();
+    if (about.ok) {
+      const quota = about.data?.storageQuota || {};
+      account = {
+        emailMasked: maskEmail(about.data?.user?.emailAddress),
+        displayName: about.data?.user?.displayName ?? null,
+        quotaUsageBytes: Number.isFinite(Number(quota.usage)) ? Number(quota.usage) : null,
+      };
+    } else {
+      account = { emailMasked: null, displayName: null, error: about.code || 'about_failed' };
+    }
+  }
+  return { ok: Boolean(historyId), code: historyId ? null : 'history_missing', structure, diagnostics: null, history, account };
 }
 
 /** بيئة الهدف: هل توجد بيانات خارجية لازمة لا يمكن استنتاجها من النسخة؟ */

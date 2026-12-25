@@ -47,21 +47,14 @@ export function looksLikeGoogleRefreshToken(value) {
   return typeof value === 'string' && value.trim().length >= 20;
 }
 
-/**
- * يقرأ رمز التجديد **المشفّر** من صف الحالة في Postgres ويفكّه بمفتاح التشفير.
- * لا يُعيد أي قيمة سرّية إلا الرمز المفكوك للاستخدام الفوري، ولا يُسجّل شيئاً.
- *
- * @returns {Promise<{ok:true, refreshToken:string, source:string, encrypted:boolean, stateKey:string}|{ok:false, code:string}>}
- */
-export async function loadRefreshTokenFromDatabase(env = process.env, options = {}) {
+/** يقرأ صف التحكّم المشفّر مرة واحدة (يُعاد استعماله للرمز والهوية معاً). */
+export async function readControlRow(env = process.env, options = {}) {
+  if (options.controlValue !== undefined) return { ok: true, value: options.controlValue, source: 'provided' };
   const url = options.databaseUrl || stateDatabaseUrl(env);
   if (!url) return { ok: false, code: 'state_db_not_configured' };
-  if (!env[DRIVE_TOKEN_ENCRYPTION_KEY_ENV]) return { ok: false, code: 'token_key_missing' };
-
   const table = options.table || 'gharabi_state';
   if (!SAFE_IDENTIFIER.test(table)) return { ok: false, code: 'invalid_state_table' };
   const stateKey = options.stateKey || DR_STATE_CONTROL_KEY;
-
   const loadPg = options.loadPg || (() => import('pg'));
   let mod;
   try {
@@ -71,7 +64,6 @@ export async function loadRefreshTokenFromDatabase(env = process.env, options = 
   }
   const PgClient = mod?.default?.Client || mod?.Client;
   if (typeof PgClient !== 'function') return { ok: false, code: 'pg_not_installed' };
-
   const client = new PgClient({
     connectionString: url,
     ssl: { rejectUnauthorized: false },
@@ -80,18 +72,74 @@ export async function loadRefreshTokenFromDatabase(env = process.env, options = 
   try {
     await client.connect();
     const result = await client.query(`SELECT value FROM ${table} WHERE key = $1`, [stateKey]);
-    const value = result?.rows?.[0]?.value ?? null;
-    const encrypted = value && typeof value === 'object' ? value.driveRefreshToken : null;
-    if (!encrypted) return { ok: false, code: 'refresh_token_not_found' };
-    const plain = decryptDriveSecret(encrypted, env);
-    if (!looksLikeGoogleRefreshToken(plain)) return { ok: false, code: 'refresh_token_undecryptable' };
-    return { ok: true, refreshToken: plain, source: 'state_database', encrypted: true, stateKey };
+    return { ok: true, value: result?.rows?.[0]?.value ?? null, source: 'state_database' };
   } catch (err) {
     // لا تُسجَّل قيمة الاتصال ولا أي سرّ؛ الكود فقط.
     return { ok: false, code: 'state_db_error', detail: String(err?.code || err?.name || 'error').slice(0, 40) };
   } finally {
     try { await client.end(); } catch { /* تجاهل */ }
   }
+}
+
+/** يتحقق من هوية مجلدات محفوظة ويعيدها بشكل آمن (أو null). */
+export function normalizeFolderIdentity(value) {
+  if (!value || typeof value !== 'object') return null;
+  const rootId = typeof value.rootId === 'string' && value.rootId.trim() ? value.rootId.trim() : null;
+  if (!rootId) return null;
+  const subdirs = {};
+  const raw = value.subdirs && typeof value.subdirs === 'object' ? value.subdirs : {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string' && v.trim()) subdirs[String(k)] = v.trim();
+  }
+  return { rootId, subdirs };
+}
+
+/**
+ * يحسم هوية مجلدات Drive (الجذر والفرعية) بلا أي سرّ: بيئة الخدمة أولاً، ثم
+ * **صف التحكّم المشفّر** في جدول الحالة نفسه الذي يُقرأ منه رمز التجديد. هذا
+ * يمنع الاعتماد على البحث بالاسم وحده، وهو هشّ تحت `drive.file` ومع إعادة
+ * تسمية المجلد. الفشل لا يرمي: يعيد المصدر والكود فقط.
+ */
+export async function loadStoredFolderIdentity(env = process.env, options = {}) {
+  if (options.storedIdentity) {
+    const identity = normalizeFolderIdentity(options.storedIdentity);
+    if (identity) return { source: 'provided', identity };
+  }
+  const rawEnv = trimmedEnvValue(env.DR_FOLDER_IDENTITY);
+  if (rawEnv) {
+    try {
+      const identity = normalizeFolderIdentity(JSON.parse(rawEnv));
+      if (identity) return { source: 'env', identity };
+    } catch { /* قيمة غير صالحة: نكمل بالقاعدة */ }
+  }
+  if (options.loadFromDatabase === false) return { source: 'none', identity: null, code: 'no_identity_source' };
+  const row = await readControlRow(env, options);
+  if (!row.ok) return { source: 'none', identity: null, code: row.code };
+  const identity = normalizeFolderIdentity(row.value?.driveFolderIdentity);
+  if (!identity) return { source: 'none', identity: null, code: 'identity_not_found', controlValue: row.value };
+  return { source: 'state_database', identity, controlValue: row.value };
+}
+
+/**
+ * يقرأ رمز التجديد **المشفّر** من صف الحالة في Postgres ويفكّه بمفتاح التشفير.
+ * لا يُعيد أي قيمة سرّية إلا الرمز المفكوك للاستخدام الفوري، ولا يُسجّل شيئاً.
+ *
+ * @returns {Promise<{ok:true, refreshToken:string, source:string, encrypted:boolean, stateKey:string}|{ok:false, code:string}>}
+ */
+export async function loadRefreshTokenFromDatabase(env = process.env, options = {}) {
+  const url = options.databaseUrl || stateDatabaseUrl(env);
+  if (!url && options.controlValue === undefined) return { ok: false, code: 'state_db_not_configured' };
+  if (!env[DRIVE_TOKEN_ENCRYPTION_KEY_ENV]) return { ok: false, code: 'token_key_missing' };
+
+  const stateKey = options.stateKey || DR_STATE_CONTROL_KEY;
+  const row = await readControlRow(env, options);
+  if (!row.ok) return { ok: false, code: row.code, detail: row.detail };
+  const value = row.value;
+  const encrypted = value && typeof value === 'object' ? value.driveRefreshToken : null;
+  if (!encrypted) return { ok: false, code: 'refresh_token_not_found' };
+  const plain = decryptDriveSecret(encrypted, env);
+  if (!looksLikeGoogleRefreshToken(plain)) return { ok: false, code: 'refresh_token_undecryptable' };
+  return { ok: true, refreshToken: plain, source: 'state_database', encrypted: true, stateKey };
 }
 
 /**
