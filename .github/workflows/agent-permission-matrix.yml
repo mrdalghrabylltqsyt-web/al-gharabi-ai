@@ -1,0 +1,29 @@
+name: Agent permission matrix
+on:
+  pull_request:
+    paths:
+      - 'engine/agent/permissions.ts'
+      - 'engine/agent/governanceGuard.ts'
+      - 'engine/tests/agent.permission.matrix.test.ts'
+      - '.github/workflows/agent-permission-matrix.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/agent/permissions.ts'
+      - 'engine/agent/governanceGuard.ts'
+      - 'engine/tests/agent.permission.matrix.test.ts'
+      - '.github/workflows/agent-permission-matrix.yml'
+permissions:
+  contents: read
+jobs:
+  permission-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx --test engine/tests/agent.permission.matrix.test.ts
