@@ -30,6 +30,8 @@ export function ProfitLedgerPanel() {
   const [campaignId, setCampaignId] = useState('');
   const [voidingId, setVoidingId] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState('');
+  const [legacyAudit, setLegacyAudit] = useState<any>(null);
+  const [auditBusy, setAuditBusy] = useState(false);
 
   const load = useCallback(async () => {
     setBusy(true); setError(null);
@@ -90,6 +92,17 @@ export function ProfitLedgerPanel() {
       setError(e?.message || 'تعذر إلغاء المصروف');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const runLegacyAudit = async () => {
+    setAuditBusy(true); setError(null);
+    try {
+      setLegacyAudit(await apiService.auditLegacyProfitExclusions());
+    } catch (e: any) {
+      setError(e?.message || 'تعذر جرد السجلات المستبعدة');
+    } finally {
+      setAuditBusy(false);
     }
   };
 
@@ -189,6 +202,37 @@ export function ProfitLedgerPanel() {
           </table>
         </div>
       )}
+      <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <p className="text-[11px] font-bold text-slate-200">جرد السجلات المالية المستبعدة (قراءة فقط)</p>
+          <button
+            type="button" disabled={auditBusy} onClick={() => void runLegacyAudit()}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-[10px] text-white disabled:opacity-50"
+          >
+            {auditBusy ? 'جارٍ الفحص…' : 'افحص الآن'}
+          </button>
+        </div>
+        {!legacyAudit ? (
+          <p className="text-[10px] text-slate-500">يكشف صفوف المصروفات والمرتجعات التاريخية التي لا تمرّ من التحقق الحالي — يُقرأ ولا يُعدَّل شيء.</p>
+        ) : legacyAudit.available === false ? (
+          <p className="text-[10px] text-amber-300">{legacyAudit.note}</p>
+        ) : (
+          <div className="space-y-1">
+            <p className="text-[10px] text-slate-300">
+              مستبعد عند التحميل: مصروفات {fmt(legacyAudit.totals?.expensesDropped)} من {fmt(legacyAudit.totals?.expensesStored)} •
+              مرتجعات {fmt(legacyAudit.totals?.returnsDropped)} من {fmt(legacyAudit.totals?.returnsStored)} •
+              مبيعات مُسقَطة {fmt(legacyAudit.totals?.salesDropped)} ومستبعدة من الحساب {fmt(legacyAudit.totals?.salesExcludedFromAccounting)}
+            </p>
+            {[...(legacyAudit.droppedExpenses || []), ...(legacyAudit.droppedReturns || []), ...(legacyAudit.droppedSales || []), ...(legacyAudit.salesExcludedFromAccounting || [])].slice(0, 8).map((row: any, i: number) => (
+              <p key={`${row.id || 'row'}-${i}`} className="text-[10px] text-rose-300">
+                {row.id || '(بلا معرّف)'} · {row.month || '—'} · {row.amountText ?? row.storedAmountType} · {row.reasonAr}
+              </p>
+            ))}
+            <p className="text-[10px] text-slate-500">{(legacyAudit.assurance?.notesAr || []).join(' ')}</p>
+          </div>
+        )}
+      </div>
+
       <p className="text-[10px] text-slate-500">المصروف يُحفظ قبل الرد؛ إن فشل الحفظ لا يُسجَّل شيء. الإلغاء لا يحذف: يبقى الأثر ويُستبعد من الشهر.</p>
     </section>
   );
