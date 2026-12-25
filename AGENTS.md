@@ -23,7 +23,23 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 245 مجموعة · `final-audit` = 2000 فحصاً.
+**الأعداد الحالية:** `npm test` = 245 مجموعة · `final-audit` = 2013 فحصاً.
+
+**ربط رمز Drive بعميل OAuth — سبب الرفض بدليل لا بتخمين (2026-12-25، `tools/dr/token-binding.mjs`):**
+`invalid_grant` كان يُشخَّص دائماً بـ«أعد الربط» بلا تمييز بين سببين مختلفين: تغيّر عميل OAuth بعد
+التفويض (رفض حتمي) أو إبطال الرمز/انتهاء صلاحيته في وضع Testing. الآن كل تفويض ناجح يحفظ في صفّ
+التحكّم `driveTokenClientFingerprint` (بصمة SHA-256 مقصوصة 12 hex لمعرّف العميل الفعّال) و
+`driveTokenFingerprint` و`driveAuthorizedAt` — بلا أي سرّ. `assessTokenBinding` يعيد حكماً واحداً:
+`match` (العميل نفسه ⇒ السبب ليس اختلاف عميل)، `client_changed` (حقيقة مثبتة ⇒ `align_oauth_client`)،
+`unrecorded` (تفويض قديم ⇒ **فرضيات موسومة** `hypothesis` فقط)، `unknown`. يظهر في
+`/api/dr/health/detail` (كامل) و`/api/dr/health` (الحالة فقط بلا بصمات) و`/api/drive/diagnostics`
+في المركز، وصحة المركز تعلن `drive.authStatus` للمراقبة بلا نداء Google.
+**المركز ينبّه المالك بنفسه** (`tools/dr/centerAlerts.mjs`): Telegram عبر `TELEGRAM_BOT_TOKEN` +
+`OWNER_TELEGRAM_CHAT_ID` في بيئة **خدمة المركز** (وإن غابا يعلن `configured:false` ولا يدّعي تسليماً،
+وتنبيه واحد لكل سبب كل 6 ساعات، والكشف يقع عند استخدام المركز لا بمؤقّت 24/7 حفاظاً على الحصة المجانية).
+**المشرف لا يقول «مفوّض» لرمز مخزَّن رفضه Google:** `backup.auth` في `engine/ops/engineerPatrol.ts`
+يفشل بـ`driveReauthNeeded` (مصدره آخر فشل نسخ/تجديد محفوظ) وينصح بإعادة الربط، و`backup.fresh` يُتخطّى
+فلا يطلب دورة نسخ لا تصلح شيئاً. الاختبار: `test:dr-oauth-binding` (55 فحصاً) + 13 فحصاً في final-audit.
 
 **مركز الاستعادة المستقل — اكتشاف البنية والنقاط (2026-12-25):** `no_structure` كان يُجمّع ثلاث حالات
 مختلفة: مجلد فرعي متأخر غائب (key-vault/staging/recovery)، جذر أُعيدت تسميته فلم يجده البحث بالاسم، أو جذر
@@ -290,7 +306,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2000 فحصاً)
+npm run final-audit    # node final-audit.mjs (2013 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

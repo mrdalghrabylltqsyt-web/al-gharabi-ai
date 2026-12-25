@@ -100,6 +100,10 @@ export async function inspectRecoveryReadiness(env = process.env, options = {}) 
       stateDatabaseConfigured: tokenSource.stateDatabaseConfigured,
       clientIdPresent: oauth.clientIdPresent,
       clientSecretPresent: oauth.clientSecretPresent,
+      // ربط الرمز بعميل OAuth (بصمة مقصوصة وتاريخ فقط): يُميّز «تغيّر العميل» عن «أُبطل الرمز».
+      tokenBindingRecorded: tokenSource.tokenBindingRecorded === true,
+      tokenAuthorizedAt: tokenSource.authorizedAt ?? null,
+      tokenClientFingerprint: tokenSource.storedClientFingerprint ?? null,
       clientIdFingerprint: oauth.clientIdFingerprint,
       effectiveClientIdSource: oauth.effectiveClientIdSource,
       folderIdentitySource: identity.source || 'none',

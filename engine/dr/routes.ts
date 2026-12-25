@@ -64,6 +64,7 @@ import { RECOVERY_SECRET_INVENTORY } from './recoveryVault/inventory';
 import { buildRestorePlan, runRecoveryDrill, verifyRecoveryPoint, applyDatabaseDump } from '../../tools/dr/restore.mjs';
 import { pruneCompletedRestorePoints, retentionEnabled, resolveKeep, resolveProtectedIds } from '../../tools/dr/retention.mjs';
 import { listRecoveryPoints, runStandaloneRestore, inspectRecoveryReadiness, inspectTargetEnvironment } from '../../tools/dr/standalone-recovery.mjs';
+import { buildTokenBinding, assessTokenBinding } from '../../tools/dr/token-binding.mjs';
 import { computeLiveDatabaseFingerprint, evaluateDatabaseBalance } from './dbBalance';
 import { describeStorageError, formatStorageErrorLog, publicStorageDiagnostics } from '../storage/errorDiagnostics';
 import {
@@ -78,7 +79,7 @@ export interface DriveRoutesDeps {
   requireOwner: express.RequestHandler;
   env?: Record<string, string | undefined>;
   /** يقرأ حالة DR المحفوظة (states + رمز تجديد مشفّر + آخر خطأ + حالة النسخ + هوية مجلدات Drive). */
-  loadControl: () => { driveOAuthStates?: any[]; driveRefreshToken?: any; driveLastError?: string | null; driveBackup?: any; driveFolderIdentity?: any; driveMirror?: any; driveReconciliation?: any; driveAutoBackup?: any; driveLease?: any; driveAlerts?: any; driveDbBalance?: any; driveQuota?: any };
+  loadControl: () => { driveOAuthStates?: any[]; driveRefreshToken?: any; driveLastError?: string | null; driveBackup?: any; driveFolderIdentity?: any; driveMirror?: any; driveReconciliation?: any; driveAutoBackup?: any; driveLease?: any; driveAlerts?: any; driveDbBalance?: any; driveQuota?: any; driveTokenClientFingerprint?: string | null; driveTokenFingerprint?: string | null; driveAuthorizedAt?: string | null };
   /** يثبّت جزءاً من حالة DR عبر محوّل الحالة (يصمد بعد restart). */
   persistControl: (partial: Record<string, any>) => void;
   /** عميل Drive اختياري (للاختبار). إن غاب يُبنى من البيئة. */
@@ -461,7 +462,19 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     }
     control().driveRefreshToken = encrypted;
     control().driveLastError = null;
-    deps.persistControl({ driveRefreshToken: encrypted, driveLastError: null });
+    // ربط الرمز بالعميل الذي صكّه: بلا ذلك يستحيل التمييز لاحقاً بين «تغيّر العميل»
+    // (invalid_grant حتمي) و«أُبطل الرمز». بصمة مقصوصة + تاريخ فقط، بلا أي سرّ.
+    const binding = buildTokenBinding({ env: env as NodeJS.ProcessEnv, plainToken: exchanged.refreshToken, at: now() });
+    control().driveTokenClientFingerprint = binding.clientFingerprint;
+    control().driveTokenFingerprint = binding.tokenFingerprint;
+    control().driveAuthorizedAt = binding.authorizedAt;
+    deps.persistControl({
+      driveRefreshToken: encrypted,
+      driveLastError: null,
+      driveTokenClientFingerprint: binding.clientFingerprint,
+      driveTokenFingerprint: binding.tokenFingerprint,
+      driveAuthorizedAt: binding.authorizedAt,
+    });
     // تفويض جديد => يُبطل فحص الرمز المخبَّأ حتى لا يبقى «يلزم إعادة تفويض» بعد الربط.
     refreshDiagCache = null;
     // زال سبب التنبيه الدائم: يُسمح بتنبية جديد إن عاد الفشل مستقبلاً (لا تكرار الآن).
@@ -858,6 +871,13 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     const refreshFailed = refreshTokenDiagnostic.providerRefresh === 'failed';
     const reauthorizationNeeded = refreshFailed;
     const oauthDiag = inspectDriveOAuthClient(env as Record<string, string | undefined>);
+    // ربط الرمز بعميل OAuth: يفرّق بين «تغيّر العميل» (سبب مثبت) وبقية الفرضيات،
+    // فلا نقول «أُبطل» حين يكون الدليل على «تغيّر عميل». بلا شبكة وبلا سرّ.
+    const tokenBinding = assessTokenBinding({
+      controlValue: control(),
+      env: env as Record<string, string | undefined>,
+      providerCode: refreshTokenDiagnostic.providerCode ?? refreshTokenDiagnostic.reason ?? null,
+    });
     // إجراء واحد صريح بلا أي سرّ: ما الذي يمنع النسخة الآن، وماذا يفعل المالك بالضبط.
     let nextAction = 'none';
     let nextActionMessage = 'منظومة النسخ جاهزة: رمز التفويض مُثبت فعلاً لدى Google.';
@@ -868,7 +888,9 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       nextAction = 'reauthorize_drive';
       nextActionMessage = oauthDiag.driveClientIdIgnored
         ? 'رمز التفويض المخزّن رفضه Google، وقيمة عميل DRIVE غير صالحة (ليست معرّف Google). اضبط معرّف عميل Google الصحيح (ينتهي بـ .apps.googleusercontent.com) أو تأكّد أن عنوان عودة Drive مسجّل في عميل Google المستخدم، ثم اضغط «إعادة الربط بنقرة واحدة».'
-        : 'رمز التفويض المخزّن رفضه Google (أُلغي/تغيّر العميل). اضغط «إعادة الربط بنقرة واحدة» ووافق بحساب Google نفسه.';
+        : tokenBinding.status === 'client_changed'
+          ? 'عميل OAuth تغيّر بعد التفويض (دليل مثبت: بصمة العميل المحفوظة تخالف المستخدم الآن) فرفض Google الرمز. أعد متغيّرَي العميل إلى العميل الأصلي أو أعد الربط بالعميل الحالي — لا تُبقِ مزيجاً بينهما.'
+          : 'رمز التفويض المخزّن رفضه Google. اضغط «إعادة الربط بنقرة واحدة» ووافق بحساب Google نفسه، وتأكد أن شاشة الموافقة «In production» كي لا يعود الرفض كل 7 أيام.';
     } else if (!readiness.refreshTokenStored) {
       nextAction = 'connect_drive';
       nextActionMessage = 'لم يُربط Google Drive بعد: اضغط «ربط Google Drive» ووافق.';
@@ -898,6 +920,8 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
         reauthorizationNeeded,
         nextAction,
         nextActionMessage,
+        // ربط الرمز بالعميل: الحالة فقط (بلا بصمات) — التفاصيل الكاملة في /detail (owner).
+        tokenBinding: { recorded: tokenBinding.recorded, status: tokenBinding.status },
         // اعتماد OAuth Client: وجود القيمتين فقط (بلا طول/صيغة/بصمة). التفاصيل
         // (الأطوال/البصمات/المصدر) في /api/dr/health/detail (owner) — منع تسريب
         // بيانات تعريف الأسرار عبر نقطة عامة بلا مصادقة (نفس نمط /api/health).
@@ -1023,6 +1047,12 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     const refreshTokenDiagnostic = await refreshTokenDiagnosticNow(readiness);
     const refreshTested = refreshTokenDiagnostic.providerRefresh === 'ok';
     const refreshFailed = refreshTokenDiagnostic.providerRefresh === 'failed';
+    // الحكم الكامل على ربط الرمز بالعميل (بصمات مقصوصة + تاريخ + فرضيات موسومة).
+    const tokenBinding = assessTokenBinding({
+      controlValue: control(),
+      env: env as Record<string, string | undefined>,
+      providerCode: refreshTokenDiagnostic.providerCode ?? refreshTokenDiagnostic.reason ?? null,
+    });
     res.json({
       success: true,
       dr: {
@@ -1045,6 +1075,8 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
         refreshTokenTested: refreshTested,
         refreshTokenUsable: refreshTested,
         reauthorizationNeeded: refreshFailed,
+        // ربط الرمز بعميل OAuth: هل سُجِّل؟ وهل العميل الحالي هو نفسه؟ وما الفرضيات؟
+        tokenBinding,
         // خزنة المفاتيح: حالة المفتاح كاملة (بلا قيمة). التفاصيل الأعمق في
         // /api/dr/key-vault/status (owner).
         keyVault: { vaultKey: inspectVaultKey(env as NodeJS.ProcessEnv) },
