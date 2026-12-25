@@ -51,6 +51,8 @@ import {
   verifyRecoveryPoint,
 } from './standalone-recovery.mjs';
 import { loadStoredFolderIdentity } from './token-source.mjs';
+import { assessTokenBinding } from './token-binding.mjs';
+import { createOwnerAlerter } from './centerAlerts.mjs';
 import { injectPwaIntoHtml, servePwaAsset } from './recoveryPwa.mjs';
 import { refuseProductionDatabaseTarget } from './cloud-lib.mjs';
 import {
@@ -164,10 +166,11 @@ async function makeStore(env, clientFactory, tokenOptions) {
     ...opts,
     ...(identityInfo.controlValue ? { controlValue: identityInfo.controlValue } : {}),
   });
-  if (!client) return { store: null, code: 'drive_not_configured', identitySource: identityInfo.source, identityCode: identityInfo.code || null };
-  if (client.ok === false) return { store: null, code: client.code || 'no_refresh_token', identitySource: identityInfo.source, identityCode: identityInfo.code || null };
+  if (!client) return { store: null, code: 'drive_not_configured', identitySource: identityInfo.source, identityCode: identityInfo.code || null, controlValue: identityInfo.controlValue || null };
+  if (client.ok === false) return { store: null, code: client.code || 'no_refresh_token', identitySource: identityInfo.source, identityCode: identityInfo.code || null, controlValue: identityInfo.controlValue || null };
   const store = buildRecoveryStore(client, { storedIdentity: identityInfo.identity, readOnlyStructure: true });
-  return { store, code: null, identitySource: identityInfo.source, identityCode: identityInfo.code || null };
+  // صفّ التحكّم يُعاد مع المخزن كي يُقرأ ربط الرمز بعميل OAuth من **نفس القراءة** بلا طلب ثانٍ.
+  return { store, code: null, identitySource: identityInfo.source, identityCode: identityInfo.code || null, controlValue: identityInfo.controlValue || null };
 }
 
 /** عدد النقاط التي تُتحقق بصماتها فعلياً في كل جلب (الباقي تحقق حضور سريع). */
@@ -214,7 +217,20 @@ export function recoveryDiagnosticsVerdict(input = {}) {
     no_points: { verdict: 'empty_history', nextAction: 'wait_for_backup', message: 'البنية سليمة لكن مجلد history بلا نقاط: لم تُنشأ نسخة بعد أو الاحتفاظ أزالها.' },
   };
   const verdict = byCode[code];
-  if (verdict) return { ...base, ...verdict, code };
+  if (verdict) {
+    // رفض التفويض له سببان مختلفان تماماً: تغيّر العميل (مثبت بالبصمة) أو إبطال الرمز.
+    // لا نقدّم أحدهما كحقيقة إلا بدليل من `assessTokenBinding`.
+    if ((code === 'drive_reauth_required' || code === 'unauthorized') && input.binding?.status === 'client_changed') {
+      return {
+        ...base,
+        ...verdict,
+        nextAction: 'align_oauth_client',
+        message: `عميل OAuth تغيّر بعد التفويض (دليل مثبت: الرمز صُكّ ببصمة ${input.binding.storedClientFingerprint} والخادم يستخدم ${input.binding.currentClientFingerprint}). أعد متغيّرَي العميل إلى العميل الأصلي أو أعد الربط بالعميل الحالي — لا تُبقِ مزيجاً بينهما.`,
+        code,
+      };
+    }
+    return { ...base, ...verdict, code };
+  }
   if (history && history.present === true) {
     return {
       ...base, code: 'ok', verdict: 'ready', nextAction: 'none',
@@ -471,6 +487,31 @@ export function createRecoveryCenterServer(options = {}) {
   const clientFactory = options.clientFactory;
   const tokenOptions = options.tokenOptions || null;
   const restoreRoot = options.restoreRoot || null;
+  // تنبيه المالك من داخل المركز نفسه: لا يعتمد على التطبيق الرئيسي ولا على جلسته.
+  const alerter = options.alerter || createOwnerAlerter({ env, fetchImpl: options.fetchImpl });
+  const nowMs = () => Date.now();
+
+  /** ربط الرمز بعميل OAuth من صفّ التحكّم المقروء (أو «غير مسجَّل» بلا قراءة قاعدة). */
+  function bindingFor(controlValue, providerCode) {
+    return assessTokenBinding({ controlValue: controlValue ?? {}, env, providerCode, nowMs: nowMs() });
+  }
+
+  /**
+   * تنبيه المالك مرة واحدة لكل سبب داخل النافذة. لا يُعلن تسليماً إن لم تُضبط قناة،
+   * ولا يُفشل الطلب الذي اكتشف العطل (التشخيص أهم من الإشعار).
+   */
+  async function alertOwner(code, binding) {
+    const next = binding?.nextAction && binding.nextAction !== 'none' ? binding.nextAction : 'reauthorize_drive';
+    const lines = [
+      '🚨 مركز استعادة الغرابي: تعذّر الوصول إلى Google Drive',
+      `الرمز: ${String(code || 'drive_reauth_required').slice(0, 60)}`,
+      binding?.message ? `السبب: ${binding.message}` : 'السبب: رفض Google رمز التفويض المخزّن.',
+      `المطلوب: ${next === 'align_oauth_client' ? 'وحّد عميل OAuth أو أعد الربط من التطبيق الرئيسي' : 'أعد الربط من التطبيق الرئيسي (النسخ السحابي ← إعادة الربط بنقرة واحدة)'}.`,
+      'ملاحظة: النسخ الاحتياطية نفسها لم تُحذف ولم تُعدَّل.',
+    ];
+    try { return await alerter.notify({ key: `drive:${code || 'reauth'}`, text: lines.join('\n') }); }
+    catch { return { delivered: false, channel: null, error: 'alert_failed' }; }
+  }
 
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -501,6 +542,15 @@ export function createRecoveryCenterServer(options = {}) {
       if (req.method === 'GET' && url.pathname === '/api/health') {
         // الهوية لا تُقرأ من القاعدة هنا: الصحة تبقى سريعة (ولا توقظ Neon بلا داعٍ).
         const readiness = await inspectRecoveryReadiness(env, { ...(tokenOptions || {}), skipIdentity: true });
+        // حكم ربط العميل **بلا أي نداء Google**: يقرأ البصمة المحفوظة مع الرمز من نفس الصف.
+        const healthBinding = bindingFor({
+          driveTokenClientFingerprint: readiness.drive.tokenClientFingerprint,
+          driveAuthorizedAt: readiness.drive.tokenAuthorizedAt,
+        }, null);
+        const driveAuthStatus = !readiness.drive.configured ? 'not_configured'
+          : !readiness.drive.refreshTokenStored ? 'no_token'
+            : healthBinding.status === 'client_changed' ? 'client_changed'
+              : 'unverified';
         return json(res, 200, {
           ok: true, service: 'gharabi-recovery-center', standalone: true,
           build: RECOVERY_CENTER_BUILD,
@@ -512,7 +562,13 @@ export function createRecoveryCenterServer(options = {}) {
             refreshTokenCode: readiness.drive.refreshTokenCode,
             stateDatabaseConfigured: readiness.drive.stateDatabaseConfigured,
             folderIdentityEnvPresent: Boolean(env.DR_FOLDER_IDENTITY),
+            // صحة تفويض Drive للمراقبة الخارجية: لا تفترض النجاح ولا تنادي Google.
+            authStatus: driveAuthStatus,
+            tokenBindingRecorded: readiness.drive.tokenBindingRecorded === true,
+            tokenAuthorizedAt: readiness.drive.tokenAuthorizedAt ?? null,
           },
+          // قناة تنبيه المالك من المركز: صادقة (configured=false يعني لا تنبيه تلقائي).
+          ownerAlert: alerter.status(),
           vaultKeyInEnv: false, // المركز لا يحمل مفتاح الخزنة في بيئته إطلاقاً.
           ownerAuth: recoveryOwnerAuthStatus(env), // منطقي فقط — بلا أي قيمة سرّية.
           honestStates: RECOVERY_HONEST_STATES.map((s) => s.key),
@@ -550,12 +606,21 @@ export function createRecoveryCenterServer(options = {}) {
             // فشل قراءة Drive لا يُعاد كخطأ 500 ولا يُخفى: يُعلن الكود الصريح مع الجاهزية،
             // فيرى المالك السبب الحقيقي (لا رسالة عامة تبدو كعطل غير معروف).
             if (listed.ok !== true) {
+              const code = listed.code || 'list_failed';
+              // سبب الرفض يُشخَّص بربط العميل: «تغيّر عميل» دليل، لا احتمال.
+              const binding = code === 'drive_reauth_required' || code === 'unauthorized'
+                ? bindingFor(built.controlValue, 'invalid_grant')
+                : null;
+              let alert = null;
+              if (binding) alert = await alertOwner(code, binding);
               return {
                 ok: false,
-                reason: listed.code || 'list_failed',
+                reason: code,
                 message: listed.message ?? null,
                 points: [], readiness, structure,
-                diagnostics: recoveryDiagnosticsVerdict({ code: listed.code || 'list_failed', structure }),
+                tokenBinding: binding,
+                ownerAlert: alert,
+                diagnostics: recoveryDiagnosticsVerdict({ code, structure, binding }),
               };
             }
             const points = listed.points || [];
@@ -589,9 +654,21 @@ export function createRecoveryCenterServer(options = {}) {
             const built = await makeStore(env, clientFactory, tokenOptions);
             if (!built.store) {
               const reason = readiness.drive.configured ? (built.code || 'drive_client_unavailable') : 'drive_not_configured';
-              return { ok: false, code: reason, readiness, structure: null, history: { present: false, count: null }, diagnostics: recoveryDiagnosticsVerdict({ code: reason }) };
+              const binding = reason === 'drive_reauth_required' || reason === 'unauthorized' || reason === 'invalid_grant'
+                ? bindingFor(built.controlValue, 'invalid_grant')
+                : bindingFor(built.controlValue, null);
+              let alert = null;
+              if (reason === 'drive_reauth_required' || reason === 'unauthorized' || reason === 'invalid_grant') alert = await alertOwner(reason, binding);
+              return {
+                ok: false, code: reason, readiness, structure: null, history: { present: false, count: null },
+                tokenBinding: binding, ownerAlert: alert,
+                diagnostics: recoveryDiagnosticsVerdict({ code: reason === 'invalid_grant' ? 'drive_reauth_required' : reason, binding }),
+              };
             }
             const inspected = await inspectRecoveryStructure(built.store, { includeAccount: true });
+            const binding = bindingFor(built.controlValue, inspected.code === 'unauthorized' ? 'invalid_grant' : null);
+            let alert = null;
+            if (inspected.code === 'unauthorized') alert = await alertOwner('drive_reauth_required', binding);
             return {
               ok: inspected.ok === true,
               code: inspected.code || 'ok',
@@ -601,7 +678,9 @@ export function createRecoveryCenterServer(options = {}) {
               structure: inspected.structure,
               history: inspected.history,
               account: inspected.account, // بريد مقنّع فقط
-              diagnostics: recoveryDiagnosticsVerdict({ code: inspected.code || 'ok', structure: inspected.structure, history: inspected.history }),
+              tokenBinding: binding,
+              ...(alert ? { ownerAlert: alert } : {}),
+              diagnostics: recoveryDiagnosticsVerdict({ code: inspected.code || 'ok', structure: inspected.structure, history: inspected.history, binding }),
             };
           })(), resolvePointsTimeoutMs(env));
           return json(res, 200, result);

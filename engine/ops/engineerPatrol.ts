@@ -86,7 +86,11 @@ export interface PatrolFacts {
   schedulers: Array<{ key: string; label: string; expected: boolean; armed: boolean }>;
   jobsOverdue: number; jobsFailed24h: number;
   // backup
-  driveAuthorized: boolean; backupLevel: 'ok' | 'warning' | 'critical' | null; backupConsecutiveFailures: number; backupLastError: string | null;
+  driveAuthorized: boolean;
+  /** Google رفض رمز التفويض المخزَّن: رمز «موجود» لكنه غير صالح — لا يصلحها التكرار. */
+  driveReauthNeeded?: boolean;
+  driveAuthReason?: string | null;
+  backupLevel: 'ok' | 'warning' | 'critical' | null; backupConsecutiveFailures: number; backupLastError: string | null;
   // monitor
   memoryMb: number; limitMb: number; memorySlopeMbPerHour: number | null;
   loopLagMs: number; loopLagMaxMs: number;
@@ -231,8 +235,12 @@ export const PATROL_CHECKS: Readonly<Record<EngineerModule, Check[]>> = Object.f
     c('automation.failed', 'مهام فاشلة · 24 ساعة', 'فشل المهام يعني محتوى معتمداً لم يُنشر.', (f) => f.jobsFailed24h ? { status: 'warn', detail: `${f.jobsFailed24h} مهمة فشلت`, advice: 'أعد المحاولة من المهام المجدولة' } : { status: 'ok', detail: 'لا فشل' }),
   ],
   backup: [
-    c('backup.auth', 'تفويض Google Drive', 'بلا تفويض لا نسخ احتياطي ولا استعادة.', (f) => f.driveAuthorized ? { status: 'ok', detail: 'مفوّض' } : { status: 'fail', detail: 'غير مفوّض', advice: 'اربط Drive من «النسخ السحابي»' }),
-    c('backup.fresh', 'حداثة النسخة', 'نسخة قديمة تعني فقدان ما بعدها عند الكارثة.', (f) => !f.driveAuthorized ? { status: 'skip', detail: 'لا تفويض' } : f.backupLevel === 'ok' ? { status: 'ok', detail: 'ضمن 6 ساعات' } : { status: f.backupLevel === 'critical' ? 'fail' : 'warn', detail: f.backupLevel === 'critical' ? 'قديمة جداً' : 'متأخرة', advice: 'المهندس يشغّل دورة النسخ', repair: 'backup' }),
+    c('backup.auth', 'تفويض Google Drive', 'رمز مخزَّن لا يعني رمزاً صالحاً: Google قد يرفضه فيتوقف النسخ والاستعادة.', (f) => !f.driveAuthorized
+      ? { status: 'fail', detail: 'غير مفوّض', advice: 'اربط Drive من «النسخ السحابي»' }
+      : f.driveReauthNeeded
+        ? { status: 'fail', detail: `رفض Google الرمز${f.driveAuthReason ? ` (${f.driveAuthReason})` : ''}`, advice: 'أعد الربط: «النسخ السحابي» ← «إعادة الربط بنقرة واحدة» — لا يصلحها التكرار' }
+        : { status: 'ok', detail: 'مفوّض' }),
+    c('backup.fresh', 'حداثة النسخة', 'نسخة قديمة تعني فقدان ما بعدها عند الكارثة.', (f) => (!f.driveAuthorized || f.driveReauthNeeded) ? { status: 'skip', detail: f.driveReauthNeeded ? 'التفويض مرفوض' : 'لا تفويض' } : f.backupLevel === 'ok' ? { status: 'ok', detail: 'ضمن 6 ساعات' } : { status: f.backupLevel === 'critical' ? 'fail' : 'warn', detail: f.backupLevel === 'critical' ? 'قديمة جداً' : 'متأخرة', advice: 'المهندس يشغّل دورة النسخ', repair: 'backup' }),
     c('backup.failures', 'إخفاقات النسخ المتتالية', 'تكرار الفشل يعني سبباً ثابتاً (مساحة/تفويض).', (f) => f.backupConsecutiveFailures >= 2 ? { status: 'fail', detail: `${f.backupConsecutiveFailures} فشل متتالٍ${f.backupLastError ? ` (${f.backupLastError})` : ''}`, advice: 'راجع مساحة Drive والتفويض' } : { status: 'ok', detail: 'لا إخفاقات' }),
   ],
   monitor: [

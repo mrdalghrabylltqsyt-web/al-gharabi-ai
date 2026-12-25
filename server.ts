@@ -747,7 +747,7 @@ import { neonUsageApiConfig, fetchNeonActualUsage, NEON_USAGE_POLL_MIN_INTERVAL_
 import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, activeWindowSnapshot, baghdadClock, describeActiveWindow, type ActiveWindowConfig } from "./engine/ops/activeWindow";
 import { evaluateNeonBudget, neonBudgetLimitCuHours, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
-import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult } from "./engine/dr/autoBackup";
+import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult, isOwnerActionableBackupFailure } from "./engine/dr/autoBackup";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
 import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
@@ -7771,9 +7771,13 @@ let youtubeDelegationState: YouTubeDelegation = defaultYouTubeDelegation();
 // المنظومة. لا تُقرأ DATABASE_URL ولا تُرفع قاعدة بيانات خام. تُحفظ هنا فقط
 // حالات CSRF ورمز التجديد المشفّر وآخر خطأ — كلها عبر محوّل الحالة.
 // -------------------------------------------------------------
-const drControl: { driveOAuthStates: any[]; driveRefreshToken: any; driveLastError: string | null; driveBackup: any; driveFolderIdentity: any; driveMirror: any; driveReconciliation: any; driveAutoBackup: any; driveLease: any; driveAlerts: any; driveDbBalance: any; driveMarketingFolderIdentity: any; driveQuota: any } = {
+const drControl: { driveOAuthStates: any[]; driveRefreshToken: any; driveLastError: string | null; driveBackup: any; driveFolderIdentity: any; driveMirror: any; driveReconciliation: any; driveAutoBackup: any; driveLease: any; driveAlerts: any; driveDbBalance: any; driveMarketingFolderIdentity: any; driveQuota: any; driveTokenClientFingerprint: string | null; driveTokenFingerprint: string | null; driveAuthorizedAt: string | null } = {
   driveOAuthStates: [],
   driveRefreshToken: null,
+  // ربط رمز التجديد بعميل OAuth (بصمات مقصوصة + تاريخ فقط): يُميّز تغيّر العميل عن إبطال الرمز.
+  driveTokenClientFingerprint: null,
+  driveTokenFingerprint: null,
+  driveAuthorizedAt: null,
   driveLastError: null,
   driveBackup: null,
   driveFolderIdentity: null,
@@ -17098,6 +17102,13 @@ function patrolFacts(module: string | null = null): PatrolFacts {
     jobsOverdue: jobAutomationState.autoExecuteApproved ? automationJobs.filter((j: any) => j.status === "ready" && j.scheduledFor && Date.parse(String(j.scheduledFor)) < nowMs - 30 * 60000).length : 0,
     jobsFailed24h: automationJobs.filter((j: any) => j.status === "failed" && Date.parse(String(j.executedAt || j.createdAt || "")) >= nowMs - 86400000).length,
     driveAuthorized: Boolean(drControl.driveRefreshToken),
+    // رمز مخزَّن ≠ رمز صالح: آخر فشل نسخ/تجديد مسجَّل برمز يعالجه المالك وحده (إعادة ربط).
+    // لا نعيد المحاولة العمياء ولا نُعلن «مفوّض» بينما Google يرفض الرمز.
+    ...(() => {
+      const reason = [drControl.driveBackup?.reason, drControl.driveAutoBackup?.lastError, drControl.driveLastError]
+        .find((v) => safe(() => isOwnerActionableBackupFailure(v), false));
+      return { driveReauthNeeded: Boolean(reason), driveAuthReason: reason ? String(reason).slice(0, 60) : null };
+    })(),
     backupLevel: fresh ? fresh.level : null,
     backupConsecutiveFailures: Number(dr?.consecutiveFailures || 0),
     backupLastError: fresh?.lastError ? String(fresh.lastError).slice(0, 60) : null,
@@ -20291,6 +20302,10 @@ function applyControlSnapshot(control: any): void {
   drControl.driveOAuthStates = Array.isArray(control.driveOAuthStates) ? control.driveOAuthStates.slice(-200) : [];
   drControl.driveRefreshToken = control.driveRefreshToken && typeof control.driveRefreshToken === "object" ? control.driveRefreshToken : null;
   drControl.driveLastError = typeof control.driveLastError === "string" ? control.driveLastError : null;
+  // ربط العميل: قيم غير سرّية (بصمة 12 hex + تاريخ ISO) تبقى بعد restart فيُشخَّص الرفض بدقة.
+  drControl.driveTokenClientFingerprint = typeof control.driveTokenClientFingerprint === "string" ? control.driveTokenClientFingerprint : null;
+  drControl.driveTokenFingerprint = typeof control.driveTokenFingerprint === "string" ? control.driveTokenFingerprint : null;
+  drControl.driveAuthorizedAt = typeof control.driveAuthorizedAt === "string" ? control.driveAuthorizedAt : null;
   drControl.driveBackup = control.driveBackup && typeof control.driveBackup === "object" ? control.driveBackup : null;
   drControl.driveFolderIdentity = control.driveFolderIdentity && typeof control.driveFolderIdentity === "object" ? control.driveFolderIdentity : null;
   // هوية مجلد Drive التسويقي (فيديوهات علنية فقط — منفصل عن driveFolderIdentity).
@@ -20368,6 +20383,9 @@ function buildControlState() {
     driveOAuthStates: drControl.driveOAuthStates.slice(-200),
     driveRefreshToken: drControl.driveRefreshToken,
     driveLastError: drControl.driveLastError,
+    driveTokenClientFingerprint: drControl.driveTokenClientFingerprint,
+    driveTokenFingerprint: drControl.driveTokenFingerprint,
+    driveAuthorizedAt: drControl.driveAuthorizedAt,
     driveBackup: drControl.driveBackup,
     driveFolderIdentity: drControl.driveFolderIdentity,
     // هوية مجلد Drive التسويقي (Task #21) — تصمد بعد restart فلا يُعاد البحث بالاسم كل مرة.

@@ -24,6 +24,7 @@ import {
   trimmedEnvValue,
 } from './drive-auth.mjs';
 import { DRIVE_OAUTH_REFRESH_TOKEN_ENV } from './cloud-lib.mjs';
+import { readRecordedBinding } from './token-binding.mjs';
 
 /** متغيّر بيئة اتصال قاعدة الحالة (تُفضَّل قراءة الرمز منها بدل نقل نص صريح). */
 export const DR_STATE_DATABASE_URL_ENV = 'DR_STATE_DATABASE_URL';
@@ -139,7 +140,8 @@ export async function loadRefreshTokenFromDatabase(env = process.env, options = 
   if (!encrypted) return { ok: false, code: 'refresh_token_not_found' };
   const plain = decryptDriveSecret(encrypted, env);
   if (!looksLikeGoogleRefreshToken(plain)) return { ok: false, code: 'refresh_token_undecryptable' };
-  return { ok: true, refreshToken: plain, source: 'state_database', encrypted: true, stateKey };
+  // الربط (بصمة العميل/تاريخ التفويض) يُقرأ من **نفس الصفّ** فلا طلب إضافي ولا قراءة ثانية.
+  return { ok: true, refreshToken: plain, source: 'state_database', encrypted: true, stateKey, binding: readRecordedBinding(value) };
 }
 
 /**
@@ -163,7 +165,7 @@ export async function resolveRefreshTokenSource(env = process.env, options = {})
   }
   if (options.loadFromDatabase === false) return { ok: false, code: 'no_refresh_token' };
   const db = await loadRefreshTokenFromDatabase(env, options);
-  if (db.ok) return { ok: true, refreshToken: db.refreshToken, source: db.source };
+  if (db.ok) return { ok: true, refreshToken: db.refreshToken, source: db.source, binding: db.binding ?? null };
   return { ok: false, code: db.code };
 }
 
@@ -181,5 +183,9 @@ export async function inspectRefreshTokenSource(env = process.env, options = {})
     stateDatabaseConfigured: Boolean(url),
     tokenKeyPresent: Boolean(env[DRIVE_TOKEN_ENCRYPTION_KEY_ENV]),
     envPlaintextPresent: Boolean(trimmedEnvValue(env[DRIVE_OAUTH_REFRESH_TOKEN_ENV])),
+    // ربط العميل: هل سُجِّل مع الرمز؟ (بصمة مقصوصة وتاريخ فقط — بلا أي سرّ).
+    tokenBindingRecorded: Boolean(resolved.ok && resolved.binding && resolved.binding.recorded),
+    authorizedAt: (resolved.ok && resolved.binding && resolved.binding.authorizedAt) || null,
+    storedClientFingerprint: (resolved.ok && resolved.binding && resolved.binding.clientFingerprint) || null,
   };
 }

@@ -29,6 +29,8 @@ const MODULES = [
   'key-vault-crypto.mjs',
   'retention.mjs',
   'token-source.mjs',
+  'token-binding.mjs',
+  'centerAlerts.mjs',
   'standalone-recovery.mjs',
   'recoveryPwa.mjs',
   'recoveryAuth.mjs',
