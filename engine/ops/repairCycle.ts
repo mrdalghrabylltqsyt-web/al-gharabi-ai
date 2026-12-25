@@ -188,6 +188,7 @@ export function actionForPlan(plan: PlanLike, incidentKind?: string | null): { a
     case 'verify_new_version': return { action: 'verify', detail: 'التحقق من ملفات النسخة الحالية وأن الملف المفقود من نسخة سابقة', safe: true };
     case 'verify_guard': return { action: 'verify', detail: `إعادة هجوم الحارس «${plan.guard}» على الخادم الحي`, safe: true };
     case 'verify_edge': return { action: 'verify', detail: `إعادة الفحص الخارجي (${plan.target}) والشهادة`, safe: true };
+    case 'verify_center': return { action: 'verify', detail: `إعادة فحص صحة مركز الاستعادة (${plan.target})`, safe: true };
     case 'verify_scope_setup': return { action: 'verify', detail: `التحقق هل النطاق ${plan.scope} مطلوب وممنوح`, safe: true };
     case 'verify_backup_speed': return { action: 'verify', detail: 'قياس أول نسخة بعد آخر ظهور', safe: true };
     case 'verify_route_speed': return { action: 'verify', detail: `إعادة الطلب ${plan.path} وقياس زمنه`, safe: true };
