@@ -1,0 +1,27 @@
+name: Ingestion webhook regression
+on:
+  pull_request:
+    paths:
+      - 'engine/social/webhook.ts'
+      - 'engine/tests/ingestion.webhook.regression.test.ts'
+      - '.github/workflows/ingestion-webhook-regression.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/social/webhook.ts'
+      - 'engine/tests/ingestion.webhook.regression.test.ts'
+      - '.github/workflows/ingestion-webhook-regression.yml'
+permissions:
+  contents: read
+jobs:
+  webhook-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npx tsx --test engine/tests/ingestion.webhook.regression.test.ts
