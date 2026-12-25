@@ -1,0 +1,23 @@
+name: Profit integrity audit safeguards
+on:
+  pull_request:
+    paths:
+      - 'engine/commercial/profitIntegrityAudit.ts'
+      - 'engine/tests/profit.integrity.audit.test.ts'
+      - '.github/workflows/profit-integrity-audit.yml'
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  profit-integrity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install tsx engine/tests/profit.integrity.audit.test.ts
+      - run: npx --no-install tsc --noEmit

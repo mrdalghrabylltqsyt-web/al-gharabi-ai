@@ -1,0 +1,12 @@
+import assert from 'node:assert/strict';
+import { auditProfitIntegrity } from '../commercial/profitIntegrityAudit';
+import type { CommercialSaleRecord } from '../commercial/commercialSales';
+const sale: CommercialSaleRecord = { id: 's1', leadId: 'l1', conversationId: 'c1', customerName: null, sourcePlatform: 'facebook', productId: 'p1', productName: 'ثلاجة', amount: 1000, recordedBy: 'owner', recordedAt: '2026-12-01T10:00:00Z' };
+const ret = { id: 'r1', saleId: 's1', amount: 700, reason: null, recordedBy: 'owner', recordedAt: '2026-12-02T10:00:00Z' };
+const exp = { id: 'e1', month: '2026-12', amount: 100, note: 'نقل', recordedBy: 'owner', recordedAt: '2026-12-02T10:00:00Z' };
+const codes = auditProfitIntegrity({ sales: [sale, sale], returns: [ret, ret, { ...ret, id: 'r2', amount: 600 }, { ...ret, id: 'r3', saleId: 'missing' }], expenses: [exp, exp] }).map(x => x.code);
+for (const code of ['duplicate_sale', 'duplicate_return', 'duplicate_expense', 'over_refund', 'unknown_sale_return', 'missing_cost_snapshot']) assert.ok(codes.includes(code), code);
+const clean = auditProfitIntegrity({ sales: [sale], returns: [], expenses: [] });
+assert.deepEqual(clean.map(x => x.code), ['missing_cost_snapshot']);
+assert.equal(auditProfitIntegrity({ sales: [], returns: [], expenses: [] }).length, 0);
+console.log('profit integrity audit safeguards passed');
