@@ -1981,6 +1981,23 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
     return data;
   },
 
+  /** مرتجعات الشهر المسجّلة (للمالك) — تشمل الملغى بوسمه، فلا يختفي أثر. */
+  async listProfitReturns(month?: string): Promise<any> {
+    const q = month ? `?month=${encodeURIComponent(month)}` : '';
+    const res = await fetch(`/api/owner/profit/returns${q}`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جلب المرتجعات');
+    return data;
+  },
+
+  /** إلغاء مرتجع بقيد عكسي موثّق (لا حذف): يبقى الأثر ويُستبعد من خصم الإيراد. */
+  async voidProfitReturn(id: string, reason: string): Promise<any> {
+    const res = await fetch(`/api/owner/profit/returns/${encodeURIComponent(id)}/void`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ reason }) });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر إلغاء المرتجع');
+    return data;
+  },
+
   /** جرد السجلات المالية التاريخية المستبعدة (للمالك) — قراءة فقط، لا حذف ولا تعديل. */
   async auditLegacyProfitExclusions(): Promise<any> {
     const res = await fetch('/api/owner/profit/legacy-exclusions', { headers: getAuthHeaders() });

@@ -30,18 +30,23 @@ export function ProfitLedgerPanel() {
   const [campaignId, setCampaignId] = useState('');
   const [voidingId, setVoidingId] = useState<string | null>(null);
   const [voidReason, setVoidReason] = useState('');
+  const [returns, setReturns] = useState<any>(null);
+  const [returnVoidId, setReturnVoidId] = useState<string | null>(null);
+  const [returnVoidReason, setReturnVoidReason] = useState('');
   const [legacyAudit, setLegacyAudit] = useState<any>(null);
   const [auditBusy, setAuditBusy] = useState(false);
 
   const load = useCallback(async () => {
     setBusy(true); setError(null);
     try {
-      const [expenses, stmt] = await Promise.all([
+      const [expenses, stmt, returnsList] = await Promise.all([
         apiService.listProfitExpenses(month),
         apiService.getProfitStatement(month),
+        apiService.listProfitReturns(month),
       ]);
       setList(expenses);
       setStatement(stmt?.statement || null);
+      setReturns(returnsList);
     } catch (e: any) {
       setError(e?.message || 'تعذر تحميل المصروفات والربح');
     } finally {
@@ -95,6 +100,22 @@ export function ProfitLedgerPanel() {
     }
   };
 
+  const submitReturnVoid = async (id: string) => {
+    const reason = returnVoidReason.trim();
+    if (reason.length < 3) { setError('سبب إلغاء المرتجع مطلوب (3 أحرف على الأقل).'); return; }
+    setBusy(true); setError(null);
+    try {
+      await apiService.voidProfitReturn(id, reason);
+      setReturnVoidId(null); setReturnVoidReason('');
+      setNote('أُلغي المرتجع بقيد عكسي موثّق — لم يُحذف، واستُبعد من خصم الإيراد وسقف البيع.');
+      await load();
+    } catch (e: any) {
+      setError(e?.message || 'تعذر إلغاء المرتجع');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const runLegacyAudit = async () => {
     setAuditBusy(true); setError(null);
     try {
@@ -113,6 +134,7 @@ export function ProfitLedgerPanel() {
   const campaignName = (id: string | null | undefined) => (id ? campaigns.find((c) => c.id === id)?.name || id : '—');
   const fmt = (n: unknown) => Number(n || 0).toLocaleString('ar-IQ');
   const reached = Boolean(limits?.expenses?.reached);
+  const returnRows: any[] = Array.isArray(returns?.returns) ? returns.returns : [];
 
   return (
     <section className="glass rounded-2xl p-5 space-y-3" dir="rtl" aria-label="مصروفات التسويق والربح">
@@ -163,7 +185,7 @@ export function ProfitLedgerPanel() {
           الربح: {statement?.status === 'verified' ? `صافي ${fmt(totals?.netProfit)} د.ع` : 'غير متاح (مدخلات ناقصة)'}
         </p>
         <p className="text-[10px] text-slate-500">
-          مسجّل: {fmt(totals?.expenses)} د.ع • ملغى: {fmt(totals?.voidedExpenses)} • ناقص: {missing.length} • {statement?.note || 'لا ربح بلا بيانات'}
+          مسجّل: {fmt(totals?.expenses)} د.ع • مصروف ملغى: {fmt(totals?.voidedExpenses)} • مرتجع ملغى: {fmt(totals?.voidedReturns)} • ناقص: {missing.length} • {statement?.note || 'لا ربح بلا بيانات'}
         </p>
         {reached && (
           <p className="text-[10px] text-amber-300 flex items-center gap-1 mt-1">
@@ -202,6 +224,43 @@ export function ProfitLedgerPanel() {
           </table>
         </div>
       )}
+      <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
+        <p className="text-[11px] font-bold text-slate-200">
+          مرتجعات الشهر: {fmt(returns?.count)} سجل • فعّال {fmt(returns?.totals?.activeAmount)} د.ع • ملغى {fmt(returns?.totals?.voidedCount)}
+        </p>
+        {returnRows.length === 0 ? (
+          <p className="text-[10px] text-slate-500">لا مرتجعات مسجّلة لهذا الشهر — غيابها لا يعني صفر إرجاع.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead><tr className="text-slate-400"><th className="text-right p-2">المبلغ</th><th className="text-right p-2">البيعة</th><th className="text-right p-2">السبب</th><th className="p-2">الحالة</th><th className="p-2">إجراء</th></tr></thead>
+              <tbody>
+                {returnRows.map((row) => (
+                  <tr key={row.id} className="border-t border-slate-800 text-slate-200">
+                    <td className="p-2">{fmt(row.amount)}</td>
+                    <td className="p-2 text-slate-400">{row.saleId}</td>
+                    <td className="p-2">{row.reason || '—'}</td>
+                    <td className="p-2 text-center">{row.voidedAt ? <span className="text-rose-300">ملغى: {row.voidReason}</span> : <span className="text-emerald-300">فعّال</span>}</td>
+                    <td className="p-2 text-center">
+                      {row.voidedAt ? '—' : returnVoidId === row.id ? (
+                        <span className="flex items-center gap-1 justify-center">
+                          <input value={returnVoidReason} onChange={(e) => setReturnVoidReason(e.target.value)} placeholder="سبب الإلغاء" className="w-28 text-[10px] rounded-lg bg-slate-950 border border-slate-700 text-slate-100 p-1" />
+                          <button type="button" onClick={() => void submitReturnVoid(row.id)} className="text-[10px] text-rose-300">تأكيد</button>
+                          <button type="button" onClick={() => { setReturnVoidId(null); setReturnVoidReason(''); }} className="text-[10px] text-slate-400">إلغاء</button>
+                        </span>
+                      ) : (
+                        <button type="button" onClick={() => setReturnVoidId(row.id)} className="text-[10px] text-rose-300">إلغاء بقيد عكسي</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="text-[10px] text-slate-500">المرتجع الملغى يبقى في السجل، ويُستبعد من خصم الإيراد ومن سقف قيمة البيع — لا حذف.</p>
+      </div>
+
       <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3 space-y-2">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <p className="text-[11px] font-bold text-slate-200">جرد السجلات المالية المستبعدة (قراءة فقط)</p>

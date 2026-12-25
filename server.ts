@@ -17844,14 +17844,15 @@ app.post("/api/owner/profit/returns", requireOwner, async (req, res) => {
         const replay = commercialReturns.find((r) => r.requestId === requestId);
         if (replay) return { status: 200, body: { success: true, return: replay, replayed: true, note: 'طلب مكرر بالمعرّف نفسه — أُعيد المرتجع المحفوظ.' } };
       }
-      const alreadyReturned = commercialReturns.filter((r) => r.saleId === saleId).reduce((sum, r) => sum + Number(r.amount), 0);
+      // الملغى بقيد عكسي لا يستهلك سقف قيمة البيع: الإلغاء يعيد المساحة بلا حذف.
+      const alreadyReturned = commercialReturns.filter((r) => !r.voidedAt && r.saleId === saleId).reduce((sum, r) => sum + Number(r.amount), 0);
       if (alreadyReturned + amount.amount > Number(sale.amount)) {
         throw new CommercialLedgerError(409, 'RETURN_EXCEEDS_SALE', `المرتجعات المسجّلة (${alreadyReturned}) + هذا المرتجع تتجاوز قيمة البيع (${sale.amount}).`);
       }
       const nowIso = new Date().toISOString();
       const record = buildProfitReturn({ id: workspaceId('pret'), saleId, amount: amount.amount, reason: req.body?.reason, requestId: requestId || null, recordedBy: user.id, recordedAt: nowIso });
       if (!record) throw new CommercialLedgerError(400, 'RETURN_INVALID', 'مرتجع غير صالح: يلزم مبلغ صحيح موجب.');
-      const duplicate = commercialReturns.find((r) => r.saleId === saleId && r.amount === record.amount
+      const duplicate = commercialReturns.find((r) => !r.voidedAt && r.saleId === saleId && r.amount === record.amount
         && Math.abs(Date.parse(r.recordedAt) - Date.parse(nowIso)) <= DUPLICATE_FINANCE_WINDOW_MS);
       if (duplicate) throw new CommercialLedgerError(409, 'DUPLICATE_RETURN', `مرتجع مطابق سُجّل قبل قليل (${duplicate.id}).`);
       const pending = [record, ...commercialReturns].slice(0, COMMERCIAL_MAX_PROFIT_ROWS);
@@ -17861,6 +17862,57 @@ app.post("/api/owner/profit/returns", requireOwner, async (req, res) => {
     });
     if (result.status === 201) audit(user.id, 'profit_return_recorded', `${(result.body as any).return.saleId}:${(result.body as any).return.amount}`);
     return res.status(result.status).json(result.body);
+  } catch (error) {
+    return respondCommercialLedgerError(res, error);
+  }
+});
+
+/** قائمة المرتجعات (قراءة) — تشمل الملغى بوسمه، فلا يختفي أثر من السجل. */
+app.get("/api/owner/profit/returns", requireOwner, (req, res) => {
+  const requested = typeof req.query.month === "string" ? req.query.month.trim() : "";
+  const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(requested) ? requested : "";
+  const rows = commercialReturns.filter((r) => {
+    if (!month) return true;
+    return commercialSales.some((s) => s.id === r.saleId && monthKeyOf(s.recordedAt) === month);
+  });
+  res.json({
+    success: true,
+    month: month || null,
+    count: rows.length,
+    returns: rows.slice(0, 500),
+    totals: {
+      activeAmount: rows.filter((r) => !r.voidedAt).reduce((sum, r) => sum + Number(r.amount), 0),
+      voidedCount: rows.filter((r) => Boolean(r.voidedAt)).length,
+    },
+    limits: {
+      max: COMMERCIAL_MAX_PROFIT_ROWS,
+      stored: commercialReturns.length,
+      reached: commercialReturns.length >= COMMERCIAL_MAX_PROFIT_ROWS,
+      noteAr: 'السقف معلن: عند بلوغه يُسقَط الأقدم عند الكتابة، فصدّر الفترة قبل بلوغه.',
+    },
+  });
+});
+
+/** إلغاء مرتجع بقيد عكسي موثّق (لا حذف): يبقى الأثر ويُستبعد من خصم الإيراد وسقف البيع. */
+app.post("/api/owner/profit/returns/:id/void", requireOwner, async (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const reason = cleanText(req.body?.reason, 200);
+  if (!reason || reason.trim().length < 3) {
+    return res.status(400).json({ success: false, code: 'RETURN_VOID_REASON_REQUIRED', error: 'سبب إلغاء المرتجع مطلوب (3 أحرف على الأقل) — لا إلغاء بلا أثر.' });
+  }
+  try {
+    const updated = await withCommercialLedgerLock(async () => {
+      const index = commercialReturns.findIndex((r) => r.id === req.params.id);
+      if (index < 0) throw new CommercialLedgerError(404, 'RETURN_NOT_FOUND', 'مرتجع غير موجود بهذا المعرّف.');
+      if (commercialReturns[index].voidedAt) throw new CommercialLedgerError(409, 'RETURN_ALREADY_VOIDED', 'المرتجع ملغى سابقاً.');
+      const next: ProfitReturnRecord = { ...commercialReturns[index], voidedAt: new Date().toISOString(), voidedBy: user.id, voidReason: reason };
+      const pending = commercialReturns.map((r, i) => (i === index ? next : r));
+      await persistCommercialLedgerStrict({ returns: pending });
+      commercialReturns = pending;
+      return next;
+    });
+    audit(user.id, 'profit_return_voided', `${updated.id}:${updated.amount}`);
+    return res.json({ success: true, return: updated, note: 'أُلغي بقيد عكسي: لم يُحذف، واستُبعد من خصم الإيراد ومن سقف قيمة البيع.' });
   } catch (error) {
     return respondCommercialLedgerError(res, error);
   }
@@ -17927,8 +17979,10 @@ app.get("/api/owner/profit/statement", requireOwner, (req, res) => {
     inputs: {
       expensesInMonth: commercialExpenses.filter((e) => e.month === month && !e.voidedAt).length,
       voidedExpensesInMonth: commercialExpenses.filter((e) => e.month === month && Boolean(e.voidedAt)).length,
-      returnsInMonth: commercialReturns.filter((r) => commercialSales.some((s) => s.id === r.saleId && monthKeyOf(s.recordedAt) === month)).length,
+      returnsInMonth: commercialReturns.filter((r) => !r.voidedAt && commercialSales.some((s) => s.id === r.saleId && monthKeyOf(s.recordedAt) === month)).length,
+      voidedReturnsInMonth: commercialReturns.filter((r) => Boolean(r.voidedAt) && commercialSales.some((s) => s.id === r.saleId && monthKeyOf(s.recordedAt) === month)).length,
       returnsAllTime: commercialReturns.length,
+      voidedReturnsAllTime: commercialReturns.filter((r) => Boolean(r.voidedAt)).length,
       productsWithCost: workspace.products.filter(withCost).length,
       productsSoldWithCost: workspace.products.filter((p: any) => soldProductIds.has(String(p?.id)) && withCost(p)).length,
     },

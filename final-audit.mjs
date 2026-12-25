@@ -6585,7 +6585,7 @@ add('watcher-advisory-not-authority',
     server.includes('/api/owner/profit/expenses/:id/void') &&
     server.includes("code: 'VOID_REASON_REQUIRED'") &&
     read('engine/commercial/profitAccounting.ts').includes('voidedExpenses: voidedExpenses.length') &&
-    server.includes('commercialReturns.filter((r) => r.saleId === saleId)') &&
+    server.includes('commercialReturns.filter((r) => !r.voidedAt && r.saleId === saleId)') &&
     read('src/components/agent/ProfitLedgerPanel.tsx').includes('listProfitExpenses') &&
     read('engine/tests/commercial.ledger.durability.test.ts').includes('نفس الإيراد في تقرير الشهر'),
     'لا حذف ولا صمت: الإلغاء قيد عكسي موثّق، والسقوف معلنة، وتقرير الشهر وبند الربح يتفقان على الإيراد بعد استبعاد المبالغ غير الصالحة');
@@ -6604,6 +6604,22 @@ add('watcher-advisory-not-authority',
     pkg.scripts['test:commercial-legacy-exclusions'] === 'tsx engine/tests/commercial.legacy.exclusions.test.ts' &&
     read('engine/tests/commercial.legacy.exclusions.test.ts').includes('بصمة commercial.json لم تتغيّر'),
     'السجلات المالية المستبعدة تُرى بمعرّفها وسببها من اللقطة الخام (لا من الذاكرة التي أسقطتها) — قراءة فقط، بلا حذف ولا تعديل، وبلا ادعاء مطابقة سجلات المعرض، وخارج الفحص الدوري فلا توقظ Neon');
+  // 18) إلغاء المرتجع بقيد عكسي: لا حذف، ويُستبعد من الخصم والتقرير ومالية الحملة، ويعيد سقف البيع.
+  add('profit-return-void-reversal',
+    server.includes('/api/owner/profit/returns/:id/void') &&
+    server.includes("code: 'RETURN_VOID_REASON_REQUIRED'") &&
+    server.includes("'RETURN_ALREADY_VOIDED'") &&
+    server.includes('await persistCommercialLedgerStrict({ returns: pending })') &&
+    server.includes('/api/owner/profit/returns", requireOwner') &&
+    read('engine/commercial/profitAccounting.ts').includes('if (record.voidedAt) { if (sale) voidedReturns += 1; continue; }') &&
+    read('engine/commercial/profitAccounting.ts').includes('voidedReturns, netProfit') &&
+    read('engine/commercial/campaignAttribution.ts').includes('if (r?.voidedAt) continue;') &&
+    read('engine/tests/commercial.returns.void.test.ts').includes('الإلغاء يعيد سقف قيمة البيع') &&
+    read('engine/tests/commercial.returns.void.test.ts').includes('المرتجع ما زال فعّالاً بعد الفشل') &&
+    read('engine/tests/commercial.returns.void.test.ts').includes('لا حذف: السجلان موجودان وملغيان') &&
+    (pkg.scripts['test'] || '').includes('test:commercial-returns-void') &&
+    pkg.scripts['test:commercial-returns-void'] === 'tsx engine/tests/commercial.returns.void.test.ts',
+    'المرتجع له إلغاء بقيد عكسي موثّق مثل المصروف: يُحفظ قبل الرد (503 عند الفشل بلا تغيير رقم)، يبقى في السجل، يُستبعد من خصم الإيراد والتقرير ومالية الحملة، ويعيد سقف قيمة البيع — يثبته اختبار محاسبي مع SIGKILL');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

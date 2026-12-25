@@ -203,6 +203,8 @@ export function buildCampaignFinance(input: {
   for (const r of input.returns || []) {
     const saleId = String(r?.saleId || '');
     if (!saleId || !isValidIqdAmount(r?.amount)) continue;
+    // الملغى بقيد عكسي لا يُخصم من إيراد الحملة (يبقى في السجل).
+    if (r?.voidedAt) continue;
     returnsBySale.set(saleId, (returnsBySale.get(saleId) || 0) + Number(r.amount));
   }
 
