@@ -23,7 +23,20 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 244 مجموعة · `final-audit` = 1989 فحصاً.
+**الأعداد الحالية:** `npm test` = 245 مجموعة · `final-audit` = 2000 فحصاً.
+
+**مركز الاستعادة المستقل — اكتشاف البنية والنقاط (2026-12-25):** `no_structure` كان يُجمّع ثلاث حالات
+مختلفة: مجلد فرعي متأخر غائب (key-vault/staging/recovery)، جذر أُعيدت تسميته فلم يجده البحث بالاسم، أو جذر
+غير مرئي لهذا العميل. الآن `drive-client.mjs`: `listChildren` يتابع `nextPageToken` ويعلن `truncated`،
+`ensureStructure` في وضع القراءة يُعلن `missingSubdirs` بدل الفشل، و`findStructureRootBySignature` يجد الجذر
+بعلامة `history`/`current`، والأكواد صريحة (`drive_root_missing`، `history_missing`). و`DriveStore` يقرأ
+`storedIdentity` من صف التحكّم (`driveFolderIdentity`) قبل البحث بالاسم، ويقرأ بيانات النقاط بمتوازٍ 6
+(`mapLimit`). و`standalone-recovery.listRecoveryPoints(store, {mode:'adaptive', fullVerifyLimit:3})` يتحقق
+بصمياً من أحدث 3 نقاط فقط والباقي تحقق **حضور** (سرد واحد لكل نقطة، بلا تنزيل حزم) ويُعلن `presenceVerified`.
+مسار `/api/drive/diagnostics` (للمالك، محميّ) يعطي حكماً واحداً + إجراءً دقيقاً + حساباً مقنّعاً.
+**عند إضافة مسار يكشف بنية/حساب Drive: أضفه في `RECOVERY_CENTER_DIAGNOSTIC_PATHS`.** الاختبار:
+`test:dr-recovery-center-structure` (62 فحصاً: بنية قديمة، جذر مُعاد تسميته، هوية من القاعدة، أكواد الأخطاء،
+سقف طلبات، قراءة فقط، استقلال بلا قاعدة) + فحوص `dr-structure-*`/`dr-points-*` في final-audit.
 
 **الإقلاع الآمن عند تعذّر القاعدة (2026-12-20، `engine/storage/bootRecovery.ts`):** لم يعد تعذّر تحميل
 الحالة من Postgres يُسقط العملية. الخادم يقلع في **وضع صيانة آمن**: `/healthz`=200 مع `mode=maintenance`
@@ -277,7 +290,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (1989 فحصاً)
+npm run final-audit    # node final-audit.mjs (2000 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
