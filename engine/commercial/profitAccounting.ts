@@ -11,6 +11,9 @@
  */
 import type { CommercialSaleRecord } from './commercialSales';
 import { monthKeyOf } from './commercialSales';
+import { isValidIqdAmount } from './money';
+
+export type ExpenseAttribution = 'owner_asserted' | 'unattributed';
 
 export interface ProfitExpense {
   id: string;
@@ -18,6 +21,15 @@ export interface ProfitExpense {
   month: string;
   amount: number;
   note: string;
+  /** حملة المصروف: إقرار المالك فقط (لا دليل إعلاني آلي) — أو غير منسوب. */
+  campaignId?: string | null;
+  campaignAttribution?: ExpenseAttribution;
+  /** مفتاح منع تكرار الطلب نفسه. */
+  requestId?: string | null;
+  /** إلغاء بقيد عكسي موثّق: لا حذف، ويُستبعد من حساب الشهر. */
+  voidedAt?: string | null;
+  voidedBy?: string | null;
+  voidReason?: string | null;
   recordedBy: string;
   recordedAt: string;
 }
@@ -27,6 +39,7 @@ export interface ProfitReturnRecord {
   saleId: string;
   amount: number;
   reason: string | null;
+  requestId?: string | null;
   recordedBy: string;
   recordedAt: string;
 }
@@ -50,7 +63,7 @@ export interface ProfitLine {
 }
 
 export interface ProfitMissingInput {
-  code: 'cost_missing' | 'return_unknown_sale' | 'no_sales' | 'invalid_return' | 'invalid_expense' | 'invalid_sale';
+  code: 'cost_missing' | 'return_unknown_sale' | 'no_sales' | 'invalid_return' | 'invalid_expense' | 'invalid_sale' | 'over_refund';
   saleId?: string;
   detailAr: string;
 }
@@ -70,6 +83,8 @@ export interface ProfitStatement {
     /** ربح إجمالي ضمن الصفقات ذات تكلفة معروفة فقط (ليس صافي ربح). */
     grossProfitKnownScope: number | null;
     expenses: number;
+    /** مصروفات ملغاة (قيد عكسي) استُبعدت من الشهر — عدد فقط. */
+    voidedExpenses: number;
     /** صافي الربح؛ لا يُملأ إلا بحالة verified. */
     netProfit: number | null;
   };
@@ -79,33 +94,73 @@ export interface ProfitStatement {
 }
 
 const isPositiveSafeInt = (v: unknown): v is number => Number.isSafeInteger(Number(v)) && Number(v) > 0;
-const isSafeAmount = (v: unknown): boolean => Number.isSafeInteger(Number(v)) && Number(v) >= 0;
+const isSafeAmount = (v: unknown): boolean => isValidIqdAmount(v, { min: 0 });
 
 /** مصروف مسجّل: مبلغ موجب صحيح آمن + شهر صحيح + بيان غير فارغ. */
-export function buildProfitExpense(input: { id: string; month: unknown; amount: unknown; note: unknown; recordedBy: string; recordedAt: string }): ProfitExpense | null {
+export function buildProfitExpense(input: {
+  id: string;
+  month: unknown;
+  amount: unknown;
+  note: unknown;
+  campaignId?: unknown;
+  requestId?: unknown;
+  recordedBy: string;
+  recordedAt: string;
+}): ProfitExpense | null {
   const month = String(input?.month ?? '').trim();
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) return null;
   if (!isPositiveSafeInt(input?.amount)) return null;
   const note = String(input?.note ?? '').trim().slice(0, 200);
   if (!note) return null;
-  return { id: String(input.id), month, amount: Number(input.amount), note, recordedBy: String(input.recordedBy), recordedAt: String(input.recordedAt) };
+  const campaignId = input.campaignId == null || String(input.campaignId).trim() === '' ? null : String(input.campaignId).trim();
+  const requestId = input.requestId == null || String(input.requestId).trim() === '' ? null : String(input.requestId).trim().slice(0, 100);
+  return {
+    id: String(input.id), month, amount: Number(input.amount), note,
+    campaignId,
+    campaignAttribution: campaignId ? 'owner_asserted' : 'unattributed',
+    requestId,
+    voidedAt: null, voidedBy: null, voidReason: null,
+    recordedBy: String(input.recordedBy), recordedAt: String(input.recordedAt),
+  };
 }
 
 /** مرتجع مسجّل: مبلغ موجب صحيح آمن مرتبط ببيعة موجودة. */
-export function buildProfitReturn(input: { id: string; saleId: unknown; amount: unknown; reason?: unknown; recordedBy: string; recordedAt: string }): ProfitReturnRecord | null {
+export function buildProfitReturn(input: {
+  id: string;
+  saleId: unknown;
+  amount: unknown;
+  reason?: unknown;
+  requestId?: unknown;
+  recordedBy: string;
+  recordedAt: string;
+}): ProfitReturnRecord | null {
   const saleId = String(input?.saleId ?? '').trim();
   if (!saleId) return null;
   if (!isPositiveSafeInt(input?.amount)) return null;
   const reason = input.reason == null || String(input.reason).trim() === '' ? null : String(input.reason).trim().slice(0, 200);
-  return { id: String(input.id), saleId, amount: Number(input.amount), reason, recordedBy: String(input.recordedBy), recordedAt: String(input.recordedAt) };
+  const requestId = input.requestId == null || String(input.requestId).trim() === '' ? null : String(input.requestId).trim().slice(0, 100);
+  return { id: String(input.id), saleId, amount: Number(input.amount), reason, requestId, recordedBy: String(input.recordedBy), recordedAt: String(input.recordedAt) };
 }
 
 export function normalizeProfitExpense(raw: any): ProfitExpense | null {
-  return raw && typeof raw === 'object' ? buildProfitExpense({ id: String(raw.id ?? ''), month: raw.month, amount: raw.amount, note: raw.note, recordedBy: String(raw.recordedBy ?? 'unknown'), recordedAt: String(raw.recordedAt ?? '') }) : null;
+  if (!raw || typeof raw !== 'object') return null;
+  const base = buildProfitExpense({
+    id: String(raw.id ?? ''), month: raw.month, amount: raw.amount, note: raw.note,
+    campaignId: raw.campaignId, requestId: raw.requestId,
+    recordedBy: String(raw.recordedBy ?? 'unknown'), recordedAt: String(raw.recordedAt ?? ''),
+  });
+  if (!base) return null;
+  // حقول الإلغاء تُحفظ كما هي (لا حذف ولا فقدان أثر).
+  return {
+    ...base,
+    voidedAt: typeof raw.voidedAt === 'string' && raw.voidedAt ? raw.voidedAt : null,
+    voidedBy: typeof raw.voidedBy === 'string' && raw.voidedBy ? raw.voidedBy : null,
+    voidReason: typeof raw.voidReason === 'string' && raw.voidReason ? raw.voidReason : null,
+  };
 }
 
 export function normalizeProfitReturn(raw: any): ProfitReturnRecord | null {
-  return raw && typeof raw === 'object' ? buildProfitReturn({ id: String(raw.id ?? ''), saleId: raw.saleId, amount: raw.amount, reason: raw.reason, recordedBy: String(raw.recordedBy ?? 'unknown'), recordedAt: String(raw.recordedAt ?? '') }) : null;
+  return raw && typeof raw === 'object' ? buildProfitReturn({ id: String(raw.id ?? ''), saleId: raw.saleId, amount: raw.amount, reason: raw.reason, requestId: raw.requestId, recordedBy: String(raw.recordedBy ?? 'unknown'), recordedAt: String(raw.recordedAt ?? '') }) : null;
 }
 
 /**
@@ -124,7 +179,7 @@ export function buildProfitStatement(input: {
     month,
     currency: 'IQD',
     lines: [],
-    totals: { salesCount: 0, contractedSales: 0, returns: 0, netRevenue: 0, knownCosts: 0, grossProfitKnownScope: null, expenses: 0, netProfit: null },
+    totals: { salesCount: 0, contractedSales: 0, returns: 0, netRevenue: 0, knownCosts: 0, grossProfitKnownScope: null, expenses: 0, voidedExpenses: 0, netProfit: null },
     status: 'incomplete',
     missingInputs: [{ code: 'no_sales', detailAr: 'لا توجد مبيعات مسجّلة في هذا الشهر — لا يُعلن أي ربح.' }],
     note: 'لا ربح بلا بيانات: قيمة المبيعات ليست صافي ربح.',
@@ -159,6 +214,13 @@ export function buildProfitStatement(input: {
     if (!sale) { missing.push({ code: 'return_unknown_sale', saleId: record.saleId, detailAr: 'مرتجع مرتبط ببيعة غير موجودة في هذا الشهر — لم يُحسب في الإيراد.' }); continue; }
     returnsBySale.set(record.saleId, (returnsBySale.get(record.saleId) || 0) + Number(record.amount));
   }
+  // مرتجع يتجاوز قيمة البيع: يُكشف بدل إخفائه بالقصّ (القصّ يبقى حمايةً للجمع).
+  for (const [saleId, refunded] of returnsBySale) {
+    const sale = monthSales.find((s) => s.id === saleId);
+    if (sale && refunded > Number(sale.amount)) {
+      missing.push({ code: 'over_refund', saleId, detailAr: 'مجموع المرتجعات يتجاوز قيمة البيع — راجع السجل.' });
+    }
+  }
 
   const lines: ProfitLine[] = monthSales.map((sale) => {
     const revenue = Number(sale.amount);
@@ -181,7 +243,9 @@ export function buildProfitStatement(input: {
   });
 
   const monthExpenses = (input.expenses || []).filter((e) => e && e.month === month);
+  const voidedExpenses = monthExpenses.filter((e) => Boolean(e.voidedAt));
   const validExpenses = monthExpenses.filter((e) => {
+    if (e.voidedAt) return false;
     if (isSafeAmount(e.amount)) return true;
     missing.push({ code: 'invalid_expense', detailAr: 'مصروف بمبلغ غير صالح — لم يُحسب.' });
     return false;
@@ -202,7 +266,7 @@ export function buildProfitStatement(input: {
     month,
     currency: 'IQD',
     lines,
-    totals: { salesCount: lines.length, contractedSales, returns: totalReturns, netRevenue, knownCosts, grossProfitKnownScope, expenses, netProfit },
+    totals: { salesCount: lines.length, contractedSales, returns: totalReturns, netRevenue, knownCosts, grossProfitKnownScope, expenses, voidedExpenses: voidedExpenses.length, netProfit },
     status,
     missingInputs: lines.length === 0 ? [{ code: 'no_sales', detailAr: 'لا توجد مبيعات مسجّلة في هذا الشهر — لا يُعلن أي ربح.' }, ...missing] : missing,
     note: status === 'verified'

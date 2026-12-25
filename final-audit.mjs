@@ -5948,7 +5948,7 @@ add('watcher-advisory-not-authority',
       salesSrc.includes('if (!productName) return null'),
       'سجل البيع يرفض مبلغاً غير موجب أو بلا اسم منتج (لا بيع وهمي)');
     add('b8-sales-no-new-table',
-      server.includes('sales: commercialSales.slice(0, COMMERCIAL_MAX_SALES)') &&
+      server.includes('sales: sales.slice(0, COMMERCIAL_MAX_SALES)') &&
       server.includes('commercialSales = Array.isArray(raw.sales)'),
       'سجل المبيعات يُحفظ داخل مفتاح commercial القائم (بلا جدول قاعدة بيانات جديد)');
     add('b8-sales-routes-authz',
@@ -6543,13 +6543,52 @@ add('watcher-advisory-not-authority',
   add('profit-statement-honest',
     server.includes('/api/owner/profit/statement') &&
     server.includes('buildProfitStatement({ monthKey: month') &&
-    server.includes('profitExpenses: commercialExpenses.slice(-COMMERCIAL_MAX_PROFIT_ROWS)') &&
+    server.includes('profitExpenses: expenses.slice(0, COMMERCIAL_MAX_PROFIT_ROWS)') &&
     server.includes('purchaseCost') &&
     read('engine/commercial/profitAccounting.ts').includes("netProfit = status === 'verified'") &&
     read('engine/commercial/profitAccounting.ts').includes("'cost_missing'") &&
     (pkg.scripts['test'] || '').includes('test:profit-accounting') &&
     read('engine/tests/profit.accounting.test.ts').includes('لا يُعلن صافٍ بلا تكلفة'),
     'الربح لا يُعلن إلا بكل المدخلات المسجّلة: قيمة المبيعات ليست صافي ربح، والمرتجعات والمصروفات وتكلفة الشراء موصولة من بيانات المالك المحفوظة');
+  // 13) عقد الحفظ المالي: لا إعلان قيد قبل حفظه، وفشل الحفظ 503 بلا تغيير رصيد.
+  add('finance-write-before-claim',
+    server.includes('persistCommercialLedgerStrict') &&
+    server.includes('await persistCommercialLedgerStrict({ expenses: pending })') &&
+    server.includes("code: 'PERSIST_FAILED'") &&
+    server.includes('withCommercialLedgerLock') &&
+    server.includes('withCommercialLedgerLock(async () => {\n      await storageAdapter.write(COMMERCIAL_LEAD_STATE_KEY, commercialStateSnapshot());') &&
+    read('engine/tests/commercial.ledger.durability.test.ts').includes("failed.body.code === 'PERSIST_FAILED'") &&
+    read('engine/tests/commercial.ledger.durability.test.ts').includes('الرصيد لم يتغيّر بعد الفشل') &&
+    (pkg.scripts['test'] || '').includes('test:commercial-ledger'),
+    'القيود المالية تُحفظ قبل الرد: فشل الكتابة 503 PERSIST_FAILED بلا ادعاء تسجيل ولا تغيير رصيد، وقفل واحد يمنع فقدان التزامن — يثبته اختبار خادم حقيقي مع SIGKILL');
+  // 14) إسناد الحملة ثلاث حالات منفصلة، والدليل من معرّفات المزوّد لا من المنتج.
+  add('campaign-attribution-three-states',
+    read('engine/commercial/campaignAttribution.ts').includes("export type CampaignAttribution = 'verified' | 'owner_asserted' | 'unattributed'") &&
+    read('engine/commercial/campaignAttribution.ts').includes('CAMPAIGN_EVIDENCE_MISMATCH') &&
+    server.includes('resolveCampaignAttribution({') &&
+    server.includes('campaignAttribution: attribution.attribution') &&
+    server.includes('/api/ai/marketing-campaigns/:id/finance') &&
+    read('engine/tests/campaign.attribution.test.ts').includes('نشر محاكى ليس دليلاً') &&
+    read('engine/tests/commercial.ledger.durability.test.ts').includes("attribution?.campaignAttribution === 'verified'"),
+    'الإسناد ثلاث حالات: verified بسلسلة دليل تعليق←منشور←حملة، owner_asserted بإقرار المالك، unattributed بلا اشتقاق من المنتج — والتعارض يُرفض ولا يُرجَّح');
+  // 15) الدينار العراقي الصحيح فقط في كل كتابة مالية.
+  add('integer-iqd-only',
+    read('engine/commercial/money.ts').includes('IQD_MAX_AMOUNT') &&
+    read('engine/commercial/money.ts').includes("'AMOUNT_NOT_INTEGER'") &&
+    server.includes('normalizeIqdAmount(req.body?.amount)') &&
+    read('engine/commercial/commercialSales.ts').includes('isValidIqdAmount(input.amount)') &&
+    read('engine/tests/commercial.money.test.ts').includes('750000.5') &&
+    read('engine/tests/commercial.ledger.durability.test.ts').includes('بيع كسري => 400 AMOUNT_NOT_INTEGER'),
+    'مبلغ واحد للجميع: دينار صحيح فقط بلا كسور ولا boolean ولا خارج المدى — البيع والمصروف والمرتجع والتقارير تستخدم القاعدة نفسها');
+  // 16) الإلغاء بقيد عكسي والقراءة والسقوف المعلنة وتقرير لا يتناقض مع الربح.
+  add('profit-ledger-void-and-limits',
+    server.includes('/api/owner/profit/expenses/:id/void') &&
+    server.includes("code: 'VOID_REASON_REQUIRED'") &&
+    read('engine/commercial/profitAccounting.ts').includes('voidedExpenses: voidedExpenses.length') &&
+    server.includes('commercialReturns.filter((r) => r.saleId === saleId)') &&
+    read('src/components/agent/ProfitLedgerPanel.tsx').includes('listProfitExpenses') &&
+    read('engine/tests/commercial.ledger.durability.test.ts').includes('نفس الإيراد في تقرير الشهر'),
+    'لا حذف ولا صمت: الإلغاء قيد عكسي موثّق، والسقوف معلنة، وتقرير الشهر وبند الربح يتفقان على الإيراد بعد استبعاد المبالغ غير الصالحة');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

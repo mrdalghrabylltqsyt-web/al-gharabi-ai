@@ -1,0 +1,30 @@
+name: Commercial ledger integrity
+on:
+  pull_request:
+    paths:
+      - 'engine/commercial/**'
+      - 'engine/tests/commercial.*'
+      - 'engine/tests/campaign.*'
+      - 'engine/tests/profit.accounting.test.ts'
+      - 'server.ts'
+      - 'src/components/agent/ProfitLedgerPanel.tsx'
+      - '.github/workflows/commercial-ledger-integrity.yml'
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  ledger:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx --no-install tsx engine/tests/commercial.money.test.ts
+      - run: npx --no-install tsx engine/tests/campaign.attribution.test.ts
+      - run: npx --no-install tsx engine/tests/profit.accounting.test.ts
+      - run: npx --no-install tsx engine/tests/commercial.ledger.durability.test.ts
+      - run: npx --no-install tsc --noEmit

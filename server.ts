@@ -100,8 +100,12 @@ import {
   buildCommercialSaleRecord,
   normalizeCommercialSaleRecord,
   buildMonthlyCommercialReport,
+  summarizeSaleAttribution,
   monthKeyOf,
 } from "./engine/commercial/commercialSales";
+import { buildVerifiedLeadCohort } from "./engine/commercial/verifiedCohort";
+import { normalizeIqdAmount, isValidIqdAmount } from "./engine/commercial/money";
+import { resolveCampaignAttribution, buildCampaignFinance, type CampaignAttribution } from "./engine/commercial/campaignAttribution";
 import { buildProfitStatement, buildProfitExpense, buildProfitReturn, normalizeProfitExpense, normalizeProfitReturn, type ProfitExpense, type ProfitReturnRecord } from "./engine/commercial/profitAccounting";
 import {
   type JobAutomationState,
@@ -10558,32 +10562,122 @@ function commercialNegotiationLimits(): CommercialNegotiationLimits {
   });
 }
 
+/** قيود مالية مكتوبة من المالك: لا تُعلن قبل حفظها، ولا تُكتب فوق بعضها بترتيب مفقود. */
+const DUPLICATE_FINANCE_WINDOW_MS = 2 * 60 * 1000;
+
+/**
+ * عقد الحفظ المالي: كل عملية READ-MODIFY-WRITE تمرّ عبر قفل واحد، وتُحفظ **قبل** تعديل
+ * الذاكرة، فلا يُعلن 201 لقيد ضاع ولا يطمس طلبٌ متزامن طلباً آخر.
+ */
+let commercialLedgerLock: Promise<unknown> = Promise.resolve();
+function withCommercialLedgerLock<T>(work: () => Promise<T>): Promise<T> {
+  const run = commercialLedgerLock.then(work, work);
+  commercialLedgerLock = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+/** خطأ مالي مقصود: يحمل رمز الرد الصريح فلا يتحول إلى 500 عام. */
+class CommercialLedgerError extends Error {
+  constructor(public status: number, public code: string, message: string) {
+    super(message);
+    this.name = 'CommercialLedgerError';
+  }
+}
+
+/** ردّ فشل الحفظ: لا ادعاء تسجيل، ولا تغيير رصيد — القيد لم يُحفظ. */
+function respondCommercialLedgerError(res: express.Response, error: unknown): express.Response {
+  if (error instanceof CommercialLedgerError) {
+    return res.status(error.status).json({ success: false, code: error.code, error: error.message });
+  }
+  console.error('[commercial-ledger] persist_failed', String((error as any)?.code || (error as any)?.message || error).slice(0, 120));
+  return res.status(503).json({
+    success: false,
+    code: 'PERSIST_FAILED',
+    retryable: true,
+    error: 'لم يُحفظ القيد على القرص، فلم يُسجَّل شيء ولم يتغيّر أي رصيد. أعد المحاولة بعد عودة التخزين.',
+  });
+}
+
+/**
+ * لقطة مفتاح `commercial` كاملاً. تُبنى من الحالة الحالية أو من نسخة معلّقة أثناء
+ * الحفظ (pending) فلا تُكتب نصف عملية.
+ */
+function commercialStateSnapshot(pending: {
+  leads?: CommercialLead[];
+  expenses?: ProfitExpense[];
+  returns?: ProfitReturnRecord[];
+  sales?: CommercialSaleRecord[];
+} = {}) {
+  const leads = pending.leads ?? commercialLeads;
+  const expenses = pending.expenses ?? commercialExpenses;
+  const returns = pending.returns ?? commercialReturns;
+  const sales = pending.sales ?? commercialSales;
+  return {
+    leads: leads.slice(0, COMMERCIAL_MAX_LEADS),
+    // مفتاح الإيقاف الطارئ يُحفظ مع سجل العملاء (نفس المحوّل/المفتاح) فيصمد بعد restart.
+    killSwitch: { enabled: commercialBrainEnabled, killAt: commercialBrainKillAt, killBy: commercialBrainKillBy, killReason: commercialBrainKillReason },
+    // PR-S2: وضع الإرسال + مسودات صندوق الزبائن + قرارات المالك (لا جداول جديدة).
+    sendMode: commercialSendMode,
+    drafts: commercialDrafts.slice(0, COMMERCIAL_MAX_DRAFTS),
+    ownerDecisions: commercialOwnerDecisions.slice(0, COMMERCIAL_MAX_DECISIONS),
+    // B8: سجل المبيعات المرتبط بالمحادثة (بلا جدول جديد — نفس المفتاح).
+    sales: sales.slice(0, COMMERCIAL_MAX_SALES),
+    profitExpenses: expenses.slice(0, COMMERCIAL_MAX_PROFIT_ROWS),
+    profitReturns: returns.slice(0, COMMERCIAL_MAX_PROFIT_ROWS),
+    // PR-A: طلبات الموافقة على الإرسال الآلي (بلا إرسال) — تصمد بعد restart.
+    outboundApprovals: outboundApprovals.slice(0, OUTBOUND_APPROVALS_MAX),
+    // N2: قفل دورة العقل التجاري يُحفظ هنا (بلا سرّ) فيصمد/يُبطل صراحةً عند الإغلاق.
+    lease: commercialLease,
+    // PR-B (B4): آخر دورة ناجحة (أرقام تشغيلية بلا بيانات عملاء) تصمد بعد restart
+    // فلا تعرض لوحة المفتاح «آخر دورة: لا يوجد» رغم أن دورات سبقت.
+    lastRun: commercialLastRun,
+    // إصلاح 2026-10-20: تتبّع التأجيل يصمد بعد restart.
+    deferral: normalizeDeferralState(commercialDeferral),
+  };
+}
+
+/**
+ * حفظ غير حرج (دورات/مزامنة): لا يعلن نجاحاً مالياً ولا يرمي — يُعلن عبر حالة الحفظ العامة.
+ * يمرّ بالقفل نفسه كي لا يكتب مقطع حالة قديم فوق قيد مالي حُفظ للتوّ (فقدان صامت).
+ * لا تُستدعَ داخل `withCommercialLedgerLock` — تنتظر نفسها.
+ */
 async function persistCommercialLeads(): Promise<void> {
   if (!storageReady) return;
   try {
-    await storageAdapter.write(COMMERCIAL_LEAD_STATE_KEY, {
-      leads: commercialLeads.slice(0, COMMERCIAL_MAX_LEADS),
-      // مفتاح الإيقاف الطارئ يُحفظ مع سجل العملاء (نفس المحوّل/المفتاح) فيصمد بعد restart.
-      killSwitch: { enabled: commercialBrainEnabled, killAt: commercialBrainKillAt, killBy: commercialBrainKillBy, killReason: commercialBrainKillReason },
-      // PR-S2: وضع الإرسال + مسودات صندوق الزبائن + قرارات المالك (لا جداول جديدة).
-      sendMode: commercialSendMode,
-      drafts: commercialDrafts.slice(0, COMMERCIAL_MAX_DRAFTS),
-      ownerDecisions: commercialOwnerDecisions.slice(0, COMMERCIAL_MAX_DECISIONS),
-      // B8: سجل المبيعات المرتبط بالمحادثة (بلا جدول جديد — نفس المفتاح).
-      sales: commercialSales.slice(0, COMMERCIAL_MAX_SALES),
-      profitExpenses: commercialExpenses.slice(-COMMERCIAL_MAX_PROFIT_ROWS),
-      profitReturns: commercialReturns.slice(-COMMERCIAL_MAX_PROFIT_ROWS),
-      // PR-A: طلبات الموافقة على الإرسال الآلي (بلا إرسال) — تصمد بعد restart.
-      outboundApprovals: outboundApprovals.slice(0, OUTBOUND_APPROVALS_MAX),
-      // N2: قفل دورة العقل التجاري يُحفظ هنا (بلا سرّ) فيصمد/يُبطل صراحةً عند الإغلاق.
-      lease: commercialLease,
-      // PR-B (B4): آخر دورة ناجحة (أرقام تشغيلية بلا بيانات عملاء) تصمد بعد restart
-      // فلا تعرض لوحة المفتاح «آخر دورة: لا يوجد» رغم أن دورات سبقت.
-      lastRun: commercialLastRun,
-      // إصلاح 2026-10-20: تتبّع التأجيل يصمد بعد restart.
-      deferral: normalizeDeferralState(commercialDeferral),
+    await withCommercialLedgerLock(async () => {
+      await storageAdapter.write(COMMERCIAL_LEAD_STATE_KEY, commercialStateSnapshot());
     });
   } catch { /* يُعلن عبر حالة الحفظ العامة */ }
+}
+
+/** حفظ صارم للقيود المالية: يرمي عند أي فشل فلا يُعلن القيد قبل استقراره على القرص. */
+async function persistCommercialLedgerStrict(pending: {
+  leads?: CommercialLead[];
+  expenses?: ProfitExpense[];
+  returns?: ProfitReturnRecord[];
+  sales?: CommercialSaleRecord[];
+}): Promise<void> {
+  if (!storageReady) throw new Error('storage_not_ready');
+  await storageAdapter.write(COMMERCIAL_LEAD_STATE_KEY, commercialStateSnapshot(pending));
+}
+
+/** حملة مصروف مطلوبة: لا يُقبل معرّف غير محفوظ (لا إسناد إلى حملة وهمية). */
+function requestedLedgerCampaign(raw: unknown): { id: string; name: string | null } | null {
+  if (raw === null || raw === undefined || String(raw).trim() === '') return null;
+  if (typeof raw !== 'string') throw new CommercialLedgerError(400, 'CAMPAIGN_INVALID', 'معرّف الحملة يجب أن يكون نصاً.');
+  const id = raw.trim();
+  const campaign = ((workspace as any).marketingCampaigns || []).find((c: any) => String(c?.id) === id);
+  if (!campaign) throw new CommercialLedgerError(400, 'CAMPAIGN_NOT_FOUND', 'الحملة غير موجودة؛ لا يُنسب قيد إلى حملة غير محفوظة.');
+  return { id, name: campaign.name || campaign.title || null };
+}
+
+/** منصة بيع مسموحة فقط: القيمة المجهولة تصبح `unknown` صريحة بدل صف وهمي في التقرير. */
+function normalizeSalePlatform(raw: unknown): { platform: string; warning: string | null } {
+  const value = String(raw == null ? '' : raw).trim().toLowerCase();
+  if (!value) return { platform: 'unknown', warning: null };
+  if (value === 'unknown') return { platform: 'unknown', warning: null };
+  if (SUPPORTED_PLATFORMS.some((p) => String(p.id) === value)) return { platform: value, warning: null };
+  return { platform: 'unknown', warning: `منصة غير معروفة «${value}» — سُجّلت كغير محددة ولم تُنشأ منصة جديدة.` };
 }
 
 /** يسترجع العملاء المحتملين + مفتاح الإيقاف بعد restart بلا طمس الحالة القائمة. */
@@ -12002,46 +12096,122 @@ app.post("/api/commercial/leads/:id/proposal/confirm", authenticateToken, async 
 });
 
 // --- B8: ربط البيع بالمحادثة (زر «تم البيع») + تقرير شهري حتمي ---
-// تسجيل صفقة حقيقية مرتبطة بالـlead/المحادثة مع المنصة المصدر والمبلغ. لا جدول
-// جديد (نفس مفتاح commercial). لا يُخترع سجل: مبلغ موجب + اسم منتج مطلوبان.
+// تسجيل صفقة حقيقية مرتبطة بالـlead/المحادثة مع المنصة المصدر والمبلغ والحملة.
+// لا جدول جديد (نفس مفتاح commercial). لا يُعلن البيع قبل حفظه ولا يُخترع سجل.
 app.post("/api/commercial/sales", authenticateToken, async (req, res) => {
   const user = (req as any).user as ServerUser;
   if (!canConfirmCommercialProposal(user)) return res.status(403).json({ success: false, error: 'لا تملك صلاحية تسجيل البيع.' });
+  const amount = normalizeIqdAmount(req.body?.amount);
+  if (amount.ok === false) return res.status(400).json({ success: false, code: amount.code, error: amount.detailAr });
   const leadId = typeof req.body?.leadId === 'string' ? req.body.leadId.trim() : '';
-  const lead = leadId ? commercialLeads.find((l) => l.id === leadId) || null : null;
-  // المنصة المصدر: من الـlead إن وُجد، وإلا من الجسم، وإلا صريحة 'unknown' (بلا اختراع).
-  const sourcePlatform = lead?.platform || req.body?.platform || 'unknown';
-  const record = buildCommercialSaleRecord({
-    id: workspaceId('csale'),
-    sourcePlatform,
-    leadId: lead?.id || leadId || undefined,
-    conversationId: lead?.conversationId || undefined,
-    customerName: lead?.customerName || req.body?.customerName,
-    productId: req.body?.productId || lead?.interestedProductId,
-    productName: req.body?.productName || lead?.interestedProductName,
-    amount: req.body?.amount,
-    recordedBy: user.id,
-    recordedAt: new Date().toISOString(),
-  });
-  if (!record) return res.status(400).json({ success: false, error: 'مبلغ البيع واسم المنتج مطلوبان (مبلغ موجب).', code: 'SALE_INVALID' });
-  commercialSales.unshift(record);
-  if (commercialSales.length > COMMERCIAL_MAX_SALES) commercialSales.length = COMMERCIAL_MAX_SALES;
-  if (lead) {
-    lead.notes = [...(lead.notes || []), `sale_recorded:${record.id}:${record.amount}`].slice(-50);
-    lead.updatedAt = new Date().toISOString();
+  const requestId = typeof req.body?.requestId === 'string' ? req.body.requestId.trim().slice(0, 100) : '';
+  const confirmRepeatSale = req.body?.confirmRepeatSale === true;
+  try {
+    const result = await withCommercialLedgerLock(async () => {
+      if (requestId) {
+        const replay = commercialSales.find((s) => s.requestId === requestId);
+        if (replay) return { status: 200, body: { success: true, sale: replay, replayed: true, note: 'طلب مكرر بالمعرّف نفسه — أُعيد البيع المحفوظ ولم يُنشأ ثانٍ.' } };
+      }
+      const lead = leadId ? commercialLeads.find((l) => l.id === leadId) || null : null;
+      if (leadId && !lead) throw new CommercialLedgerError(400, 'LEAD_NOT_FOUND', 'العميل المحتمل غير موجود؛ لا يُربط بيع بمحادثة غير مسجّلة.');
+      const platformInfo = normalizeSalePlatform(lead?.platform || req.body?.platform);
+      const attribution = resolveCampaignAttribution({
+        requestedCampaignId: req.body?.campaignId,
+        platform: platformInfo.platform,
+        lead,
+        comments: (workspace as any).socialComments || [],
+        publishRecords: (workspace as any).publishRecords || [],
+        posts: workspace.posts,
+        campaigns: (workspace as any).marketingCampaigns || [],
+      });
+      if (attribution.ok === false) {
+        const status = attribution.code === 'CAMPAIGN_EVIDENCE_MISMATCH' ? 409 : attribution.code === 'CAMPAIGN_NOT_FOUND' ? 404 : 400;
+        throw new CommercialLedgerError(status, attribution.code, attribution.detailAr);
+      }
+      if (lead) {
+        const existing = commercialSales.find((s) => s.leadId === lead.id);
+        if (existing && !confirmRepeatSale) {
+          throw new CommercialLedgerError(409, 'SALE_ALREADY_RECORDED', `هذا العميل له بيع مسجّل (${existing.id}). إن كانت صفقة جديدة مؤكدة أرسل confirmRepeatSale=true.`);
+        }
+      }
+      const nowIso = new Date().toISOString();
+      const record = buildCommercialSaleRecord({
+        id: workspaceId('csale'),
+        sourcePlatform: platformInfo.platform,
+        leadId: lead?.id || leadId || undefined,
+        conversationId: lead?.conversationId || undefined,
+        customerName: lead?.customerName || req.body?.customerName,
+        productId: req.body?.productId || lead?.interestedProductId,
+        productName: req.body?.productName || lead?.interestedProductName,
+        amount: amount.amount,
+        campaignId: attribution.campaignId,
+        campaignAttribution: attribution.attribution,
+        campaignEvidence: attribution.evidence,
+        requestId: requestId || null,
+        recordedBy: user.id,
+        recordedAt: nowIso,
+      });
+      if (!record) throw new CommercialLedgerError(400, 'SALE_INVALID', 'مبلغ البيع واسم المنتج مطلوبان (دينار صحيح موجب).');
+      const pending = [record, ...commercialSales].slice(0, COMMERCIAL_MAX_SALES);
+      const updatedLead = lead
+        ? { ...lead, notes: [...(lead.notes || []), `sale_recorded:${record.id}:${record.amount}`].slice(-50), updatedAt: nowIso }
+        : null;
+      const pendingLeads = updatedLead ? commercialLeads.map((l) => (l.id === updatedLead.id ? updatedLead : l)) : undefined;
+      // الحفظ أولاً؛ ولا تُعدّل الذاكرة قبل نجاحه.
+      await persistCommercialLedgerStrict({ sales: pending, leads: pendingLeads });
+      commercialSales = pending;
+      if (updatedLead) {
+        const index = commercialLeads.findIndex((l) => l.id === updatedLead.id);
+        if (index >= 0) commercialLeads[index] = updatedLead;
+      }
+      return {
+        status: 201,
+        body: {
+          success: true,
+          sale: record,
+          attribution: {
+            campaignId: attribution.campaignId,
+            campaignName: attribution.campaignName,
+            campaignAttribution: attribution.attribution,
+            evidence: attribution.evidence,
+            noteAr: attribution.noteAr,
+          },
+          warnings: platformInfo.warning ? [platformInfo.warning] : [],
+          note: 'سُجّل البيع بعد حفظه على القرص؛ لم يُعدّل مخزون ولم يُنشأ عقد تلقائياً.',
+        },
+      };
+    });
+    if (result.status === 201) {
+      const sale = (result.body as any).sale as CommercialSaleRecord;
+      audit(user.id, 'commercial_sale_recorded', `${sale.id}:${sale.sourcePlatform}:${sale.amount}:${sale.campaignAttribution || 'unattributed'}`);
+      if (confirmRepeatSale) audit(user.id, 'commercial_repeat_sale_confirmed', sale.id);
+    }
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    return respondCommercialLedgerError(res, error);
   }
-  await persistCommercialLeads();
-  audit(user.id, 'commercial_sale_recorded', `${record.id}:${record.sourcePlatform}:${record.amount}`);
-  res.status(201).json({ success: true, sale: record, note: 'سُجّل البيع مرتبطاً بمصدره الحقيقي؛ لم يُعدّل مخزون ولم يُنشأ عقد تلقائياً.' });
 });
 
 app.get("/api/commercial/sales", authenticateToken, (req, res) => {
   const user = (req as any).user as ServerUser;
   if (!canConfirmCommercialProposal(user)) return res.status(403).json({ success: false, error: 'لا تملك صلاحية عرض المبيعات.' });
-  res.json({ success: true, sales: commercialSales.slice(0, 500), count: commercialSales.length });
+  res.json({
+    success: true,
+    sales: commercialSales.slice(0, 500),
+    count: commercialSales.length,
+    limits: {
+      max: COMMERCIAL_MAX_SALES,
+      stored: commercialSales.length,
+      reached: commercialSales.length >= COMMERCIAL_MAX_SALES,
+      noteAr: 'السقف معلن: عند بلوغه يُسقَط الأقدم عند الكتابة.',
+    },
+  });
 });
 
-/** تقرير شهري حتمي: عدد الاستفسارات والمبيعات لكل منصة (شهر محلي YYYY-MM). */
+/**
+ * تقرير شهري حتمي: استفسارات/مبيعات لكل منصة + cohort متحقق + فصل الإسناد.
+ * لا يشتقّ «نسبة تحويل» من مجاميع غير مترابطة: الـcohort يُحسب هنا بالـleadId.
+ */
 app.get("/api/commercial/monthly-report", authenticateToken, (req, res) => {
   const user = (req as any).user as ServerUser;
   if (!canConfirmCommercialProposal(user)) return res.status(403).json({ success: false, error: 'لا تملك صلاحية عرض التقرير.' });
@@ -12054,7 +12224,69 @@ app.get("/api/commercial/monthly-report", authenticateToken, (req, res) => {
   });
   // قيمة المبيعات ليست ربحاً: نضيف قائمة ربح صادقة تُعلن النقص بدل التقدير.
   const profit = buildProfitStatement({ monthKey: month, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
-  res.json({ success: true, ...report, profit, note: 'تقرير حتمي من السجلات الحقيقية فقط (لا تقدير ولا اختراع). قيمة المبيعات ليست صافي ربح.' });
+  // الإسناد الصحيح: Cohort يقارن lead بشهر الاستفسار نفسه، وليس sales/inquiries الشهري.
+  const cohort = buildVerifiedLeadCohort(
+    month,
+    commercialLeads.map((l) => ({ id: l.id, platform: l.platform, createdAt: l.createdAt })),
+    commercialSales,
+  );
+  const attribution = summarizeSaleAttribution(commercialSales, month);
+  res.json({
+    success: true,
+    ...report,
+    profit,
+    cohort,
+    attribution: {
+      verified: attribution.verified,
+      ownerAsserted: attribution.ownerAsserted,
+      unattributed: attribution.unattributed,
+      noteAr: 'ثلاث حالات منفصلة: متحقق بسلسلة دليل، منسوب بإقرار المالك، وغير منسوب. لا تُجمع في رقم واحد ولا تُشتقّ من المنتج.',
+    },
+    limits: {
+      sales: { max: COMMERCIAL_MAX_SALES, stored: commercialSales.length, reached: commercialSales.length >= COMMERCIAL_MAX_SALES },
+      expenses: { max: COMMERCIAL_MAX_PROFIT_ROWS, stored: commercialExpenses.length, reached: commercialExpenses.length >= COMMERCIAL_MAX_PROFIT_ROWS },
+      noteAr: 'السقوف معلنة: عند بلوغ السقف يُسقَط الأقدم عند الكتابة.',
+    },
+    note: 'تقرير حتمي من السجلات الحقيقية فقط. قيمة المبيعات ليست صافي ربح. cohort = تعاقب مسجّل بأدلة، لا سببية.',
+  });
+});
+
+/** مالية حملة واحدة: المتحقق والمنسوب بإقرار المالك منفصلان، والمصروف المسجّل فقط. */
+app.get("/api/ai/marketing-campaigns/:id/finance", authenticateToken, (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const campaign: any = findCampaign(cleanText(req.params.id, 100));
+  if (!campaign) return res.status(404).json({ success: false, error: 'الحملة غير موجودة.' });
+  if (!canAccessCampaign(user, campaign)) return res.status(403).json({ success: false, error: 'غير مصرح بالوصول إلى هذه الحملة.' });
+  const requested = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+  const month = /^\d{4}-\d{2}$/.test(requested) ? requested : '';
+  const lines = buildCampaignFinance({
+    campaigns: [campaign],
+    sales: commercialSales,
+    expenses: commercialExpenses,
+    returns: commercialReturns,
+    products: workspace.products,
+    monthKey: month || undefined,
+  });
+  const finance = lines[0] || {
+    campaignId: String(campaign.id),
+    campaignName: campaign.name || campaign.title || null,
+    verified: { sales: 0, value: 0 },
+    ownerAsserted: { sales: 0, value: 0 },
+    recordedSpend: 0,
+    netRevenue: 0,
+    knownCosts: 0,
+    costStatus: 'missing',
+    grossProfit: null,
+    profitAfterRecordedSpend: null,
+    missingInputs: ['لا مبيعات مسجّلة على هذه الحملة', 'لا مصروف مسجّل على الحملة — غيابه لا يثبت صفر إنفاق'],
+    noteAr: 'لا أرقام بلا سجلات: هذه الحملة بلا بيع ولا مصروف مسجّل.',
+  };
+  res.json({
+    success: true,
+    month: month || null,
+    finance,
+    note: 'المصروف المسجّل فقط، والمتحقق منفصل عن إقرار المالك. هذا ليس صافي ربح الشركة.',
+  });
 });
 
 app.post("/api/agent/commercial/run", requireOwner, async (_req, res) => {
@@ -15748,7 +15980,16 @@ app.post("/api/campaigns/draft", authenticateToken, (req, res) => {
   const platforms = Array.isArray(req.body?.platforms) ? req.body.platforms.filter((x: any) => typeof x === "string" && SUPPORTED_PLATFORMS.some(p => p.id === x)).slice(0, 10) : [];
   const productName = typeof req.body?.productName === "string" ? req.body.productName.trim().slice(0, 160) : "منتج من المعرض";
   const campaign = { id: `camp-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`, title, productName, platforms, status: "draft", createdBy: user.id, createdAt: new Date().toISOString(), steps: ["brief", "content", "review", "schedule", "publish"], currentStep: "brief", usesGemini: false };
-  audit(user.id, "campaign_draft_created", campaign.id); res.status(201).json({ success: true, campaign, message: "تم إنشاء مسودة الحملة دون استهلاك Gemini." });
+  audit(user.id, "campaign_draft_created", campaign.id);
+  // مسودة غير محفوظة: لا تصلح للإسناد (لا وجود لها بعد الرد) — يُعلن ذلك بدل الإيهام بحملة قائمة.
+  res.status(201).json({
+    success: true,
+    campaign,
+    persisted: false,
+    attributable: false,
+    attributionNoteAr: "هذه مسودة عابرة غير محفوظة ولا تصلح لإسناد بيع أو مصروف. استخدم /api/ai/marketing-campaigns للحملات القابلة للإسناد.",
+    message: "تم إنشاء مسودة الحملة دون استهلاك Gemini (غير محفوظة؛ غير قابلة للإسناد).",
+  });
 });
 
 // Unified campaign workflow: one deterministic operation creates a reusable campaign,
@@ -17549,30 +17790,123 @@ app.get("/api/engineer/guardian", requireOwner, (_req, res) => {
   res.json({ success: true, guardian: guardianView(true) });
 });
 /** حارس ميزانية Neon (للمالك): الرقم الفعلي أو «غير مقاس» بصراحة، ونافذة العمل الحالية. */
-/** مصروف مسجّل من المالك (بيانات حقيقية لحساب الربح؛ بلا تقدير). */
-app.post("/api/owner/profit/expenses", requireOwner, (req, res) => {
+/** مصروف مسجّل من المالك: يُحفظ قبل الرد، والكسر والحملة غير المحفوظة مرفوضان. */
+app.post("/api/owner/profit/expenses", requireOwner, async (req, res) => {
   const user = (req as any).user as ServerUser;
-  const expense = buildProfitExpense({ id: workspaceId('pexp'), month: req.body?.month, amount: req.body?.amount, note: req.body?.note, recordedBy: user.id, recordedAt: new Date().toISOString() });
-  if (!expense) return res.status(400).json({ success: false, code: 'EXPENSE_INVALID', error: 'مصروف غير صالح: يلزم شهر YYYY-MM ومبلغ صحيح موجب وبيان.' });
-  commercialExpenses.unshift(expense);
-  if (commercialExpenses.length > COMMERCIAL_MAX_PROFIT_ROWS) commercialExpenses.length = COMMERCIAL_MAX_PROFIT_ROWS;
-  void persistCommercialLeads();
-  audit(user.id, 'profit_expense_recorded', `${expense.month}:${expense.amount}`);
-  res.status(201).json({ success: true, expense });
+  const amount = normalizeIqdAmount(req.body?.amount);
+  if (amount.ok === false) return res.status(400).json({ success: false, code: amount.code, error: amount.detailAr });
+  const requestId = typeof req.body?.requestId === 'string' ? req.body.requestId.trim().slice(0, 100) : '';
+  try {
+    const result = await withCommercialLedgerLock(async () => {
+      if (requestId) {
+        const replay = commercialExpenses.find((e) => e.requestId === requestId);
+        if (replay) return { status: 200, body: { success: true, expense: replay, replayed: true, note: 'طلب مكرر بالمعرّف نفسه — أُعيد القيد المحفوظ ولم يُنشأ ثانٍ.' } };
+      }
+      const campaign = requestedLedgerCampaign(req.body?.campaignId);
+      const nowIso = new Date().toISOString();
+      const expense = buildProfitExpense({
+        id: workspaceId('pexp'), month: req.body?.month, amount: amount.amount, note: req.body?.note,
+        campaignId: campaign?.id ?? null, requestId: requestId || null, recordedBy: user.id, recordedAt: nowIso,
+      });
+      if (!expense) throw new CommercialLedgerError(400, 'EXPENSE_INVALID', 'مصروف غير صالح: يلزم شهر YYYY-MM ومبلغ صحيح موجب وبيان.');
+      const duplicate = commercialExpenses.find((e) => !e.voidedAt
+        && e.month === expense.month && e.amount === expense.amount && e.note === expense.note
+        && Math.abs(Date.parse(e.recordedAt) - Date.parse(nowIso)) <= DUPLICATE_FINANCE_WINDOW_MS);
+      if (duplicate) throw new CommercialLedgerError(409, 'DUPLICATE_EXPENSE', `مصروف مطابق سُجّل قبل قليل (${duplicate.id}). إن كان قيداً مستقلاً أرسل requestId مختلفاً أو عدّل البيان.`);
+      const pending = [expense, ...commercialExpenses].slice(0, COMMERCIAL_MAX_PROFIT_ROWS);
+      await persistCommercialLedgerStrict({ expenses: pending });
+      commercialExpenses = pending;
+      return {
+        status: 201,
+        body: { success: true, expense, attribution: { campaignId: expense.campaignId ?? null, campaignAttribution: expense.campaignAttribution ?? 'unattributed' } },
+      };
+    });
+    if (result.status === 201) audit(user.id, 'profit_expense_recorded', `${(result.body as any).expense.month}:${(result.body as any).expense.amount}`);
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    return respondCommercialLedgerError(res, error);
+  }
 });
 
-/** مرتجع مسجّل مرتبط ببيعة (يُخصم من إيراد الصفقة نفسها فقط). */
-app.post("/api/owner/profit/returns", requireOwner, (req, res) => {
+/** مرتجع مسجّل مرتبط ببيعة (يُخصم من إيراد الصفقة نفسها فقط) وبسقف قيمتها. */
+app.post("/api/owner/profit/returns", requireOwner, async (req, res) => {
   const user = (req as any).user as ServerUser;
+  const amount = normalizeIqdAmount(req.body?.amount);
+  if (amount.ok === false) return res.status(400).json({ success: false, code: amount.code, error: amount.detailAr });
   const saleId = String(req.body?.saleId || '').trim();
-  if (!saleId || !commercialSales.some((s) => s.id === saleId)) return res.status(404).json({ success: false, code: 'SALE_NOT_FOUND', error: 'بيعة غير موجودة بهذا المعرّف.' });
-  const record = buildProfitReturn({ id: workspaceId('pret'), saleId, amount: req.body?.amount, reason: req.body?.reason, recordedBy: user.id, recordedAt: new Date().toISOString() });
-  if (!record) return res.status(400).json({ success: false, code: 'RETURN_INVALID', error: 'مرتجع غير صالح: يلزم مبلغ صحيح موجب.' });
-  commercialReturns.unshift(record);
-  if (commercialReturns.length > COMMERCIAL_MAX_PROFIT_ROWS) commercialReturns.length = COMMERCIAL_MAX_PROFIT_ROWS;
-  void persistCommercialLeads();
-  audit(user.id, 'profit_return_recorded', `${record.saleId}:${record.amount}`);
-  res.status(201).json({ success: true, return: record });
+  const requestId = typeof req.body?.requestId === 'string' ? req.body.requestId.trim().slice(0, 100) : '';
+  try {
+    const result = await withCommercialLedgerLock(async () => {
+      const sale = commercialSales.find((s) => s.id === saleId);
+      if (!sale) throw new CommercialLedgerError(404, 'SALE_NOT_FOUND', 'بيعة غير موجودة بهذا المعرّف.');
+      if (requestId) {
+        const replay = commercialReturns.find((r) => r.requestId === requestId);
+        if (replay) return { status: 200, body: { success: true, return: replay, replayed: true, note: 'طلب مكرر بالمعرّف نفسه — أُعيد المرتجع المحفوظ.' } };
+      }
+      const alreadyReturned = commercialReturns.filter((r) => r.saleId === saleId).reduce((sum, r) => sum + Number(r.amount), 0);
+      if (alreadyReturned + amount.amount > Number(sale.amount)) {
+        throw new CommercialLedgerError(409, 'RETURN_EXCEEDS_SALE', `المرتجعات المسجّلة (${alreadyReturned}) + هذا المرتجع تتجاوز قيمة البيع (${sale.amount}).`);
+      }
+      const nowIso = new Date().toISOString();
+      const record = buildProfitReturn({ id: workspaceId('pret'), saleId, amount: amount.amount, reason: req.body?.reason, requestId: requestId || null, recordedBy: user.id, recordedAt: nowIso });
+      if (!record) throw new CommercialLedgerError(400, 'RETURN_INVALID', 'مرتجع غير صالح: يلزم مبلغ صحيح موجب.');
+      const duplicate = commercialReturns.find((r) => r.saleId === saleId && r.amount === record.amount
+        && Math.abs(Date.parse(r.recordedAt) - Date.parse(nowIso)) <= DUPLICATE_FINANCE_WINDOW_MS);
+      if (duplicate) throw new CommercialLedgerError(409, 'DUPLICATE_RETURN', `مرتجع مطابق سُجّل قبل قليل (${duplicate.id}).`);
+      const pending = [record, ...commercialReturns].slice(0, COMMERCIAL_MAX_PROFIT_ROWS);
+      await persistCommercialLedgerStrict({ returns: pending });
+      commercialReturns = pending;
+      return { status: 201, body: { success: true, return: record } };
+    });
+    if (result.status === 201) audit(user.id, 'profit_return_recorded', `${(result.body as any).return.saleId}:${(result.body as any).return.amount}`);
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    return respondCommercialLedgerError(res, error);
+  }
+});
+
+/** قائمة مصروفات الشهر (قراءة) — بلا حذف: التصحيح بإلغاء موثّق. */
+app.get("/api/owner/profit/expenses", requireOwner, (req, res) => {
+  const requested = typeof req.query.month === 'string' ? req.query.month.trim() : '';
+  const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(requested) ? requested : '';
+  const rows = commercialExpenses.filter((e) => !month || e.month === month);
+  res.json({
+    success: true,
+    month: month || null,
+    count: rows.length,
+    expenses: rows.slice(0, 500),
+    limits: {
+      max: COMMERCIAL_MAX_PROFIT_ROWS,
+      stored: commercialExpenses.length,
+      reached: commercialExpenses.length >= COMMERCIAL_MAX_PROFIT_ROWS,
+      noteAr: 'السقف معلن: عند بلوغه يُسقَط الأقدم عند الكتابة، فصدّر الفترة قبل بلوغه.',
+    },
+  });
+});
+
+/** إلغاء مصروف بقيد عكسي موثّق (لا حذف): يبقى الأثر ويُستبعد من حساب الشهر. */
+app.post("/api/owner/profit/expenses/:id/void", requireOwner, async (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const reason = cleanText(req.body?.reason, 200);
+  if (!reason || reason.trim().length < 3) {
+    return res.status(400).json({ success: false, code: 'VOID_REASON_REQUIRED', error: 'سبب الإلغاء مطلوب (3 أحرف على الأقل) — لا إلغاء بلا أثر.' });
+  }
+  try {
+    const updated = await withCommercialLedgerLock(async () => {
+      const index = commercialExpenses.findIndex((e) => e.id === req.params.id);
+      if (index < 0) throw new CommercialLedgerError(404, 'EXPENSE_NOT_FOUND', 'مصروف غير موجود بهذا المعرّف.');
+      if (commercialExpenses[index].voidedAt) throw new CommercialLedgerError(409, 'EXPENSE_ALREADY_VOIDED', 'المصروف ملغى سابقاً.');
+      const next: ProfitExpense = { ...commercialExpenses[index], voidedAt: new Date().toISOString(), voidedBy: user.id, voidReason: reason };
+      const pending = commercialExpenses.map((e, i) => (i === index ? next : e));
+      await persistCommercialLedgerStrict({ expenses: pending });
+      commercialExpenses = pending;
+      return next;
+    });
+    audit(user.id, 'profit_expense_voided', `${updated.id}:${updated.amount}`);
+    return res.json({ success: true, expense: updated, note: 'أُلغي بقيد عكسي: لم يُحذف، واستُبعد من حساب الشهر.' });
+  } catch (error) {
+    return respondCommercialLedgerError(res, error);
+  }
 });
 
 /** قائمة الربح الشهرية: صافي ربح لا يُعلن إلا بكل المدخلات المسجّلة. */
@@ -17580,7 +17914,30 @@ app.get("/api/owner/profit/statement", requireOwner, (req, res) => {
   const requested = typeof req.query.month === 'string' ? req.query.month.trim() : '';
   const month = /^\d{4}-\d{2}$/.test(requested) ? requested : (monthKeyOf(new Date().toISOString()) || '');
   const statement = buildProfitStatement({ monthKey: month, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
-  res.json({ success: true, statement, inputs: { expenses: commercialExpenses.filter((e) => e.month === month).length, returns: commercialReturns.length, productsWithCost: workspace.products.filter((p: any) => Number.isSafeInteger(Number(p?.purchaseCost)) && Number(p.purchaseCost) > 0).length } });
+  const withCost = (p: any) => Number.isSafeInteger(Number(p?.purchaseCost)) && Number(p.purchaseCost) > 0;
+  const soldProductIds = new Set(commercialSales
+    .filter((s) => monthKeyOf(s.recordedAt) === month)
+    .map((s) => String(s.productId || ''))
+    .filter(Boolean));
+  res.json({
+    success: true,
+    statement,
+    // تسميات صريحة النطاق: ما هو للشهر ليس كالتاريخ الكامل.
+    inputs: {
+      expensesInMonth: commercialExpenses.filter((e) => e.month === month && !e.voidedAt).length,
+      voidedExpensesInMonth: commercialExpenses.filter((e) => e.month === month && Boolean(e.voidedAt)).length,
+      returnsInMonth: commercialReturns.filter((r) => commercialSales.some((s) => s.id === r.saleId && monthKeyOf(s.recordedAt) === month)).length,
+      returnsAllTime: commercialReturns.length,
+      productsWithCost: workspace.products.filter(withCost).length,
+      productsSoldWithCost: workspace.products.filter((p: any) => soldProductIds.has(String(p?.id)) && withCost(p)).length,
+    },
+    limits: {
+      expenses: { max: COMMERCIAL_MAX_PROFIT_ROWS, stored: commercialExpenses.length, reached: commercialExpenses.length >= COMMERCIAL_MAX_PROFIT_ROWS },
+      sales: { max: COMMERCIAL_MAX_SALES, stored: commercialSales.length, reached: commercialSales.length >= COMMERCIAL_MAX_SALES },
+      returns: { max: COMMERCIAL_MAX_PROFIT_ROWS, stored: commercialReturns.length, reached: commercialReturns.length >= COMMERCIAL_MAX_PROFIT_ROWS },
+      noteAr: 'السقوف معلنة: عند بلوغ السقف يُسقَط الأقدم عند الكتابة. صدّر الفترة قبل بلوغه.',
+    },
+  });
 });
 
 /**

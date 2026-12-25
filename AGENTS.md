@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 247 مجموعة · `final-audit` = 2022 فحصاً.
+**الأعداد الحالية:** `npm test` = 248 أمر تشغيل في السلسلة (منها 3 مجموعات مالية جديدة) · `final-audit` = 2026 فحصاً.
 
 **ربط رمز Drive بعميل OAuth — سبب الرفض بدليل لا بتخمين (2026-12-25، `tools/dr/token-binding.mjs`):**
 `invalid_grant` كان يُشخَّص دائماً بـ«أعد الربط» بلا تمييز بين سببين مختلفين: تغيّر عميل OAuth بعد
@@ -320,7 +320,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2022 فحصاً)
+npm run final-audit    # node final-audit.mjs (2026 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
@@ -418,6 +418,33 @@ src/components/agent/BrainCommandView.tsx     لوحة العقل المفكر
 `POST /api/owner/profit/expenses`، `POST /api/owner/profit/returns`، `GET /api/owner/profit/statement` (للمالك)، وقسم
 `profit` في `/api/commercial/monthly-report`. المصروفات/المرتجعات في مفتاح الحالة التجاري نفسه (بلا جدول جديد).
 **لا تعرض إجمالي المبيعات كربح ولا ربحاً تقديرياً كأنه مؤكد.**
+
+## القيود المالية: حفظ قبل الرد + دينار صحيح + إسناد ثلاث حالات (2026-12-25)
+
+`engine/commercial/money.ts` هو القاعدة الوحيدة للمبالغ: **دينار عراقي صحيح فقط** (`normalizeIqdAmount` للطلبات،
+`isValidIqdAmount` للسجلات، سقف `IQD_MAX_AMOUNT`). لا كسور، لا `boolean` (`Number(true) === 1`)، لا أعداد خارج
+المدى الآمن — البيع والمصروف والمرتجع وتقرير الشهر وبند الربح كلها بنفس القاعدة، فلا رقمان لنفس الشهر.
+
+**عقد الحفظ (F-01):** كل كتابة مالية في `server.ts` تمرّ عبر `withCommercialLedgerLock` ثم `persistCommercialLedgerStrict`
+الذي يكتب لقطة مفتاح `commercial` **قبل** تعديل الذاكرة؛ فشل الكتابة ⇒ **503 `PERSIST_FAILED`** بلا ادعاء تسجيل
+وبلا تغيير رصيد (لا `void persist`). تكرار الطلب يُمنع بـ`requestId` (200 `replayed`)، والمصروف/المرتجع المطابق خلال
+دقيقتين ⇒ 409، وبيع ثانٍ لنفس الـ`lead` ⇒ 409 إلا بـ`confirmRepeatSale=true` (مُدقَّق). المرتجع لا يتجاوز قيمة البيع
+(409 `RETURN_EXCEEDS_SALE`)، والمصروف لا يُحذف: `POST /api/owner/profit/expenses/:id/void` بقيد عكسي موثّق يُستبعد
+من الشهر ويُعدّ في `totals.voidedExpenses`.
+
+**الإسناد (F-02/F-03):** `engine/commercial/campaignAttribution.ts` يحكم بثلاث حالات منفصلة:
+`verified` بسلسلة دليل حقيقية (`lead.replyTarget.commentId → socialComments.externalId → postExternalId →
+publishRecords.providerPostId → postId → post.campaignLink.campaignId`)، و`owner_asserted` باختيار المالك لحملة موجودة،
+و`unattributed` بلا اشتقاق من المنتج. تعارض الدليل مع الاختيار ⇒ 409 `CAMPAIGN_EVIDENCE_MISMATCH` (لا ترجيح).
+المصروف يُنسب بإقرار المالك فقط (`campaignId` موجود وإلا 400 `CAMPAIGN_NOT_FOUND`). مالية الحملة:
+`GET /api/ai/marketing-campaigns/:id/finance` تفصل المتحقق عن المنسوب وتعلن «المصروف المسجّل فقط» وغياب التكلفة،
+ولا تسمّي `profitAfterRecordedSpend` صافي ربح. مسودة `/api/campaigns/draft` غير محفوظة ⇒ `attributable:false` صريحة.
+
+**التقرير:** `/api/commercial/monthly-report` يحسب الـ`cohort` بالـ`leadId` على الخادم (`buildVerifiedLeadCohort`)
+ويعيد `attribution` (ثلاث حالات) و`excluded.invalidAmountSales` و`limits`؛ الواجهة لم تعد تقسم مجاميع
+(`CommercialMonthlyReport.tsx`). المسارات الجديدة في `PROBE_ROUTES`: `monthly-report`، `profit/statement`، `profit/expenses`.
+الاختبارات: `test:commercial-money`، `test:campaign-attribution`، `test:commercial-ledger` (خادم حقيقي: فشل كتابة + SIGKILL
++ 20 كتابة متوازية)، وعمل CI `commercial-ledger-integrity.yml`.
 
 ## الإقلاع الآمن لا يعلن جاهزية قبل الخدمات (Issue #189، 2026-12-24)
 
