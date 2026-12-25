@@ -188,6 +188,12 @@ async function main() {
       const health = await (await fetch(`${base}/api/health`)).json();
       check('center: health declares client change without Google call', health.drive?.authStatus === 'client_changed', JSON.stringify(health.drive));
       check('center: health declares alert channel honestly', health.ownerAlert?.configured === false, JSON.stringify(health.ownerAlert));
+      // الصحة العامة: حالة فقط — لا تاريخ تفويض ولا أي بصمة (التفاصيل بيد المالك في /api/drive/diagnostics).
+      check('center: public health carries no timestamp or fingerprint',
+        !('tokenAuthorizedAt' in (health.drive || {}))
+        && fpStored.length === 12 && !JSON.stringify(health).includes(fpStored)
+        && !JSON.stringify(health).includes(fpCurrent)
+        && !JSON.stringify(health).includes('authorizedAt'));
       check('center: health no secret', noSecret(JSON.stringify(health)));
 
       const verdictDefault = recoveryDiagnosticsVerdict({ code: 'drive_reauth_required' });

@@ -563,9 +563,9 @@ export function createRecoveryCenterServer(options = {}) {
             stateDatabaseConfigured: readiness.drive.stateDatabaseConfigured,
             folderIdentityEnvPresent: Boolean(env.DR_FOLDER_IDENTITY),
             // صحة تفويض Drive للمراقبة الخارجية: لا تفترض النجاح ولا تنادي Google.
+            // حالة فقط: التاريخ والبصمات في /api/drive/diagnostics (بيد المالك) — لا في نقطة عامة.
             authStatus: driveAuthStatus,
             tokenBindingRecorded: readiness.drive.tokenBindingRecorded === true,
-            tokenAuthorizedAt: readiness.drive.tokenAuthorizedAt ?? null,
           },
           // قناة تنبيه المالك من المركز: صادقة (configured=false يعني لا تنبيه تلقائي).
           ownerAlert: alerter.status(),
