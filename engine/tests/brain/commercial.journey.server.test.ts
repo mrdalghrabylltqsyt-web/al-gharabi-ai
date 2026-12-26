@@ -186,7 +186,10 @@ try {
 
   console.log(`commercial journey server checks passed (${checks})`);
 } finally {
+  // إنهاء نظيف ثم قسري: خادم اختبار فقط، ولا نترك عملية يتيمة تحمل منفذاً.
   try { proc?.kill('SIGTERM'); } catch { /* */ }
-  await new Promise((r) => setTimeout(r, 500));
+  for (let i = 0; i < 20 && proc && proc.exitCode === null; i += 1) await new Promise((r) => setTimeout(r, 100));
+  if (proc && proc.exitCode === null) { try { proc.kill('SIGKILL'); } catch { /* */ } }
+  try { proc?.stdout?.destroy(); proc?.stderr?.destroy(); } catch { /* */ }
   try { rmSync(stateDir, { recursive: true, force: true }); } catch { /* */ }
 }
