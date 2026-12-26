@@ -48,9 +48,9 @@ const firstSeen = iso(-2 * HOUR);
 {
   const g = recoveryGate('backup_stale', firstSeen, facts({ backup: { lastSuccessAt: iso(-10 * MIN), lastSuccessVerified: true, lastResultState: 'backed_up', running: false } }));
   assert.equal(g.canClose, true);
-  assert.ok(String(g.proof).includes('نسخة سحابية متحققة بعد الرصد'), g.proof || '');
+  assert.ok(String(g.proof).includes('نسخة جديدة متحققة بعد بداية الحادثة'), g.proof || '');
   assert.equal(g.waitingFor, null);
-  assert.equal(backupRecoveryProof({ lastSuccessAt: iso(-10 * MIN), lastSuccessVerified: true, lastResultState: 'no_change', running: false }, Date.parse(firstSeen))?.includes('no_change'), true);
+  assert.equal(backupRecoveryProof({ lastSuccessAt: iso(-10 * MIN), lastSuccessVerified: true, lastResultState: 'backed_up', running: false }, firstSeen)?.includes('backed_up'), true);
 }
 
 // 5) دورة متوقفة: يلزم إكمالها بعد الرصد، وفشلها لا يُعد دليلاً.

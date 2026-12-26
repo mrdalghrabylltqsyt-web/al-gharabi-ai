@@ -1,3 +1,5 @@
+import { backupIncidentClosable } from '../dr/backupRecovery';
+
 /**
  * بوابة دليل التعافي (2026-12-26): «لم تعد الحادثة تظهر» ليست دليلاً على أنها زالت.
  *
@@ -50,15 +52,12 @@ const hours = (ms: number): string => `${Math.max(0, Math.round((ms / 3_600_000)
 
 /**
  * نسخة متحققة بعد رصد الحادثة = الدليل الوحيد المقبول لإغلاق `backup_stale`.
- * (منطق `backupIncidentClosable` نفسه — البوابة لا تكرّر قاعدة ثانية.)
+ * الحكم يأتي من `backupIncidentClosable` نفسها — لا قاعدة ثانية تتباعد مع الوقت.
  */
-export function backupRecoveryProof(facts: BackupRecoveryFacts, firstSeenMs: number | null): RecoveryGate['proof'] | null {
-  if (facts.running) return null;
-  const last = ISO(facts.lastSuccessAt);
-  if (!last || !facts.lastSuccessVerified) return null;
-  if (!after(last, firstSeenMs)) return null;
-  if (!['backed_up', 'no_change'].includes(String(facts.lastResultState || ''))) return null;
-  return `نسخة سحابية متحققة بعد الرصد (${last}) — الحالة ${facts.lastResultState}`;
+export function backupRecoveryProof(facts: BackupRecoveryFacts, firstSeenAt: string | null): RecoveryGate['proof'] | null {
+  const verdict = backupIncidentClosable({ incidentFirstSeenAt: firstSeenAt, ...facts });
+  if (!verdict.canClose) return null;
+  return `${verdict.whyAr} (${ISO(facts.lastSuccessAt) || '—'} · الحالة ${facts.lastResultState || '—'})`;
 }
 
 /**
@@ -70,7 +69,7 @@ export function recoveryGate(key: string, firstSeenAt: string | null, facts: Rec
   const since = Number.isFinite(firstSeenMs) ? firstSeenMs : null;
   const base: RecoveryGate = { key, canClose: false, proof: null, waitingFor: null };
   if (key === 'backup_stale') {
-    const proof = backupRecoveryProof(facts.backup, since);
+    const proof = backupRecoveryProof(facts.backup, firstSeenAt);
     if (proof) return { ...base, canClose: true, proof };
     const waiting = facts.backup.running
       ? 'نسخة قيد التشغيل الآن — لا يُغلق العطل قبل نتيجتها'
