@@ -787,6 +787,7 @@ import {
   triageEscalations, triageNotifications, summarizeRepairCycles, type RepairCycle, type OwnerNeed,
 } from "./engine/ops/repairCycle";
 import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal, ownerTokenNeeds, autoRenewable, shouldMarkReauth, keeperSummary, leadFor, fmtDur, type TokenState, type RenewalKind, type KeeperRun } from "./engine/ops/tokenKeeper";
+import { recoveryGate, blockedRecoveryNotes, clearedEvidenceFromGates, waitingAgeText, type RecoveryFacts } from "./engine/ops/engineerRecoveryGate";
 import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, reauthPlatformOf, notificationFamilyKey, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
 import { buildOwnIdentity, customerVoices, type OwnIdentity } from "./engine/social/ownVoice";
 import { memoryPressureAlert, baselineSlopePerHour } from "./engine/ops/memoryWatch";
@@ -16702,6 +16703,43 @@ function engineerSnapshot(): EngineerSnapshot {
   };
 }
 
+/**
+ * حقائق بوابة دليل التعافي: تُبنى من الحالة الحقيقية فقط (بلا شبكة وبلا تقدير).
+ * ما ليس له قياس يبقى null فلا يُغلق عطل بدليل مخترع.
+ */
+function engineerRecoveryFacts(snap: EngineerSnapshot): RecoveryFacts {
+  const safe = <T,>(fn: () => T, d: T): T => { try { return fn(); } catch { return d; } };
+  const cycles: Record<string, { lastRunAt: string | null; lastStatus: string | null }> = {};
+  for (const c of snap.cycles) {
+    const status = c.key === "brain" ? (brainRuntimeState.lastStatus || null) : null;
+    cycles[c.key] = { lastRunAt: c.lastRunAt, lastStatus: status == null ? null : String(status) };
+  }
+  const inbound: Record<string, { lastAt: string | null }> = {};
+  safe(() => {
+    for (const c of customerComments() as any[]) {
+      const p = String(c?.platform || "");
+      if (!p) continue;
+      const at = String(c.createdAt || "");
+      if (!at) continue;
+      if (!inbound[p] || String(inbound[p].lastAt || "") < at) inbound[p] = { lastAt: at };
+    }
+  }, undefined);
+  const publish = safe(() => {
+    const recs = (((workspace as any).publishRecords || []) as any[]).filter((r) => r && !r.simulated && r.providerPostId);
+    const times = recs.map((r) => String(r.publishedAt || r.createdAt || "")).filter(Boolean).sort();
+    return { lastSuccessAt: times.length ? times[times.length - 1] : null };
+  }, { lastSuccessAt: null });
+  return {
+    nowMs: snap.nowMs,
+    backup: { lastSuccessAt: snap.backup.lastSuccessAt, lastSuccessVerified: snap.backup.lastSuccessVerified === true, lastResultState: drControl.driveBackup?.state || null, running: snap.backup.running },
+    persist: { lastSuccessAt: persistStats.lastSuccessfulPersistAt || null },
+    cycles, inbound, publish,
+  };
+}
+
+/** ما يمنع إغلاق كل حادثة الآن (للعرض في الصحة وتبويب المهندس). */
+let engineerBlockedRecovery: Record<string, string> = {};
+
 type EngineerPlan = { steps: Array<{ label: string; timeoutMs?: number; run: () => Promise<{ ok: boolean; detail: string }> }>; verify: (startedMs: number) => { ok: boolean; detail: string } };
 const engAfter = (iso: string | null | undefined, ms: number) => { const t = iso ? Date.parse(String(iso)) : NaN; return Number.isFinite(t) && t >= ms - 1000; };
 const engResText = (r: any) => (r?.ok ? "نجحت" : `لم تنجح: ${String(r?.error || r?.result?.skipped || r?.reason || "سبب غير معروف").slice(0, 100)}`);
@@ -17206,22 +17244,15 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
     // بروتوكول الإغلاق: كل حادثة تُتذكَّر بعنوانها، وما زال منها يُغلق بتقرير ✅ (أصلحتُه / زال بعد إجراء
     // المالك / تعافى) — لا اختفاء صامت. أعطال السجل تُوثَّق في السجل نفسه (repair.closure) فلا تكرار هنا.
     trackIncidents(engineerState, incidents, nowMs);
-    // بوابة دليل التعافي: حادثة النسخ لا تُغلق بزوال ظهورها (نسخة «قيد التشغيل» تُخفيها
-    // لحظياً) — تُغلق فقط بنسخة جديدة متحققة بعد بدء الحادثة.
-    const blockedClosures = new Set<string>();
-    {
-      const inc = (engineerState.incidents as any)["backup_stale"];
-      if (inc) {
-        const gate = backupIncidentClosable({
-          incidentFirstSeenAt: inc.firstSeenAt ? new Date(inc.firstSeenAt).toISOString() : null,
-          lastSuccessAt: drControl.driveBackup?.lastSuccessAt || null,
-          lastSuccessVerified: drControl.driveBackup?.lastSuccessVerified === true,
-          lastResultState: drControl.driveBackup?.state || null,
-          running: Boolean((drControl.driveAutoBackup as any)?.running),
-        });
-        if (!gate.canClose) blockedClosures.add("backup_stale");
-      }
-    }
+    // بوابة دليل التعافي: «لم تعد تظهر» ليست دليلاً — النسخ يحتاج نسخة متحققة بعد الرصد،
+    // والدورة تحتاج إكمالاً بعده، والحفظ يحتاج كتابة ناجحة بعده، والوارد/النشر يحتاج حدثاً بعده.
+    // تُبنى من الحالة الحقيقية فقط، وما لا دليل له يبقى مفتوحاً بسببه المعلن.
+    const gateEntries = Object.entries(engineerState.incidents).map(([key, m]) => ({ key, firstSeenAt: m.firstSeenAt ? new Date(m.firstSeenAt).toISOString() : null }));
+    const gateFacts = engineerRecoveryFacts(engineerSnapshot());
+    const blockedNotes = blockedRecoveryNotes(gateEntries, gateFacts);
+    engineerBlockedRecovery = blockedNotes;
+    const clearedByProof = clearedEvidenceFromGates(gateEntries, gateFacts);
+    const blockedClosures = new Set<string>(Object.keys(blockedNotes));
     const recovered = closeRecovered(engineerState, new Set(incidents.map((i) => i.key)), nowMs, blockedClosures);
     // دورة الإصلاح: حادثة لم تعد تظهر في الفحص الحي = تحقق فعلي بالزوال. يُغلق التصعيد ويُوثَّق.
     for (const c of recovered) {
@@ -17237,7 +17268,38 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
       addReport(engineerState, { id: workspaceId("eng"), incidentKey: c.key, kind: c.key.split(":")[0] as any, module: c.module as any, severity: "warning", title: c.title, evidence: [], attempt: 0, startedAt: new Date(t - c.openForMs).toISOString(), endedAt: new Date(t).toISOString(), durationMs: c.openForMs, status: c.how === "self" ? "self_recovered" : "resolved", steps: [{ at: new Date(t).toISOString(), label: "إعادة الفحص", ok: true, detail: rep.verification }], verification: rep.verification, summary: rep.summary, nextAction: null });
       liveEvent({ module: c.module as any, level: "ok", title: `🕷 ${rep.summary}`.slice(0, 120), text: rep.verification.slice(0, 150) });
     }
-    if (!engineerState.enabled) { if (recovered.length) persistEngineerState(); return; }
+    // تصعيدات المالك لا تبقى معلّقة بلا متابعة: تُغلق بدليل تعافٍ (لا بزوال الصوت)، وتُذكَّر
+    // كل 24 ساعة بعد 3 أيام، وتُرفع حرجة بعد 7 أيام بلا إجراء. لا تكرار كل دورة.
+    let escalationChanged = false;
+    try {
+      const escEval = evaluateOwnerEscalations(
+        Object.values(engineerState.ownerEscalations).map((e) => ({ key: e.key, code: e.code, title: e.title, at: e.at, severity: (e as any).severity })),
+        { nowMs, clearedEvidence: clearedByProof },
+      );
+      for (const r of escEval.resolved) {
+        clearOwnerEscalation(engineerState.ownerEscalations, r.key);
+        const cyc = engineerState.repairCycles[r.key];
+        if (cyc && cyc.outcome !== "fixed") closeVerifiedGone(cyc, `زال بدليل: ${r.evidence}`, nowMs);
+        audit("site-engineer", "escalation_resolved_with_proof", `${r.key}: ${r.evidence}`.slice(0, 200));
+        escalationChanged = true;
+      }
+      const seen = new Set<string>();
+      for (const r of [...escEval.stale, ...escEval.dueReminder]) {
+        if (seen.has(r.key)) continue;
+        seen.add(r.key);
+        const nk = `escalation_reminder:${r.code}:${r.key}`;
+        if (nowMs - Number(engineerState.notified[nk] || 0) < 24 * 3600000) continue;
+        engineerState.notified[nk] = nowMs;
+        const overdue = escEval.stale.some((x) => x.key === r.key);
+        const age = waitingAgeText(r.at, nowMs);
+        pushNotification("owner", "engineer_escalation", overdue ? `تصعيد متأخر بلا إجراء: ${r.title}` : `تذكير بتصعيد معلّق: ${r.title}`,
+          `${overdue ? "مضى أكثر من أسبوع" : "مضى 3 أيام"} على التصعيد${age ? ` (${age})` : ""} بلا إجراء — ${engineerState.ownerEscalations[r.key]?.instructions || "افتح غرفة المهندس لتنفيذ الإجراء"}`,
+          overdue ? "critical" : "warning", engineerState.ownerEscalations[r.key]?.link || "live_room", `owner_escalation_overdue:${r.code}:${r.key}`);
+        escalationChanged = true;
+      }
+      if (escEval.stale.length) audit("site-engineer", "escalations_overdue", `count=${escEval.stale.length}`);
+    } catch { /* لا يُسقط الفحص */ }
+    if (!engineerState.enabled) { if (recovered.length || escalationChanged) persistEngineerState(); return; }
     const pressureCritical = (() => { try { return Boolean(currentUsagePressure().deferNonCritical); } catch { return false; } })();
     const d = decideNext(engineerState, incidents, nowMs, { pressureCritical });
     if (d.kind === "repair") await engineerRepair(d.incident);
@@ -17266,7 +17328,7 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
       const mem = engineerMem(d.incident.key); mem.lastAttemptAt = nowMs;
       addReport(engineerState, engineerReport(d.incident, { status: "deferred", steps: [], verification: d.reason, summary: `أجّلتُ إصلاح «${d.incident.title}»: ${d.reason}.`, startedMs: nowMs, nextAction: "يُعاد عند انخفاض الضغط" }));
     }
-    if (d.kind !== "wait" || recovered.length || trigger === "manual") persistEngineerState();
+    if (d.kind !== "wait" || recovered.length || escalationChanged || trigger === "manual") persistEngineerState();
   } catch (e: any) {
     console.warn("[engineer] tick_failed", String(e?.message || e).slice(0, 120));
   } finally {
@@ -18908,6 +18970,27 @@ app.get("/api/engineer", requireOwner, (_req, res) => {
   res.json({ success: true, engineer: { ...engineerView(), reports: engineerState.reports } });
 });
 // تشخيص الأعطال: قراءة فقط من الذاكرة الدائمة، لا إجراء ولا ادّعاء نجاح بلا دليل.
+/**
+ * بوابة دليل التعافي: لكل حادثة معروفة — هل زوالها مدعوم بدليل لاحق للرصد؟ ما لا دليل له
+ * يُعرض بسببه (`waitingFor`) بدل إغلاق صامت. قراءة فقط من الحالة المحفوظة.
+ */
+app.get("/api/engineer/recovery-gates", requireOwner, (_req, res) => {
+  const facts = engineerRecoveryFacts(engineerSnapshot());
+  const entries = Object.entries(engineerState.incidents).map(([key, m]) => ({ key, firstSeenAt: m.firstSeenAt ? new Date(m.firstSeenAt).toISOString() : null }));
+  const items = entries.map((e) => {
+    const g = recoveryGate(e.key, e.firstSeenAt, facts);
+    return { key: e.key, title: engineerState.incidents[e.key]?.title || e.key, firstSeenAt: e.firstSeenAt, openFor: waitingAgeText(e.firstSeenAt, facts.nowMs), canClose: g.canClose, proof: g.proof, waitingFor: g.waitingFor };
+  });
+  res.json({
+    success: true,
+    generatedAt: new Date().toISOString(),
+    total: items.length,
+    blocked: items.filter((i) => !i.canClose).length,
+    items,
+    summaryAr: items.length === 0 ? "لا حوادث معروفة الآن." : items.filter((i) => !i.canClose).length === 0 ? "كل الحوادث المعروفة مدعومة بدليل تعافٍ." : `${items.filter((i) => !i.canClose).length} حادثة تنتظر دليلاً قبل الإغلاق — لا تُغلق بالصمت.`,
+  });
+});
+
 app.get("/api/engineer/diagnosis", requireOwner, (_req, res) => {
   const items = engineerDiagnosisReports(engineerState, knowledgeFromDefectLedger(defectLedger));
   res.json({

@@ -49,6 +49,7 @@ export const PROBE_ROUTES: readonly ProbeRoute[] = Object.freeze([
   { path: '/api/agent/brain/mandate', label: 'تفويض العقل المركزي', screen: 'العقل المركزي' },
   { path: '/api/engineer/guardian', label: 'الحارس الأمني والحرّاس', screen: 'غرفة المهندس' },
   { path: '/api/engineer/diagnosis', label: 'تشخيص الأعطال وأدلة التحقق', screen: 'غرفة المهندس' },
+  { path: '/api/engineer/recovery-gates', label: 'بوابة دليل التعافي (لا إغلاق بلا دليل)', screen: 'غرفة المهندس' },
   { path: '/api/engineer/knowledge', label: 'المعرفة المتحققة والتكرار وفعالية الإصلاح', screen: 'غرفة المهندس' },
   { path: '/api/engineer/repair-proposals', label: 'مقترحات إصلاح الكود للمراجعة', screen: 'غرفة المهندس' },
   { path: '/api/engineer/correlation', label: 'الارتباط السببي بين النشر والقياس والاعتماديات', screen: 'غرفة المهندس' },

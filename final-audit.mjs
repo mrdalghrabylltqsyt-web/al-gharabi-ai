@@ -2313,7 +2313,7 @@ const backupRecoveryTestSrc = fs.existsSync(path.join(root, 'engine/tests/dr/bac
 add('backup-recovery-module-present', backupRecoverySrc.includes('assessBackupRecovery') && backupRecoverySrc.includes('backupIncidentClosable') && backupRecoverySrc.includes('explainDriveAuthRejection'), 'وحدة حكم التعافي/السبب الجذري موجودة');
 add('backup-recovery-invalid-grant-likely-not-proven', /providerCode === 'invalid_grant'[\s\S]{0,800}?confidence: 'likely'/.test(backupRecoverySrc) && !/invalid_grant[^\n]{0,80}confidence: 'proven'/.test(backupRecoverySrc), 'invalid_grant وحده حكم محتمل لا مثبت (لا يُنسب إلى انتهاء الرمز بلا دليل)');
 add('backup-token-shape-checked', read('tools/dr/drive-auth.mjs').includes('inspectRefreshTokenShape') && drRoutes.includes('tokenShape'), 'شكل رمز التجديد يُفحص ويُعلن قبل نسبة الرفض إلى الإلغاء');
-add('backup-close-needs-verified-new-backup', server.includes('backupIncidentClosable(') && server.includes('blockedClosures') && backupRecoverySrc.includes('last <= since'), 'حادثة النسخ لا تُغلق إلا بنسخة جديدة متحققة بعد بدايتها');
+add('backup-close-needs-verified-new-backup', server.includes('blockedRecoveryNotes(gateEntries, gateFacts)') && server.includes('blockedClosures') && backupRecoverySrc.includes('last <= since') && read('engine/ops/engineerRecoveryGate.ts').includes('backupRecoveryProof'), 'حادثة النسخ لا تُغلق إلا بنسخة جديدة متحققة بعد بدايتها (قاعدة واحدة في البوابة لا نسختان)');
 const driveAuthSrc = read('tools/dr/drive-auth.mjs');
 add('backup-recovery-rotated-token-persisted', driveAuthSrc.includes('onRotated') && drRoutes.includes('onRotated') && server.includes('onRotated'), 'رمز تجديد دوّره Google يُحفظ بدل إسقاطه (منع invalid_grant صامت لاحقاً) في الخادم ومسارات DR');
 add('backup-recovery-rotation-captured-raw', /capturedRotated/.test(driveAuthSrc), 'التقاط المُدوَّر من الاستجابة الخام لأن المكتبة تعيد القديم في credentials');
@@ -6520,6 +6520,34 @@ add('watcher-advisory-not-authority',
     read('engine/tests/engineer.remediation.test.ts').includes('بوابة المالك') &&
     read('engine/tests/engineer.remediation.test.ts').includes('دورة اعتماديات'),
     'خطة الإصلاح مرتبة بالاعتماديات: دورة/بوابة مالك/عيب كود لا تُتجاوز، ولا تنفيذ تلقائي');
+
+  add('engineer-recovery-gate-module',
+    read('engine/ops/engineerRecoveryGate.ts').includes('export function recoveryGate') &&
+    read('engine/ops/engineerRecoveryGate.ts').includes('backupRecoveryProof') &&
+    read('engine/ops/engineerRecoveryGate.ts').includes('بانتظار أول حفظ ناجح بعد الرصد'),
+    'بوابة دليل التعافي: «لم تعد تظهر» ليست دليلاً — النسخ/الدورة/الحفظ/الوارد لها شروط دليل لاحقة للرصد');
+  add('engineer-recovery-gate-wired',
+    server.includes('blockedRecoveryNotes(gateEntries, gateFacts)') &&
+    server.includes('const blockedClosures = new Set<string>(Object.keys(blockedNotes))') &&
+    server.includes('engineerBlockedRecovery = blockedNotes') &&
+    read('engine/ops/engineerRecoveryGate.ts').includes('export function blockedRecoveryNotes'),
+    'المهندس لا يُغلق حادثة بغيابها: يمرّر البوابة على كل الحوادث المعروفة قبل الإغلاق');
+  add('engineer-recovery-gate-route',
+    server.includes('app.get("/api/engineer/recovery-gates", requireOwner') &&
+    server.includes('waitingFor: g.waitingFor') &&
+    read('engine/ops/engineerProactive.ts').includes("path: '/api/engineer/recovery-gates'"),
+    'مسار للمالك يعرض ما ينتظره كل حادثة قبل الإغلاق (قراءة فقط، ومُفحوص من الاستباقي)');
+  add('engineer-escalation-ageing-wired',
+    server.includes('evaluateOwnerEscalations(') &&
+    server.includes('clearedEvidence: clearedByProof') &&
+    server.includes('escalation_resolved_with_proof') &&
+    server.includes('escalation_reminder:'),
+    'تصعيدات المالك لا تبقى معلّقة: تُغلق بدليل تعافٍ وتُذكَّر بعد 3 أيام وتُرفع حرجة بعد 7 — مرة كل 24 ساعة');
+  add('engineer-recovery-gate-test-wired',
+    read('package.json').includes('"test:engineer-recovery-gate"') &&
+    read('engine/tests/engineer.recovery.gate.test.ts').includes('blockedRecoveryNotes') &&
+    read('engine/tests/engineer.v3.integration.test.ts').includes("'/api/engineer/recovery-gates'"),
+    'اختبار البوابة داخل سلسلة npm test + فحص المصادقة (401/403/200) في تكامل الخادم الحقيقي');
 
   add('engineer-readiness-wired',
     server.includes('app.get("/api/engineer/readiness", requireOwner') &&
