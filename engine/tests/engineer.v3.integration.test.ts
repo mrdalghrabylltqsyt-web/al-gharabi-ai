@@ -72,7 +72,7 @@ try {
   start();
   assert.equal(await waitHealth(), true, `الخادم لم يقلع. آخر سجل: ${log.slice(-1200)}`);
 
-  for (const path of ['/api/engineer/correlation', '/api/engineer/remediation-plan', '/api/engineer/readiness']) {
+  for (const path of ['/api/engineer/correlation', '/api/engineer/remediation-plan', '/api/engineer/readiness', '/api/engineer/recovery-gates']) {
     assert.equal((await call(path)).status, 401, `${path}: بلا جلسة يجب 401`);
     assert.equal((await call(path, staffToken)).status, 403, `${path}: الموظف يجب 403`);
   }
@@ -93,6 +93,13 @@ try {
   assert.ok(Array.isArray(remediation.json?.plan?.gated));
   assert.ok(Array.isArray(remediation.json?.plan?.blocked));
   assert.equal(remediation.json?.plan?.policy?.autoExecute, false);
+
+  // بوابة دليل التعافي: المالك يقرأها، وتُعلن ما تنتظره بدل إغلاق صامت.
+  const gates = await call('/api/engineer/recovery-gates', ownerToken);
+  assert.equal(gates.status, 200);
+  assert.equal(typeof gates.json?.total, 'number');
+  assert.ok(gates.json?.items?.every((i: any) => i.canClose === true || typeof i.waitingFor === 'string'));
+  assert.ok(String(gates.json?.summaryAr || '').length > 0);
 
   const readiness = await call('/api/engineer/readiness', ownerToken);
   assert.equal(readiness.status, 200);
