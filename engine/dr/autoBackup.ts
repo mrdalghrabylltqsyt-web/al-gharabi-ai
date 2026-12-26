@@ -174,7 +174,8 @@ export function backupOwnerAction(reason: unknown): {
 }
 
 /**
- * قرار التشغيل الموحّد: الاستحقاق (6 ساعات، أو 30 دقيقة بعد فشل) ثم الضغط (يُؤجّل
+ * قرار التشغيل الموحّد: الاستحقاق (6 ساعات، أو 30 دقيقة بعد فشل) ثم حجب التفويض الميت
+ * (المجدول والإقلاع معاً — اليدوي فقط يُستثنى) ثم الضغط (يُؤجّل
  * المجدول فقط، وبسقف 24 ساعة منذ آخر نجاح). اليدوي والإقلاع لا يُؤجَّلان بالضغط.
  */
 export function decideAutoBackupRun(input: {
@@ -192,7 +193,9 @@ export function decideAutoBackupRun(input: {
   if (!regularDue && !retryDue) return { run: false, reason: 'not_due' };
   // فشل تفويض Drive ليس عطلاً يعالجه التكرار: ننتظر إعادة ربط فعلية (تغيّر بصمة الرمز).
   // المحاولة اليدوية/الإقلاع لا تُحجب، فيُسجَّل الفشل مرة واحدة وتُثبَّت بصمة الرمز.
-  if (lastFailed && isOwnerActionableBackupFailure(input.state?.lastError) && input.trigger === 'scheduled'
+  // الإقلاع أيضاً: كل نشر/إعادة تشغيل كان يعيد محاولة رمز ميت فيزيد عدّاد الفشل بلا نتيجة.
+  // المحاولة اليدوية وحدها تبقى (تشخيص المالك)، والاستئناف يقع تلقائياً بتغيّر بصمة الرمز.
+  if (lastFailed && isOwnerActionableBackupFailure(input.state?.lastError) && input.trigger !== 'manual'
     && (input.state?.lastFailureTokenFingerprint ?? null) === (input.tokenFingerprint ?? null)) {
     return { run: false, reason: 'owner_reauth_required' };
   }

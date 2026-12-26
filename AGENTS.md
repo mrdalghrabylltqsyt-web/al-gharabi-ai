@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 256 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2048 فحصاً.
+**الأعداد الحالية:** `npm test` = 257 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2049 فحصاً.
 
 **العقل يقرأ المال: إشارات تجارية + رحلة موصولة بالأدلة + تعلّم من الربح (2026-12-25، Issue #216/PR #217):**
 كان العقل يرتّب أولوياته من الأعطال والجاهزية فقط، و`commercialJourney.ts` عقداً صافياً **غير موصول**. الآن:
@@ -221,6 +221,9 @@ ready→claimed→publishing→published|failed|unknown_needs_reconciliation؛ �
 24 ساعة لكل مفتاح (وليس كل دورة). المسار `GET /api/engineer/recovery-gates` (للمالك، قراءة فقط) داخل
 `PROBE_ROUTES`. اختبار: `test:engineer-recovery-gate` + فحص 401/403/200 في `test:engineer-v3-integration`،
 و5 فحوص `engineer-recovery-gate-*`/`engineer-escalation-ageing-wired` في final-audit.
+**لا محاولة عبثية لرمز ميت:** حجب التفويض في `decideAutoBackupRun` يسري على المجدول **والإقلاع** (كل نشر كان
+يعيد المحاولة فيزيد عدّاد الفشل بلا نتيجة، شوهد في الإنتاج 4→5 على نشرين)؛ اليدوي وحده يُستثنى، والاستئناف يقع
+تلقائياً عند تغيّر بصمة الرمز (إعادة ربط فعلية). فحص `backup-no-futile-boot-retry` + 4 فحوص في `test:backup-reliability`.
 **عند إضافة حادثة لا يكفي زوالها دليلاً: أضف حالتها في `recoveryGate` وإلا عُوملت بالزوال (المعلن صراحةً في `proof`).**
 
 **Engineer v3 — معرفة متحققة وفرضيات بدليل (2026-12-24، `engine/ops/engineerKnowledge.ts`):** ذاكرة المهندس لا تحفظ إلا الأعطال التي أُغلقت **بدليل تحقق فعلي** (`isVerifiedRepair`: `closure=repair|verified_gone` + `verifiedAt` + `verification` + `rootCause`؛ علامة resolved وحدها ليست دليلاً). تُعرض الدروس في `/api/engineer/knowledge` (للمالك) وتُغذّي `suggestHypotheses` داخل `/api/engineer/diagnosis` كفرضيات «محتملة» مرتبطة بالدليل — الإصلاح القديم دليل للترجيح لا إذن بالتنفيذ. `recurrenceReport` يرصد الأعطال المتكررة والعودات بعد الحل، و`repairEffectiveness` يقيس نسبة الإغلاقات المتحققة من الدليل لا من عدد المحاولات. الواجهة: تبويب «المعرفة» في غرفة المهندس + الفرضيات داخل بطاقة كل تشخيص. وللإصلاح البرمجي `engine/ops/engineerRepairProposal.ts` يبني مقترحاً للمراجعة فقط (`GET /api/engineer/repair-proposals`) لفرع `claude/code-engineer-*` بملفات محتملة واختبار انحدار وتحقق وتراجع، `autoExecute=false` دائماً، والمسارات الحساسة (سير العمل/Docker/Render/Netlify/الهجرات/TikTok) تحتاج موافقة المالك الصريحة. المسارات ضمن `PROBE_ROUTES`. اختبارات: `test:engineer-knowledge*` (4 مجموعات) + `test:engineer-repair-proposal`، وسطرا `engineer-knowledge-wired`/`engineer-repair-proposals-wired` في final-audit.
@@ -373,7 +376,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2048 فحصاً)
+npm run final-audit    # node final-audit.mjs (2049 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
