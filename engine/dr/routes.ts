@@ -1447,7 +1447,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
           try {
             databaseRestore = await applyDatabaseDump(report.sql, pool);
           } finally {
-            await pool.end().catch(() => {});
+            await pool.end().catch((e: any) => console.warn(`[dr-drill] pool_end_failed ${String(e?.code || e?.message || 'unknown').slice(0, 80)}`));
           }
         } catch (e: any) {
           databaseRestore = { ok: false, code: String(e?.code || e?.message || 'db_restore_failed').slice(0, 80) };

@@ -15849,16 +15849,11 @@ const LEGACY_ERP_ROUTE_PREFIXES: readonly string[] = Object.freeze([
 // المفتاح لكن **بشكل منفصل** عن عائلات ERP أعلاه: عائلات المبيعات/المالية/دليل العملاء
 // كانت مؤمّنة بفحص دور (owner/manager/staff)، لكنها خارج النطاق المعلن فيجب ألا تكون
 // ظاهرة/قابلة للوصول للمستخدم العادي. تفصيله في قسم «Scope Boundary» بـAGENTS.md.
-const OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES: readonly string[] = Object.freeze([
-  "/api/sales",
-  "/api/control/alerts",
-  "/api/control/customer-directory",
-  "/api/control/cashflow",
-  "/api/control/reconciliation",
-  "/api/control/daily-brief",
-]);
 // عائلات فرعية لكل تبويب تجاري — تُعزل منفصلةً لأن قرار المالك (2026-10-13) يسمح
 // بإعادة تفعيل تبويب المبيعات وغرفة العمليات مستقلّين عبر علمَين صريحين (fail-closed).
+// هاتان القائمتان هما المصدر الوحيد المُنفَّذ فعلاً في `isOutOfScopeLiveRouteRequest`؛
+// كانت هناك نسخة ثالثة غير مُستدعاة (`OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES`) تكرّر المسارات
+// الستة فتتباعد بصمت — حُذفت لأن الفحص كان يقرأها بدل القائمة المُنفَّذة.
 const SALES_ROUTE_PREFIXES: readonly string[] = Object.freeze(["/api/sales"]);
 const OPERATIONS_ROUTE_PREFIXES: readonly string[] = Object.freeze([
   "/api/control/alerts",

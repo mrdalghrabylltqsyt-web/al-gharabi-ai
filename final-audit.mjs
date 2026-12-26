@@ -3740,19 +3740,27 @@ add('watcher-advisory-not-authority',
     'بادئات أسطح ERP/CRM/المالية القديمة كلها معزولة (بما فيها catalog/tasks/business/suppliers/expenses/contracts/installments/executive)');
 
   // عائلات خارج النطاق (سوشيال + AI + تسويق) لكنها مستهلكة بواجهات: المبيعات والمالية/
-  // دليل العملاء. تُعزل بنفس المفتاح في قائمة منفصلة (`OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES`)
-  // عبر `isOutOfScopeLiveRouteRequest` الموصولة داخل كتلة fail-closed. يمنع هذا الحارس
-  // إعادة أي منها إلى الواجهة الظاهرة أو إخراجها من العزل.
+  // دليل العملاء. تُعزل بنفس المفتاح في قائمتين **مُنفَّذتين فعلاً** (SALES/OPERATIONS)
+  // عبر `isOutOfScopeLiveRouteRequest` الموصولة داخل كتلة fail-closed. الفحص يقرأ القائمتين
+  // المُنفَّذتين لا نسخة ثالثة غير مُستدعاة، فلا تتباعد المسارات بصمت.
   add('out-of-scope-live-routes-isolated', (() => {
-    const m = server.match(/const OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES[^=]*=\s*Object\.freeze\(\[([\s\S]*?)\]\)/);
-    if (!m) return false;
-    const list = m[1];
-    const required = ['/api/sales', '/api/control/alerts', '/api/control/customer-directory', '/api/control/cashflow', '/api/control/reconciliation', '/api/control/daily-brief'];
-    const allListed = required.every((p) => list.includes(`"${p}"`));
+    const grab = (name) => {
+      const m = server.match(new RegExp(`const ${name}[^=]*=\\s*Object\\.freeze\\(\\[([\\s\\S]*?)\\]\\)`));
+      return m ? m[1] : '';
+    };
+    const sales = grab('SALES_ROUTE_PREFIXES');
+    const operations = grab('OPERATIONS_ROUTE_PREFIXES');
+    const requiredSales = ['/api/sales'];
+    const requiredOperations = ['/api/control/alerts', '/api/control/customer-directory', '/api/control/cashflow', '/api/control/reconciliation', '/api/control/daily-brief'];
+    const allListed = requiredSales.every((p) => sales.includes(`"${p}"`)) && requiredOperations.every((p) => operations.includes(`"${p}"`));
     const matcherWired = server.includes('function isOutOfScopeLiveRouteRequest') &&
+      /for \(const prefix of SALES_ROUTE_PREFIXES\)/.test(server) &&
+      /for \(const prefix of OPERATIONS_ROUTE_PREFIXES\)/.test(server) &&
       /isOutOfScopeLiveRouteRequest\(String\(req\.url \|\| ""\)\)/.test(server);
-    return allListed && matcherWired;
-  })(), 'عائلات المبيعات/المالية/دليل العملاء خارج النطاق ومُعزَلة عبر isOutOfScopeLiveRouteRequest (404 SCOPE_DISABLED)');
+    // يكفي ألا توجد *تعريفات* مكرّرة؛ ذكر الاسم في تعليق توضيحي ليس نسخة ثانية.
+    const noDeadCopy = !/const OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES\s*:/.test(server);
+    return allListed && matcherWired && noDeadCopy;
+  })(), 'عائلات المبيعات/المالية/دليل العملاء خارج النطاق ومُعزَلة عبر القوائم المُنفَّذة نفسها (404 SCOPE_DISABLED) بلا نسخة مكرّرة');
   add('out-of-scope-no-visible-consumer',
     // لا مكوّن داخل النطاق (ظاهر) يستهلك مسارات خارج النطاق — وإلا لكان العزل يكسر واجهة ظاهرة.
     (() => {

@@ -140,8 +140,6 @@ export class YouTubeQuotaLedger {
     unitsUsed: 0, requests: 0, thresholdReached: 0, alertsSent: 0, byOperation: emptyByOperation(),
   };
 
-  constructor(private readonly now: () => number = () => Date.now()) {}
-
   /**
    * يسجّل استهلاك عملية YouTube واحدة. `unitsOverride` يسمح بتكلفة أدق عند الحاجة.
    * القيمة الافتراضية من `YOUTUBE_QUOTA_COST`، وأي قيمة غير صالحة تُسقط إليها.

@@ -141,6 +141,9 @@ function stripSymbols(input: string): string {
 }
 
 /** تطبيع عربي مصغّر: توحيد الألف/التاء المربوطة/الياء والهمزات لإحكام المطابقة. */
+/** تطبيع لتصنيف نية التعليق: يوحّد التاء المربوطة/الهاء في النهاية ويحذف التشكيل،
+ *  ويحفظ حالة الأحرف لأن كلمات النية العربية لا تعتمد عليها. **مختلف بقصد** عن نسختَي
+ *  `executionPolicy` (lowercase + حذف الترقيم) و`memoryRecall` (بلا قاعدة نهاية الكلمة). */
 function normalizeForMatch(input: string): string {
   return String(input ?? '')
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
