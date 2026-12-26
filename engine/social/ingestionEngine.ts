@@ -148,8 +148,10 @@ export interface IngestionEngineSummary {
   byIngestSource: Record<string, number>;
   /** عدد الأحداث التي تحتاج مراجعة بشرية. */
   requiresHumanReview: number;
-  /** هل استُقبل أي حدث من منصة بلا قناة إدخال حقيقية (انحراف يُكشف)؟ */
+  /** هل استُقبل أي حدث (تاريخياً أو الآن) من منصة بلا قناة إدخال حقيقية؟ */
   unexpectedSources: string[];
+  /** منها ما وقع داخل نافذة الاعتبار — هذا وحده انحراف قائم. */
+  unexpectedSourcesRecent: string[];
 }
 
 /**
@@ -185,6 +187,14 @@ export function summarizeIngestion(input: {
 
   const ingestible = new Set(ingestiblePlatforms());
   const unexpectedSources = Object.keys(byPlatform).filter((p) => !ingestible.has(p as PlatformId) && INGESTION_CHANNEL_BY_PLATFORM[p] === undefined);
+  // «قائم» يعني وقع مؤخراً فعلاً؛ الأثر التاريخي يبقى معلناً في `unexpectedSources` بلا حكم عطل.
+  const windowMs = 24 * 60 * 60 * 1000;
+  const nowRef = Date.now();
+  const unexpectedSourcesRecent = unexpectedSources.filter((p) => {
+    const at = perPlatformLastAt[p];
+    const t = at ? Date.parse(at) : NaN;
+    return Number.isFinite(t) && nowRef - t <= windowMs;
+  });
 
   return {
     queueDepth,
@@ -195,6 +205,7 @@ export function summarizeIngestion(input: {
     byIngestSource,
     requiresHumanReview,
     unexpectedSources,
+    unexpectedSourcesRecent,
   };
 }
 
@@ -367,6 +378,13 @@ export function deriveIngestionLearning(input: {
 // صحة محرّك الاستقبال (للمراقبة المحمية فقط — لا بيانات عملاء)
 // ---------------------------------------------------------------------------
 
+/**
+ * نافذة اعتبار «مصدر غير قابل للاستقبال» انحرافاً قائماً. الأحداث التاريخية من منصات
+ * أُعلنت بلا قناة (x/snapchat) ليست عطلاً حالياً؛ كانت تُبقي الحالة `degraded` للأبد
+ * فتقرأ الشاشة عطلاً مقيماً بلا سبب قائم (رُصد في الإنتاج 2026-12-26).
+ */
+export const UNEXPECTED_SOURCE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
 export interface IngestionHealth {
   status: 'healthy' | 'degraded' | 'idle';
   /** منصات يمكن أن يصل منها حدث حقيقي الآن. */
@@ -379,6 +397,10 @@ export interface IngestionHealth {
   requiresHumanReview: number;
   platformsCovered: number;
   channels: Record<string, IngestionChannel>;
+  /** كل مصدر غير قابل للاستقبال ظهر تاريخياً (تشخيص، لا حكم عطل). */
+  unexpectedSources: string[];
+  /** منها ما وقع خلال آخر 24 ساعة — هذا وحده سبب `degraded`. */
+  unexpectedSourcesRecent: string[];
   note: string;
 }
 
@@ -391,9 +413,11 @@ export function buildIngestionHealth(summary: IngestionEngineSummary): Ingestion
   const matrix = buildIngestionMatrix();
   const ingestible = matrix.filter((r) => r.canIngest);
   const missing = matrix.filter((r) => !r.canIngest).map((r) => r.platform);
+  // الانحراف القائم فقط (حدث غير قابل للاستقبال وقع داخل النافذة) يجعل الحالة degraded.
+  const recent = summary.unexpectedSourcesRecent ?? [];
   const status: IngestionHealth['status'] = ingestible.length === 0
     ? 'idle'
-    : summary.unexpectedSources.length > 0
+    : recent.length > 0
       ? 'degraded'
       : 'healthy';
   const channels: Record<string, IngestionChannel> = {};
@@ -408,7 +432,9 @@ export function buildIngestionHealth(summary: IngestionEngineSummary): Ingestion
     requiresHumanReview: summary.requiresHumanReview,
     platformsCovered: matrix.length,
     channels,
-    note: 'صحة استقبال تقنية فقط (عمق الطابور/آخر استقبال/القنوات). لا بيانات عملاء: النصوص والأسماء متاحة للمالك عبر المسارات المحمية.',
+    unexpectedSources: summary.unexpectedSources ?? [],
+    unexpectedSourcesRecent: recent,
+    note: 'صحة استقبال تقنية فقط (عمق الطابور/آخر استقبال/القنوات). لا بيانات عملاء: النصوص والأسماء متاحة للمالك عبر المسارات المحمية. «degraded» تعني مصدراً غير قابل للاستقبال ينتج أحداثاً خلال 24 ساعة — لا أثراً تاريخياً.',
   };
 }
 

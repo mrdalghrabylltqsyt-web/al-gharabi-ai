@@ -12551,6 +12551,9 @@ function ingestionHealthPublic(): Record<string, unknown> {
     ingestiblePlatforms: health.ingestiblePlatforms,
     channelsMissing: health.channelsMissing,
     channels: health.channels,
+    // تمييز صريح بين أثر تاريخي وانحراف قائم (بدونه تظل الحالة degraded بلا سبب قائم).
+    unexpectedSources: health.unexpectedSources,
+    unexpectedSourcesRecent: health.unexpectedSourcesRecent,
     lastIngestionPerPlatform: summary.perPlatformLastAt,
     note: health.note,
   };
@@ -18430,7 +18433,11 @@ function engineerView(full = true) {
   return {
     enabled: engineerState.enabled,
     job: engineerJob ? { ...engineerJob, steps: engineerJob.steps.slice(-6) } : null,
-    incidents: engineerActiveIncidents.map((i) => ({ key: i.key, module: i.module, severity: i.severity, title: i.title, needsOwner: i.needsOwner || null, observeOnly: Boolean(i.observeOnly) })),
+    incidents: engineerActiveIncidents.map((i) => ({
+      key: i.key, module: i.module, severity: i.severity, title: i.title, needsOwner: i.needsOwner || null, observeOnly: Boolean(i.observeOnly),
+      // سبب جذري واحد = صف واحد؛ المفاتيح المدمجة معلنة كي يرى المالك التشخيص كاملاً بلا ازدواج.
+      cause: i.cause || null, mergedKeys: i.mergedKeys?.length ? i.mergedKeys : undefined, evidence: i.evidence.slice(0, 4),
+    })),
     reports: engineerState.reports.slice(0, 15),
     stats: { checks: engineerState.checks, lastCheckAt: engineerState.lastCheckAt, resolved24h: day.filter((r) => r.status === "resolved").length, escalated24h: day.filter((r) => r.status === "escalated").length, actionsLastHour: engineerState.actions.filter((t) => nowMs - t < 3600000).length },
     policy: { maxAttempts: ENGINEER_POLICY.maxAttempts, maxActionsPerHour: ENGINEER_POLICY.maxActionsPerHour, cooldownHours: ENGINEER_POLICY.cooldownAfterEscalateMs / 3600000 },

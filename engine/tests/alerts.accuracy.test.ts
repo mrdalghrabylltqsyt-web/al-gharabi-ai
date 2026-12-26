@@ -72,7 +72,9 @@ const MIN = 60000;
   const server = read('server.ts');
   check('★ سبب رفض Google يُسجَّل في سجل الخادم', server.includes('console.log(`[youtube-oauth] outcome=${YOUTUBE_PERMANENT_REFRESH_ERRORS.has(reasonCode) ? "refresh_failed" : "refresh_retry"} reason=${reasonCode.slice(0, 40)}`);'));
   check('★ الرفض الدائم فقط يقطع فوراً (invalid_grant/invalid_client/unauthorized_client)', server.includes('const YOUTUBE_PERMANENT_REFRESH_ERRORS = new Set(["invalid_grant", "invalid_client", "unauthorized_client"]);'));
-  check('★ العطل العابر لا يقطع الربط حتى 3 إخفاقات متتالية', server.includes('if (!permanent && youtubeTransientRefreshFailures < 3) {') && server.indexOf('if (!permanent && youtubeTransientRefreshFailures < 3) {') < server.indexOf('platformConnections.set("youtube", { platform: "youtube", status: "reauth_needed", accountId: String(stored?.channelId'));
+  // 2026-12-26: السياسة صارت سياسة حارس الرموز نفسها (`shouldMarkReauth`): عابر ⇒ انتظار متزايد،
+  // والقطع فقط برفض دائم أو بعد الحد والرمز منتهٍ — لا عدّاد «3 إخفاقات» ثانٍ يقطع بلا دليل.
+  check('★ العطل العابر لا يقطع الربط (سياسة حارس الرموز)', server.includes('if (!permanent && !shouldMarkReauth(reasonCode, youtubeTransientRefreshFailures, tokenExpiryMs(stored?.expiresAt) || null, Date.now()))') && server.indexOf('if (!permanent && !shouldMarkReauth(reasonCode, youtubeTransientRefreshFailures') < server.indexOf('platformConnections.set("youtube", { platform: "youtube", status: "reauth_needed", accountId: String(stored?.channelId'));
   check('نجاح التجديد يصفّر العدّاد والسبب', server.includes('  youtubeTransientRefreshFailures = 0;\n  youtubeLastRefreshError = null;\n  saveYouTubeCredentials({'));
   check('★ invalid_grant يشرح وضع «Testing» (انتهاء كل 7 أيام) وعلاجه', server.includes('فتطبيق Google في وضع «Testing»: من Google Cloud ← OAuth consent screen اضغط «Publish app»'));
   check('السبب يصل لتنبيه المالك', server.includes('reason: c.platform === "youtube" ? youtubeReauthReason() : null'));

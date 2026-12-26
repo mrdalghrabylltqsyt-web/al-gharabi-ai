@@ -47,6 +47,9 @@
 وصفحة التحدّي/`error code:1015` تفصل الحالتين، و`retry-after` يظهر في التفصيل. وغياب قناة تنبيه المركز ليس فجوة
 تغطية إن كان التطبيق الرئيسي يُنبّه المالك فعلاً (`ownerChannelReachable` من بريد/Telegram المهندس) — يُذكر في
 التفصيل ولا يُعلن عطلاً؛ ويُعلن `alert_channel_missing` فقط إن غابت القناتان.
+**صحة الاستقبال:** كانت `ingestionEngine.status` تبقى `degraded` للأبد لأن أي حدث تاريخي من منصة بلا قناة
+(`x`/`snapchat`) يُعدّ «مصدراً غير متوقع». الآن `unexpectedSources` يبقى تشخيصاً معلناً، و`unexpectedSourcesRecent`
+(آخر 24 ساعة) وحده يجعل الحالة `degraded` — الأثر التاريخي ليس عطلاً قائماً (`UNEXPECTED_SOURCE_WINDOW_MS`).
 **عند إضافة كاشف حادثة جديد: أعطه `cause` وإلا تكرر العطل مرتين.** الاختبارات: `test:dr-recovery-bookkeeping` (22)،
 `test:engineer-incident-dedupe` (27)، `test:dr-center-probe` (63)، `test:token-keeper` (61) + 4 فحوص final-audit
 (`engineer-incident-dedupe-wired`، `dr-post-recovery-bookkeeping`، `youtube-transient-no-blind-reauth`،

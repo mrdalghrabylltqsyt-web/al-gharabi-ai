@@ -163,9 +163,15 @@ group('6) الصحة: حقول تقنية فقط (لا اسم/نص/رد)');
   check('health lists channels missing (honest)', h.channelsMissing.length === 5);
 
   // انحراف: حدث من منصة بلا قناة إدخال => degraded + unexpected.
-  const bad = buildIngestionHealth(summarizeIngestion({ events: [mkEvent({ platform: 'snapchat', text: 'x', externalId: 's1' })] }));
+  const bad = buildIngestionHealth(summarizeIngestion({ events: [mkEvent({ platform: 'snapchat', text: 'x', externalId: 's1', createdAt: new Date().toISOString() })] }));
   check('unknown-ingest platform => degraded', bad.status === 'degraded');
-  check('unexpected sources announced', bad.status === 'degraded');
+  check('unexpected sources announced', bad.unexpectedSources.includes('snapchat'));
+  check('recent unexpected source announced', bad.unexpectedSourcesRecent.includes('snapchat'));
+  // 2026-12-26: حدث تاريخي من منصة بلا قناة (x/snapchat) ليس عطلاً قائماً — كان يُبقي
+  // الحالة degraded للأبد في الإنتاج 6 أسابيع. الأثر يُعلن، والحكم يحتاج وقوعاً حديثاً.
+  const old = buildIngestionHealth(summarizeIngestion({ events: [mkEvent({ platform: 'snapchat', text: 'x', externalId: 's2', createdAt: '2026-01-01T00:00:00Z' })] }));
+  check('أثر تاريخي لا يجعل الحالة degraded', old.status === 'healthy', old.status);
+  check('الأثر التاريخي يبقى معلناً', old.unexpectedSources.includes('snapchat') && old.unexpectedSourcesRecent.length === 0, JSON.stringify(old.unexpectedSourcesRecent));
 }
 
 console.log(`\n${failures.length ? '❌' : '✅'} ingestion engine: ${passed} passed, ${failures.length} failed`);
