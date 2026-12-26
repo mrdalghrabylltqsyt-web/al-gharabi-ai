@@ -2306,6 +2306,17 @@ add('dr-no-full-drive-scope', !fullDriveAssigned && drSources[0].includes('DRIVE
 add('dr-redirect-uri', (drSources[0] || '').includes('https://al-gharabi-ai.onrender.com/api/dr/drive/callback'), 'Redirect URI مطابق للمطلوب');
 add('dr-routes-registered', server.includes('registerDriveRoutes') && drRoutes.includes('/api/dr/drive/callback') && drRoutes.includes('/api/dr/drive/auth-url'), 'مسارات DR مسجّلة من server.ts');
 add('dr-callback-no-upload', drRoutes.includes('MISSING_CODE_OR_STATE') && !drRoutes.includes('.syncCurrent('), 'callback لا ينفّذ أي رفع');
+// حكم التعافي والسبب الجذري (2026-12-26): invalid_grant وحده ليس دليل انتهاء، ولا إغلاق
+// لحادثة النسخ بلا نسخة جديدة متحققة، ولا إسكات للتنبيه بدل رسالة تعافٍ.
+const backupRecoverySrc = fs.existsSync(path.join(root, 'engine/dr/backupRecovery.ts')) ? read('engine/dr/backupRecovery.ts') : '';
+const backupRecoveryTestSrc = fs.existsSync(path.join(root, 'engine/tests/dr/backup.recovery.guard.test.ts')) ? read('engine/tests/dr/backup.recovery.guard.test.ts') : '';
+add('backup-recovery-module-present', backupRecoverySrc.includes('assessBackupRecovery') && backupRecoverySrc.includes('backupIncidentClosable') && backupRecoverySrc.includes('explainDriveAuthRejection'), 'وحدة حكم التعافي/السبب الجذري موجودة');
+add('backup-recovery-invalid-grant-likely-not-proven', /providerCode === 'invalid_grant'[\s\S]{0,800}?confidence: 'likely'/.test(backupRecoverySrc) && !/invalid_grant[^\n]{0,80}confidence: 'proven'/.test(backupRecoverySrc), 'invalid_grant وحده حكم محتمل لا مثبت (لا يُنسب إلى انتهاء الرمز بلا دليل)');
+add('backup-token-shape-checked', read('tools/dr/drive-auth.mjs').includes('inspectRefreshTokenShape') && drRoutes.includes('tokenShape'), 'شكل رمز التجديد يُفحص ويُعلن قبل نسبة الرفض إلى الإلغاء');
+add('backup-close-needs-verified-new-backup', server.includes('backupIncidentClosable(') && server.includes('blockedClosures') && backupRecoverySrc.includes('last <= since'), 'حادثة النسخ لا تُغلق إلا بنسخة جديدة متحققة بعد بدايتها');
+add('backup-recovery-alert-channels', drRoutes.includes('backup_recovered') && server.includes('kind: "backup_recovered"') && read('engine/notifications/ownerAlerts.ts').includes('backup_recovered'), 'تعافٍ النسخ يُرسل تنبيهاً للمالك (بريد/Telegram) لا مجرد إسكات');
+add('backup-recovery-regression-test', backupRecoveryTestSrc.includes('explainDriveAuthRejection') && backupRecoveryTestSrc.includes('backupIncidentClosable'), 'اختبار انحدار يغطي invalid_grant/تبدّل العميل/تلف الرمز/فشل التخزين/انقطاع Drive');
+add('health-backup-block-honest', /backup: \(\(\) => \{[\s\S]{0,1200}?healthz/.test(server), 'الصحة العامة تعلن حالة النسخ صراحةً ولا تُقرأ /healthz كدليل سلامة نسخ');
 // يُمنع الاتصال/القراءة الفعلية بـDATABASE_URL في مسار النسخ؛ القراءة الوحيدة المسموحة
 // هي مقارنة *رفض* قاعدة الإنتاج في بوابة اختبار الاستعادة (لا تُتصل بها أبداً).
 const drCode = [...drSources, drRoutes].map((s) => s.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, ''));

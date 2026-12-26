@@ -54,7 +54,7 @@ export interface EngineerSnapshot {
   persistFailStreak: number;
   persistFailingSince: string | null;
   cycles: Array<{ key: string; label: string; cadenceMs: number | null; lastRunAt: string | null; active: boolean; deferred: boolean }>;
-  backup: { configured: boolean; level: 'ok' | 'warning' | 'critical' | null; running: boolean; lastSuccessAt: string | null; consecutiveFailures: number };
+  backup: { configured: boolean; level: 'ok' | 'warning' | 'critical' | null; running: boolean; lastSuccessAt: string | null; consecutiveFailures: number; lastError?: string | null; lastSuccessVerified?: boolean | null };
   metaFailing: Array<{ platform: string; code: string | null; streak: number }>;
   youtube: { connected: boolean; consecutiveErrors: number; lastError: string | null };
   memoryMb: number;
@@ -99,9 +99,13 @@ export function detectIncidents(s: EngineerSnapshot, streaks: Record<string, num
     }
   }
   if (s.backup.configured && s.backup.level && s.backup.level !== 'ok' && !s.backup.running) {
+    const reason = String(s.backup.lastError || '');
+    const ownerCode = OWNER_CODES.has(reason) || /drive_reauth_required|invalid_grant|no_refresh_token|refresh_token_undecryptable/i.test(reason);
     out.push({
       key: 'backup_stale', kind: 'backup_stale', module: 'backup', severity: s.backup.level === 'critical' ? 'critical' : 'warning', heavy: true,
-      title: 'النسخة الاحتياطية متأخرة', evidence: [`آخر نسخة ناجحة ${s.backup.lastSuccessAt || 'لا توجد'}`, s.backup.consecutiveFailures ? `${s.backup.consecutiveFailures} فشل متتالٍ` : ''].filter(Boolean),
+      title: 'النسخة الاحتياطية متأخرة', evidence: [`آخر نسخة ناجحة ${s.backup.lastSuccessAt || 'لا توجد'}`, s.backup.consecutiveFailures ? `${s.backup.consecutiveFailures} فشل متتالٍ` : '', reason ? `آخر سبب ${reason}` : ''].filter(Boolean),
+      // عطل تفويض Drive لا يصلحه تكرار المحاولة: يُصعَّد للمالك بالإجراء الدقيق مباشرة.
+      needsOwner: ownerCode ? 'أعد ربط Google Drive من «النسخ السحابي» ← «إعادة الربط بنقرة واحدة» — لا يصلحها التكرار.' : null,
     });
   }
   for (const f of s.metaFailing) {
@@ -314,10 +318,12 @@ export function trackIncidents(state: EngineerState, incidents: Incident[], nowM
  * ما زال من الحوادث يُغلق بتقرير: بعد إصلاحنا، بعد إجراء المالك (كانت مصعّدة)، أو تعافى بنفسه. تُحذف
  * ذاكرته في كل الحالات؛ والتذبذب اللحظي (<3 د بلا تدخّل) لا يُوثَّق.
  */
-export function closeRecovered(state: EngineerState, activeKeys: Set<string>, nowMs: number): Closure[] {
+export function closeRecovered(state: EngineerState, activeKeys: Set<string>, nowMs: number, blockedKeys?: Set<string>): Closure[] {
   const out: Closure[] = [];
   for (const [k, m] of Object.entries(state.incidents)) {
     if (activeKeys.has(k)) continue;
+    // لا يُغلق عطل بزوال ظهوره فقط إن كان دليله غير مكتمل (مثل: نسخة نسخ لم تُنشأ بعد).
+    if (blockedKeys?.has(k)) continue;
     const how: ClosureHow = m.escalatedAt ? 'after_owner' : (m.attempts || 0) > 0 ? 'after_repair' : 'self';
     const openForMs = Math.max(0, nowMs - (m.firstSeenAt || nowMs));
     if (how !== 'self' || openForMs >= CLOSURE_POLICY.selfRecoveredMinMs) out.push({ key: k, title: m.title || k, module: m.module || 'core', how, openForMs });

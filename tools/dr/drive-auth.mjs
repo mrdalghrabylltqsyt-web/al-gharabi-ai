@@ -118,6 +118,23 @@ export function trimmedEnvValue(value) {
   return value.trim().replace(/^["']|["']$/g, '').trim();
 }
 
+/**
+ * شكل رمز تجديد Google بعد فكّه — بلا كشف أي جزء من قيمته.
+ * رموز Google تبدأ بـ`1//` (أو `1/` للصيغة القديمة) وتحتوي محارف base64url.
+ * رمز تالف/مقصوص يردّ عليه Google بـ`invalid_grant` أيضاً، فلا يجوز قراءة
+ * `invalid_grant` كإلغاء إذن قبل نفي تلف الشكل.
+ */
+export function inspectRefreshTokenShape(value) {
+  const token = typeof value === 'string' ? value : '';
+  const length = token.length;
+  if (!length) return { state: 'empty', length: 0 };
+  const prefix = /^1\/\/?/.test(token);
+  const charset = /^[A-Za-z0-9\-_/+=.]+$/.test(token);
+  const plausibleLength = length >= 40 && length <= 512;
+  if (prefix && charset && plausibleLength) return { state: 'ok', length };
+  return { state: 'suspicious', length };
+}
+
 /** يقرأ إعداد التفويض من البيئة (بلا كشف أي قيمة، بعد قصّ المسافات). */
 export function inspectDriveAuthEnv(env = process.env) {
   const clientId = trimmedEnvValue(env[DRIVE_OAUTH_CLIENT_ID_ENV]);
@@ -317,20 +334,24 @@ export async function diagnoseDriveRefreshToken(options = {}) {
   } else {
     decryptable = true;
   }
+  const shape = inspectRefreshTokenShape(plain);
   if (!clientInfo.clientIdPresent) {
-    return { stored: true, decryptable, providerRefresh: 'failed', reason: 'client_missing', message: 'DRIVE_OAUTH_CLIENT_ID غير مضبوط.' };
+    return { stored: true, decryptable, tokenShape: shape.state, tokenLength: shape.length, providerRefresh: 'failed', reason: 'client_missing', message: 'DRIVE_OAUTH_CLIENT_ID غير مضبوط.' };
   }
   if (!clientInfo.clientSecretPresent) {
-    return { stored: true, decryptable, providerRefresh: 'failed', reason: 'client_secret_missing', message: 'DRIVE_OAUTH_CLIENT_SECRET غير مضبوط.' };
+    return { stored: true, decryptable, tokenShape: shape.state, tokenLength: shape.length, providerRefresh: 'failed', reason: 'client_secret_missing', message: 'DRIVE_OAUTH_CLIENT_SECRET غير مضبوط.' };
   }
   // طلب تجديد واحد فعلي (بلا أي عملية Drive، بلا كتابة، بلا تغيير الرمز).
   const refreshed = await refreshDriveAccessToken(plain, { env, transporter: options.transporter });
   if (refreshed.ok && refreshed.accessToken) {
-    return { stored: true, decryptable, providerRefresh: 'ok', reason: 'token_refresh_ok', message: 'جلب Google رمز وصول بنجاح.' };
+    return { stored: true, decryptable, tokenShape: shape.state, tokenLength: shape.length, providerRefresh: 'ok', reason: 'token_refresh_ok', message: 'جلب Google رمز وصول بنجاح.' };
   }
   return {
     stored: true,
     decryptable,
+    // شكل الرمز (بلا أي قيمة): يمنع قراءة invalid_grant كإلغاء إذن قبل نفي التلف.
+    tokenShape: shape.state,
+    tokenLength: shape.length,
     providerRefresh: 'failed',
     reason: refreshed.code || 'token_refresh_other_error',
     // كود المزوّد ورمز HTTP (بلا أي قيمة سرّية) لتحديد السبب الدقيق بلا تخمين.
