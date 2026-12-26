@@ -3,7 +3,6 @@ import { useApp } from '../../context/AppContext';
 import {
   Users,
   ShieldCheck,
-  Plus,
   CheckCircle2,
   XCircle,
   Shield,
@@ -14,7 +13,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { UserRole, AppUser } from '../../types';
+import { UserRole } from '../../types';
 
 export const UserManagementView: React.FC = () => {
   const { users, currentUser, addUser, updateUserRole, updateUserStatus, deleteUser, showToast } = useApp();

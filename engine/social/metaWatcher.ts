@@ -29,7 +29,6 @@ import {
   isDeferredDecision,
   releaseDeferredEntries,
   cadenceMinutesToMs,
-  WATCHER_DEFAULT_CADENCE_MINUTES,
 } from './youtubeWatcher';
 import { sanitizePublicErrorMessage } from './healthPrivacy';
 import { type DeferralState, normalizeDeferralState, cycleStaleWarning } from '../ops/cycleDeferral';

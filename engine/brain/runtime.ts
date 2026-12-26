@@ -27,7 +27,6 @@ import {
   buildLearningLoop, learningEventToMemory, extractOwnerPreferences, dedupeLearningEvents,
   type LearningEvent, type LearningResult, type OwnerPreference,
 } from './learning/learningLoop';
-import { emptyMemory, remember, type MemoryStore } from './memory/longTerm';
 import { toMemoryRecord, upsertMemoryRecord, memoryToKnowledge, emptyBrainMemory, type BrainMemoryStoreState, type BrainMemoryRecord } from './memory/store';
 import { buildContentPath, buildContentPerformanceModel, type ContentPath } from './strategy/contentIntelligence';
 import { capabilityMatrix } from './strategy/capabilityMatrix';

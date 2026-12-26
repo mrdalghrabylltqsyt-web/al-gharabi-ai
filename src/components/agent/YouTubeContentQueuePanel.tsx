@@ -9,7 +9,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiService } from '../../services/api';
 import { useApp } from '../../context/AppContext';
-import { toScheduleDisplay, wallClockInputValue, isScheduleInFuture } from '../../utils/scheduleTime';
+import { toScheduleDisplay } from '../../utils/scheduleTime';
 
 const tone = (s?: string) => {
   switch (s) {

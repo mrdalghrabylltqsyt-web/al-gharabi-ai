@@ -15,7 +15,7 @@
 import type { PlatformId, PlatformCapability } from './adapter';
 import { PLATFORM_SPECS } from './registry';
 import { buildContentPlan, type ContentBrief, type ContentPlan } from './contentIntelligence';
-import { summarizeCrossPlatformLearning, type PlatformMetricRecord, type PlatformLearningSample } from './platformLearning';
+import { summarizeCrossPlatformLearning, type PlatformMetricRecord } from './platformLearning';
 import { buildRecommendationBundle, type RecommendationBundle } from './recommendationEngine';
 import { analyzeCrossPlatformAudience, type AudienceAnalysis } from './audienceIntelligence';
 import { classifyComment, generateReply, canAutoReply, type ClassifiedComment, type ReplyFactSet } from './comments';

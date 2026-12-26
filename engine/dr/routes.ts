@@ -21,7 +21,6 @@ import {
   buildMonitoringSnapshot,
   hourlySafetyCheck,
   summarizeBackupState,
-  writeRecoveryDocs,
   refuseProductionDatabaseTarget,
   RP_001_COMMIT,
 } from '../../tools/dr/cloud-lib.mjs';
@@ -30,7 +29,6 @@ import { DriveStateStore } from '../../tools/dr/drive-auth-url.mjs';
 import { acquireLease, releaseLease, normalizeLease } from '../social/durableLease';
 import {
   resolveAutoBackupIntervalMs,
-  isAutoBackupDue,
   decideAutoBackupRun,
   normalizeBackupOutcome,
   isSuccessfulBackupResult,
@@ -65,12 +63,10 @@ import { buildRestorePlan, runRecoveryDrill, verifyRecoveryPoint, applyDatabaseD
 import { pruneCompletedRestorePoints, retentionEnabled, resolveKeep, resolveProtectedIds } from '../../tools/dr/retention.mjs';
 import { listRecoveryPoints, runStandaloneRestore, inspectRecoveryReadiness, inspectTargetEnvironment } from '../../tools/dr/standalone-recovery.mjs';
 import { buildTokenBinding, assessTokenBinding, currentClientFingerprint } from '../../tools/dr/token-binding.mjs';
-import { assessBackupRecovery, explainDriveAuthRejection, isOwnerActionableBackupReason } from './backupRecovery';
+import { assessBackupRecovery, explainDriveAuthRejection } from './backupRecovery';
 import { computeLiveDatabaseFingerprint, evaluateDatabaseBalance } from './dbBalance';
 import { describeStorageError, formatStorageErrorLog, publicStorageDiagnostics } from '../storage/errorDiagnostics';
 import {
-  buildRecoveryInformation,
-  buildRecoveryInstructions,
   buildLatestRecovery,
   buildCurrentState,
 } from '../../tools/dr/cloud-lib.mjs';

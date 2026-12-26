@@ -17,7 +17,7 @@
  */
 
 import type { BrainMemoryRecord } from './memory/store';
-import { type DeferralState, emptyDeferralState, normalizeDeferralState, markCycleDeferred, clearCycleDeferral, cycleStaleWarning } from '../ops/cycleDeferral';
+import { type DeferralState, emptyDeferralState, normalizeDeferralState, clearCycleDeferral, cycleStaleWarning } from '../ops/cycleDeferral';
 
 /** حالات دورة العقل الصريحة (لا تُخفي الفشل). */
 export const BRAIN_CYCLE_STATUSES = ['IDLE', 'RUNNING', 'SUCCESS', 'NO_NEW_DATA', 'SKIPPED_LOCKED', 'FAILED', 'DISABLED', 'DEFERRED'] as const;

@@ -10,10 +10,6 @@ import {
   Clock,
   Compass,
   Lightbulb,
-  Share2,
-  CheckCircle,
-  HelpCircle,
-  ChevronLeft,
 } from 'lucide-react';
 
 export const CentralAgentView: React.FC = () => {

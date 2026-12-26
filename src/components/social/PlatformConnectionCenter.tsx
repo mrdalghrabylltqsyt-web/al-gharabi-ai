@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { fmtDateTime } from '../../utils/displayTime';
-import { RefreshCw, ShieldCheck, PlugZap, AlertTriangle, CheckCircle2, XCircle, Loader2, ExternalLink, KeyRound, Webhook } from 'lucide-react';
+import { RefreshCw, ShieldCheck, PlugZap, AlertTriangle, CheckCircle2, Loader2, ExternalLink, KeyRound, Webhook } from 'lucide-react';
 import { apiService } from '../../services/api';
 import { useApp } from '../../context/AppContext';
 
