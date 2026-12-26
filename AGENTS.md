@@ -23,7 +23,31 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 251 أمر تشغيل في السلسلة (منها 5 مجموعات مالية) · `final-audit` = 2028 فحصاً.
+**الأعداد الحالية:** `npm test` = 256 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2033 فحصاً.
+
+**العقل يقرأ المال: إشارات تجارية + رحلة موصولة بالأدلة + تعلّم من الربح (2026-12-25، Issue #216/PR #217):**
+كان العقل يرتّب أولوياته من الأعطال والجاهزية فقط، و`commercialJourney.ts` عقداً صافياً **غير موصول**. الآن:
+(أ) `engine/brain/commercialSignals.ts` يحوّل السجلات الحقيقية إلى إشارات واحدة واحدة (إيراد الشهر/بعد المرتجعات،
+المصروف المسجّل، الربح الإجمالي/الصافي، المخزون، حاجة السعر للاعتماد، مالية الحملات، فصل الإسناد) وكل إشارة تعلن
+`available/verified/sourceId/reasonAr`؛ **لا صفر لمصروف غير مسجّل، ولا صافي ربح بلا تكلفة**. تظهر في
+`GET /api/agent/brain/commercial-signals` وتغذّي `MandateLiveInput.commercial` فأولويات العقل تحمل سبباً مالياً
+(`derivePriorities`). (ب) `engine/brain/journeyEvidence.ts` يبني لقطة أدلة للمراحل الإحدى عشرة من السجلات
+(منتج → مخزون → سعر/تقسيط → كليشة → اعتماد مالك → نشر بمعرّف مزوّد → تفاعل زبون (صوت المعرض مستبعد) → عميل →
+بيعة → ربح بتكلفة مسجّلة → درس ذاكرة) ويحكم عليها بـ`assessCommercialJourney`: ناقص = محجوب، بلا دليل = غير متحقق،
+ولا `verifiedEndToEnd` بلا كل الأدلة. المسار `GET /api/agent/brain/commercial-journey` (للمالك). (ج) الصورة لا
+تُعرّف منتجاً: `engine/social/productPhotoIntake.ts` يحسم المنتج بإشارة مسجّلة (اختيار/موديل/باركود) عبر محرّكي
+المطابقة القائمين، ويعيد `unidentified/ambiguous/mismatch/resolved` مع حقائق السجل فقط، ولا كليشة بلا مواصفات
+وسعر ومخزون (`POST /api/social/product-photo-intake` للمالك، بلا كتابة). (د) `engine/brain/learning/campaignOutcomes.ts`
+يقارن الحملات على الربح الموثّق أولاً ويصدر `LearningEvent` من النتائج الحقيقية (`isFact=false` حين تغيب التكلفة)،
+ويلخّص جودة العملاء لكل منصة، ويوصي بالتوقيت فقط بعيّنة كافية (`GET /api/agent/brain/campaign-outcomes`).
+(هـ) الدورية: `products.pricing-evidence` و`customers.journey` و`agents.profit-evidence` من حقائق اختيارية
+(غيابها «غير متاح» لا عطل) في `server.ts` بلا قاعدة ولا مزوّد. **القاعدة:** كل رقم تجاري يحمل `sourceId` و`reasonAr`؛
+وقيمة المبيعات ليست ربحاً، والتفاعل ليس بيعاً. الاختبارات: `test:commercial-journey-contract`،
+`test:commercial-signals`، `test:commercial-journey-wiring`، `test:campaign-outcomes`،
+`test:commercial-journey-server` (خادم حقيقي 401/403/200 + إثبات read-only ببصمة الملفين)، و6 فحوص في final-audit
+(`brain-commercial-signals-wired`، `brain-commercial-journey-evidence`، `product-photo-intake-no-invention`،
+`campaign-outcomes-profit-first`، `commercial-patrol-wired`) + إصلاح جذر فحص `brain-removed-modules-no-stale-refs`
+(كان يرفض `commercialJourney.ts` بإيجابية كاذبة؛ المطابقة الآن بحدّ اسم المجلد/الملف المحذوف).
 
 **ربط رمز Drive بعميل OAuth — سبب الرفض بدليل لا بتخمين (2026-12-25، `tools/dr/token-binding.mjs`):**
 `invalid_grant` كان يُشخَّص دائماً بـ«أعد الربط» بلا تمييز بين سببين مختلفين: تغيّر عميل OAuth بعد
@@ -320,7 +344,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2028 فحصاً)
+npm run final-audit    # node final-audit.mjs (2033 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

@@ -137,6 +137,20 @@ export interface PatrolFacts {
   deps?: { ok: boolean; at: string; critical: number; high: number; moderate: number; top: string[]; error: string | null } | null;
   // capacity (حجم كل مجموعة + معدّل نموها اليومي المقيس)
   collections: Array<{ key: string; size: number; growthPerDay: number | null }>;
+  /**
+   * الإشارات التجارية (اختيارية): هل المال والمخزون والسعر موصولة فعلاً بالعقل؟
+   * غيابها = «غير متاح» لا عطل، حتى لا يتلوّن المشروع لأجل قياس لم يبدأ.
+   */
+  commercial?: {
+    salesMonth: number;
+    netProfitStatus: 'verified' | 'incomplete';
+    priceNeedsApproval: number;
+    outOfStock: number;
+    campaignsSpendNoSales: number;
+    journeyVerdict: 'ready' | 'unverified' | 'blocked';
+    journeyBlockedStages: string[];
+    journeyProductName: string | null;
+  } | null;
 }
 
 const H = 3600000, D = 86400000;
@@ -203,6 +217,14 @@ export const PATROL_CHECKS: Readonly<Record<EngineerModule, Check[]>> = Object.f
     c('agents.run', 'دورة العقل المركزي', 'العقل يتعلّم من البيانات كل 15 دقيقة؛ توقّفه يجمّد التوصيات.', (f) => { if (!f.brainEnabled) return { status: 'skip', detail: 'معطّل من الإعداد' }; const a = ageMs(f.brainLastCompletedAt, f.nowMs); const s = ageMs(f.brainLastSuccessAt, f.nowMs); return a == null ? { status: 'warn', detail: 'لم تكتمل دورة منذ الإقلاع بعد', advice: 'تكتمل أول دورة خلال 15 دقيقة' } : a > f.brainCadenceMs * 3 ? { status: 'fail', detail: `آخر دورة مكتملة منذ ${ageText(a)}`, advice: 'المهندس يشغّل دورة مباشرة', repair: 'cycles' } : { status: 'ok', detail: `آخر دورة منذ ${ageText(a)}${s != null ? ` · آخر تعلّم جديد منذ ${ageText(s)}` : ''}` }; }),
     c('agents.failures', 'آخر دورة للعقل', 'دورة FAILED تعني خطأ في بناء العقل من البيانات.', (f) => f.brainLastStatus === 'FAILED' ? { status: 'fail', detail: `فشلت${f.brainLastError ? `: ${f.brainLastError}` : ''}`, advice: 'المهندس يعيد التشغيل؛ إن تكرر راجع سجل Render' } : { status: 'ok', detail: `آخر حالة ${f.brainLastStatus || '—'}` }),
     c('agents.memory', 'ذاكرة العقل', 'امتلاء الذاكرة يجعل العقل ينسى الأقدم.', (f) => f.brainMemoryCap && f.brainMemoryRecords >= f.brainMemoryCap * 0.9 ? { status: 'warn', detail: `${f.brainMemoryRecords} من ${f.brainMemoryCap}`, advice: 'طبيعي أن تدور؛ تأكد أن الدروس المهمة مثبّتة' } : { status: 'ok', detail: `${f.brainMemoryRecords} سجلاً${f.brainMemoryCap ? ` من ${f.brainMemoryCap}` : ''}` }),
+    c('agents.profit', 'ربح الشهر موثّق لا مقدَّر', 'العقل يجب أن يقرّر على ربح متحقق؛ رقم إيراد يُسمّى ربحاً يضلّله.', (f) => {
+      const c0 = f.commercial;
+      if (!c0) return { status: 'skip', detail: 'غير متاح بعد' };
+      if (c0.salesMonth === 0) return { status: 'ok', detail: 'لا بيع هذا الشهر — لا ادعاء ربح' };
+      return c0.netProfitStatus === 'verified'
+        ? { status: 'ok', detail: `${c0.salesMonth} صفقة بربح متحقق` }
+        : { status: 'warn', detail: `${c0.salesMonth} صفقة بلا دليل ربح كامل`, advice: 'أكمل تكلفة الشراء والمصروفات — حتى ذلك يبقى صافي الربح null في كل شاشة' };
+    }),
   ],
   platforms: [
     c('platforms.webhook', 'وصول webhook من Meta', 'الرسائل تصل عبر webhook؛ انقطاعه يعني رسائل زبائن لا تصل.', (f) => { const stale = Object.entries(f.lastWebhookAt).filter(([, at]) => { const a = ageMs(at, f.nowMs); return a != null && a > 14 * D; }).map(([p]) => p); const none = Object.entries(f.lastWebhookAt).every(([, at]) => !at); return none ? { status: 'skip', detail: 'لم يصل webhook بعد (لا رسائل)' } : stale.length ? { status: 'warn', detail: `لا webhook منذ أسبوعين: ${stale.map(pa).join('، ')}`, advice: 'تحقق من اشتراك webhook في تطبيق Meta' } : { status: 'ok', detail: 'webhook يصل' }; }),
@@ -292,11 +314,25 @@ export const PATROL_CHECKS: Readonly<Record<EngineerModule, Check[]>> = Object.f
     c('products.count', 'مستودع المنتجات', 'بلا منتجات لا يجد العقل ما يجيب به عن السعر.', (f) => f.products ? { status: 'ok', detail: `${f.products} منتجاً` } : { status: 'fail', detail: 'فارغ', advice: 'أضف المنتجات من قاعدة بيانات المعرض' }),
     c('products.integrity', 'سلامة بيانات المنتجات', 'منتج بلا سعر أو اسم يُنتج رداً خاطئاً للزبون.', (f) => f.productsBadPrice || f.productsNoName ? { status: 'warn', detail: [f.productsBadPrice ? `${f.productsBadPrice} بلا سعر نقدي` : '', f.productsNoName ? `${f.productsNoName} بلا اسم` : ''].filter(Boolean).join('، '), advice: 'أكمل بياناتها — العقل لا يذكر سعراً غير مسجّل' } : { status: 'ok', detail: 'كل المنتجات مكتملة' }),
     c('products.showroom', 'بيانات المعرض', 'الاسم والعنوان والدوام تدخل في كل رد.', (f) => f.showroomName ? { status: 'ok', detail: 'مكتملة' } : { status: 'warn', detail: 'اسم المعرض غير مضبوط', advice: 'أكمل بيانات المعرض' }),
+    c('products.pricing', 'مصدر السعر وشروط التقسيط', 'سعر مسجّل بلا شروط تقسيط معتمدة يُنتج قسطاً مخترعاً من نسبة افتراضية — أو رداً مصعّداً بلا داعٍ.', (f) => {
+      const c0 = f.commercial;
+      if (!c0) return { status: 'skip', detail: 'غير متاح بعد' };
+      if (c0.priceNeedsApproval > 0) return { status: 'warn', detail: `${c0.priceNeedsApproval} منتجاً يحتاج اعتماد شروط السعر/التقسيط`, advice: 'اعتمد نسبة/أشهر التقسيط على المنتج من قائمة المنتجات؛ لا يُقتبس قسط من نسبة افتراضية' };
+      return { status: 'ok', detail: `${c0.outOfStock} غير متوفر · شروط السعر محفوظة` };
+    }),
   ],
   customers: [
     c('customers.leads', 'زبائن محتملون بلا متابعة', 'زبون سأل ولم يُتابَع أسبوعاً غالباً اشترى من غيرك.', (f) => f.staleOpenLeads ? { status: 'warn', detail: `${f.staleOpenLeads} من ${f.openLeads} بلا تفاعل منذ 7 أيام`, advice: 'راجع صندوق الزبائن — العقل التجاري يتابع ضمن نوافذ المنصة فقط' } : { status: 'ok', detail: `${f.openLeads} مفتوحاً، كلهم حديثون` }),
     c('customers.inbound', 'وصول التعليقات من المنصات', 'منصة متصلة لا يصلها شيء منذ أسبوع قد يكون استقبالها مقطوعاً.', (f) => { const quiet = Object.entries(f.lastInboundAt).filter(([, at]) => { const a = ageMs(at, f.nowMs); return a == null || a > 7 * D; }).map(([p]) => p); return quiet.length ? { status: 'warn', detail: `لا وارد منذ أسبوع: ${quiet.map(pa).join('، ')}`, advice: 'قد يكون طبيعياً (لا تفاعل)؛ وإلا تحقق من webhook/الأذونات' } : { status: 'ok', detail: 'كل المنصات المتصلة يصلها وارد' }; }),
     c('customers.escalations', 'تصعيدات مفتوحة قديمة', 'زبون صُعّد ولم يُرد عليه منذ يومين قد خسرته.', (f) => { const a = ageMs(f.oldestOpenEscalationAt, f.nowMs); return !f.escalationsOpen ? { status: 'ok', detail: 'لا تصعيدات' } : a != null && a > 7 * D ? { status: 'fail', detail: `${f.escalationsOpen} مفتوحة، أقدمها منذ ${ageText(a)} — زبائن بلا رد أكثر من أسبوع`, advice: 'ردّ يدوياً ثم «حُلّت» من مركز السيطرة، أو أغلق ما فات أوانه' } : a != null && a > 48 * H ? { status: 'warn', detail: `${f.escalationsOpen} مفتوحة، أقدمها منذ ${ageText(a)}`, advice: 'ردّ يدوياً ثم «حُلّت» من مركز السيطرة' } : { status: 'ok', detail: `${f.escalationsOpen} حديثة` }; }),
+    c('customers.journey', 'ترابط الرحلة (منتج → بيع → ربح)', 'الأقسام قد تعمل منفصلة ولا تتبادل البيانات: منتج بلا كليشة، تعليق بلا عميل، بيع بلا ربح موثّق.', (f) => {
+      const j = f.commercial;
+      if (!j) return { status: 'skip', detail: 'غير متاح بعد' };
+      if (j.salesMonth === 0) return { status: 'skip', detail: 'لا بيع مسجّل هذا الشهر — لا حكم على الربح' };
+      if (j.netProfitStatus === 'incomplete') return { status: 'warn', detail: `${j.salesMonth} صفقة، الربح غير مؤكد (تكلفة/مصروف ناقص)`, advice: 'سجّل تكلفة شراء الجهاز على المنتج والمصروف الشهري؛ بدونها لا يُعلن صافي ربح' };
+      if (j.journeyVerdict !== 'ready') return { status: 'warn', detail: `الرحلة غير مكتملة${j.journeyProductName ? ` على «${j.journeyProductName}»` : ''}: ${j.journeyBlockedStages.slice(0, 4).join('، ') || 'مرحلة بلا دليل'}`, advice: 'افتح «العقل المركزي» ← الرحلة التجارية لرؤية الإجراء الدقيق لكل مرحلة ناقصة' };
+      return { status: 'ok', detail: 'الرحلة مكتملة بدليل مسجّل لمراحلها' };
+    }),
   ],
 });
 
@@ -342,6 +378,7 @@ export const CHECK_IMPACT: Readonly<Record<string, number>> = Object.freeze({
   'platforms.expiry': 2, 'platforms.webhook': 2, 'platforms.verified': 2, 'monitor.leak': 2, 'core.cycles': 2,
   'automation.timers': 2, 'automation.watcherErrors': 2, 'auth.secret': 2, 'gate.expired': 2,
   'gate.canary': 3, 'monitor.edge': 3, 'auth.dependencies': 2, 'storage.size': 3, 'monitor.freeplans': 2, 'auth.bruteforce': 2, 'platforms.forgery': 2,
+  'products.pricing': 2, 'customers.journey': 3, 'agents.profit': 2,
 });
 export const checkImpact = (id: string): number => CHECK_IMPACT[id] ?? (id.startsWith('capacity.') ? 2 : 1);
 

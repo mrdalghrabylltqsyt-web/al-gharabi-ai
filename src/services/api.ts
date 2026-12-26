@@ -752,6 +752,29 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
     return data;
   },
 
+  // إشارات العقل التجارية (مال/مخزون/سعر/حملات) — قراءة فقط من سجلات الخادم.
+  async getCommercialSignals() {
+    const res = await fetch('/api/agent/brain/commercial-signals', { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جلب الإشارات التجارية');
+    return data;
+  },
+  // حكم الرحلة التجارية بالأدلة (منتج → بيع → ربح → تعلّم) — قراءة فقط.
+  async getCommercialJourney(productId?: string) {
+    const q = productId ? `?productId=${encodeURIComponent(productId)}` : '';
+    const res = await fetch(`/api/agent/brain/commercial-journey${q}`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جلب حكم الرحلة التجارية');
+    return data;
+  },
+  // نتائج الحملات: تفاعل مقابل ربح موثّق + توقيت من عيّنة حقيقية — قراءة فقط.
+  async getCampaignOutcomes() {
+    const res = await fetch('/api/agent/brain/campaign-outcomes', { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جلب نتائج الحملات');
+    return data;
+  },
+
   async getCognitionDecisionLedger() {
     const res = await fetch('/api/agent/brain/cognition/decision-ledger', { headers: getAuthHeaders() });
     const data = await res.json();

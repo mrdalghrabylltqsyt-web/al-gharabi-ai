@@ -3345,9 +3345,15 @@ add('brain-removed-modules-no-stale-refs',
   // لا يبقى أي مرجع لوحدات محذوفة في أي ملف نصي (عدا هذا الحارس نفسه وAGENTS.md الذي
   // يوثّق الإزالة صراحةً كسجل). يمنع إعادة إدخال مرجع مضلّل إلى وحدات غير موجودة.
   (() => {
-    const stale = 'engine/brain/';
-    const removed = ['sales', 'digital', 'growth', 'commercial'];
-    const skip = new Set(['final-audit.mjs']);
+    // الوحدات المحذوفة كانت **مجلدات** engine/brain/{sales,digital,growth,commercial}/
+    // وملفّات knowledge/catalog.ts وmarket/{demandSignals,opportunityEngine}.ts. المطابقة
+    // النصّية القديمة (includes) رفضت وحدة قائمة باسم مشابه (`commercialJourney.ts`) —
+    // إيجابية كاذبة تمنع ملفاً سليماً. الحدّ الآن حدّ اسم صريح: المجلد بشرطة مائلة، أو
+    // الملف المحذوف بنهايته، فلا يمرّ اسم يبدأ بالمقطع نفسه.
+    const removedPrefix = /engine\/brain\/(?:sales|digital|growth|commercial)\//;
+    const removedFiles = ['engine/brain/knowledge/catalog.ts', 'engine/brain/market/demandSignals.ts', 'engine/brain/market/opportunityEngine.ts'];
+    // AGENTS.md يوثّق الإزالة صراحةً كسجل تاريخي — مسموح (كما في نص الحارس).
+    const skip = new Set(['final-audit.mjs', 'AGENTS.md']);
     const exts = new Set(['.ts', '.tsx', '.mjs', '.js', '.md', '.json']);
     const bad = [];
     const walk = (dir) => {
@@ -3360,9 +3366,7 @@ add('brain-removed-modules-no-stale-refs',
         const rel = path.relative(root, full);
         if (skip.has(rel)) continue;
         const text = fs.readFileSync(full, 'utf8');
-        for (const mod of removed) {
-          if (text.includes(stale + mod)) { bad.push(`${rel}:${mod}`); break; }
-        }
+        if (removedPrefix.test(text) || removedFiles.some((f) => text.includes(f))) { bad.push(rel); continue; }
       }
     };
     walk(root);
@@ -6620,6 +6624,83 @@ add('watcher-advisory-not-authority',
     (pkg.scripts['test'] || '').includes('test:commercial-returns-void') &&
     pkg.scripts['test:commercial-returns-void'] === 'tsx engine/tests/commercial.returns.void.test.ts',
     'المرتجع له إلغاء بقيد عكسي موثّق مثل المصروف: يُحفظ قبل الرد (503 عند الفشل بلا تغيير رقم)، يبقى في السجل، يُستبعد من خصم الإيراد والتقرير ومالية الحملة، ويعيد سقف قيمة البيع — يثبته اختبار محاسبي مع SIGKILL');
+  // 19) العقل يقرأ المال والمخزون والسعر من سجلات حقيقية (لا رقم مخترع).
+  add('brain-commercial-signals-wired',
+    fs.existsSync(path.join(root, 'engine/brain/commercialSignals.ts')) &&
+    read('engine/brain/commercialSignals.ts').includes('buildCommercialSignals') &&
+    read('engine/brain/commercialSignals.ts').includes("id: 'profit.net.month'") &&
+    read('engine/brain/commercialSignals.ts').includes('isValidIqdAmount(s.amount)') &&
+    read('engine/brain/commercialSignals.ts').includes('لا يُثبت صفر إنفاق') &&
+    read('engine/brain/mandate.ts').includes('commercial?: { monthKey: string; signals: CommercialSignal[]; hints: CommercialPriorityHint[] }') &&
+    read('engine/brain/mandate.ts').includes('for (const hint of commercial.hints') &&
+    server.includes('buildCommercialSignals({') &&
+    server.includes('/api/agent/brain/commercial-signals') &&
+    server.includes('commercial,\n    }),') &&
+    read('engine/ops/engineerProactive.ts').includes("'/api/agent/brain/commercial-signals'") &&
+    (pkg.scripts['test'] || '').includes('test:commercial-signals') &&
+    pkg.scripts['test:commercial-signals'] === 'tsx engine/tests/brain/commercial.signals.test.ts' &&
+    read('engine/tests/brain/commercial.signals.test.ts').includes('★ صافي الربح null بلا تكلفة') &&
+    read('engine/tests/brain/commercial.signals.test.ts').includes('★ المصروف غير المسجّل لا يصير صفراً'),
+    'العقل يقرأ إيراد الشهر والتكلفة والمصروف والربح والمخزون وحاجة السعر للاعتماد من السجلات فقط، وأولوياته تحمل السبب — والغائب يُعلن غير متاح لا صفراً');
+  // 20) حكم الرحلة التجارية بالأدلة: ناقص = محجوب، بلا دليل = غير متحقق.
+  add('brain-commercial-journey-evidence',
+    fs.existsSync(path.join(root, 'engine/brain/commercialJourney.ts')) &&
+    fs.existsSync(path.join(root, 'engine/brain/journeyEvidence.ts')) &&
+    read('engine/brain/journeyEvidence.ts').includes('assessCommercialJourney(snapshot)') &&
+    read('engine/brain/journeyEvidence.ts').includes('inStock !== true') &&
+    read('engine/brain/journeyEvidence.ts').includes('providerPostId') &&
+    read('engine/brain/journeyEvidence.ts').includes('ownedByMe !== true') &&
+    read('engine/brain/journeyEvidence.ts').includes("costStatus === 'recorded'") &&
+    server.includes('/api/agent/brain/commercial-journey') &&
+    server.includes('buildJourneyEvidence({') &&
+    read('engine/ops/engineerProactive.ts').includes("'/api/agent/brain/commercial-journey'") &&
+    (pkg.scripts['test'] || '').includes('test:commercial-journey-contract') &&
+    (pkg.scripts['test'] || '').includes('test:commercial-journey-wiring') &&
+    (pkg.scripts['test'] || '').includes('test:commercial-journey-server') &&
+    read('engine/tests/brain/commercial.journey.wiring.test.ts').includes('★ منتج غير مسجّل = blocked') &&
+    read('engine/tests/brain/commercial.journey.wiring.test.ts').includes('★ صوت المعرض ليس تفاعل زبون') &&
+    read('engine/tests/brain/commercial.journey.server.test.ts').includes('★ لا عميل مسجّل ⇒ lead محجوب') &&
+    read('engine/tests/brain/commercial.journey.server.test.ts').includes('★ ملف الحالة لم يتغيّر (read-only)') &&
+    read('.github/workflows/commercial-journey-contract.yml').includes('test:commercial-journey-contract'),
+    'رحلة المنتج→الإعلان→الزبون→البيع→الربح→التعلم تُحكم من السجلات فقط: الاعتماد وشرط معرّف المزوّد وتكلفة الشراء ودرس الذاكرة كلها أدلة، ونقصها يمنع إعلان الاكتمال (اختبارات وحدة + خادم حقيقي read-only)');
+  // 21) صورة المنتج لا تصير منتجاً بالاختراع.
+  add('product-photo-intake-no-invention',
+    fs.existsSync(path.join(root, 'engine/social/productPhotoIntake.ts')) &&
+    read('engine/social/productPhotoIntake.ts').includes('الصورة وحدها لا تُثبت المنتج') &&
+    read('engine/social/productPhotoIntake.ts').includes("EMPTY('mismatch'") &&
+    read('engine/social/productPhotoIntake.ts').includes('specs_not_recorded') &&
+    read('engine/social/productPhotoIntake.ts').includes('out_of_stock') &&
+    read('engine/social/productPhotoIntake.ts').includes('determinedBy') &&
+    server.includes('/api/social/product-photo-intake') &&
+    server.includes('resolveProductFromPhoto({') &&
+    read('engine/tests/brain/commercial.journey.wiring.test.ts').includes('★ الصورة وحدها لا تعرّف منتجاً') &&
+    read('engine/tests/brain/commercial.journey.wiring.test.ts').includes('★ مواصفات ناقصة لا تُخترع'),
+    'استقبال صورة المالك يحسم المنتج بإشارة تعريف مسجّلة (اختيار/موديل/باركود) فقط، والحقائق من سجل المنتج؛ لا كليشة بلا مواصفات وسعر ومخزون، والصورة وحدها تُعلن «غير معروف» بلا اختراع');
+  // 22) نتائج الحملات: الربح يسبق التفاعل، والدرس لا يصير حقيقة بلا تكلفة.
+  add('campaign-outcomes-profit-first',
+    fs.existsSync(path.join(root, 'engine/brain/learning/campaignOutcomes.ts')) &&
+    read('engine/brain/learning/campaignOutcomes.ts').includes('notEquatingEngagementWithProfit: true') &&
+    read('engine/brain/learning/campaignOutcomes.ts').includes("classification === 'engagement_without_sales'") &&
+    read('engine/brain/learning/campaignOutcomes.ts').includes('recommendTimingWindow({ observations })') &&
+    read('engine/brain/learning/campaignOutcomes.ts').includes('isFact = o.classification !== ') &&
+    server.includes('/api/agent/brain/campaign-outcomes') &&
+    server.includes('classifyCampaignOutcomes({') &&
+    read('engine/ops/engineerProactive.ts').includes("'/api/agent/brain/campaign-outcomes'") &&
+    (pkg.scripts['test'] || '').includes('test:campaign-outcomes') &&
+    pkg.scripts['test:campaign-outcomes'] === 'tsx engine/tests/brain/campaign.outcomes.test.ts' &&
+    read('engine/tests/brain/campaign.outcomes.test.ts').includes('★ المقارنة تفضّل الأربح لا الأكثر تفاعلاً') &&
+    read('engine/tests/brain/campaign.outcomes.test.ts').includes('★ الدرس ليس حقيقة مالية بلا تكلفة') &&
+    read('engine/tests/brain/campaign.outcomes.test.ts').includes('★ عيّنة صغيرة = لا توصية توقيت'),
+    'قياس الحملات يفصل التفاعل عن الإيراد عن الربح الموثّق، ويفضّل الأربح في الدورة التالية، ولا يحفظ درساً مالياً كحقيقة بلا تكلفة مسجّلة؛ والتوقيت لا يُوصى به بلا عيّنة');
+  // 23) الدورية ترصد ترابط الرحلة والربح الموثّق.
+  add('commercial-patrol-wired',
+    read('engine/ops/engineerPatrol.ts').includes("c('customers.journey'") &&
+    read('engine/ops/engineerPatrol.ts').includes("c('products.pricing'") &&
+    read('engine/ops/engineerPatrol.ts').includes("c('agents.profit'") &&
+    read('engine/ops/engineerPatrol.ts').includes("'customers.journey': 3") &&
+    server.includes('commercialFact = (!at("products") && !at("customers") && !at("agents")) ? null : safe(() => {') &&
+    server.includes('journeyBlockedStages: journey.stages.filter((st) => st.verdict !== "ready")'),
+    'المهندس يكتشف تعطّل تدفق الرحلة وغياب دليل الربح وحاجة شروط السعر للاعتماد من حقائق تجارية اختيارية (غيابها «غير متاح» لا عطل) — بلا قاعدة ولا مزوّد في الدورية');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

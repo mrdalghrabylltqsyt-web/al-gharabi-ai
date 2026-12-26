@@ -21,3 +21,21 @@ One central brain, five advisory roles and one governed digital employee serving
 
 ## Required acceptance
 An isolated end-to-end scenario must prove product identity and specification provenance, stock/price freshness, owner approval, provider post IDs, comment/message-to-lead mapping, sale attribution evidence, financial net profit reconciliation and feedback to learning/timing. Report unavailable steps as BLOCKED, not PASS. No paid services, no secret changes, no production writes.
+
+---
+
+## Batch update (2026-12-26): what is now wired and proven
+
+| Link | Status | Evidence |
+|---|---|---|
+| Records → brain commercial signals (revenue, cost, expenses, gross/net profit, stock, price approval, campaign finance, attribution split) | **CONNECTED + TESTED** | `engine/brain/commercialSignals.ts`, `GET /api/agent/brain/commercial-signals`, `test:commercial-signals` (32 checks) |
+| Signals → central-brain priorities (`MandateLiveInput.commercial`) | **CONNECTED + TESTED** | `engine/brain/mandate.ts` (`derivePriorities`), same test group |
+| Journey evidence (11 stages) → owner verdict endpoint | **CONNECTED + TESTED** | `engine/brain/journeyEvidence.ts` + `commercialJourney.ts`, `GET /api/agent/brain/commercial-journey`, `test:commercial-journey-wiring` (32) and `test:commercial-journey-server` (41, real server, read-only proven) |
+| Owner photo → registered product + recorded facts (no invention) | **CONNECTED + TESTED** | `engine/social/productPhotoIntake.ts`, `POST /api/social/product-photo-intake` |
+| Campaign outcomes → profit-first comparison + learning events + timing sample rule | **CONNECTED + TESTED** | `engine/brain/learning/campaignOutcomes.ts`, `GET /api/agent/brain/campaign-outcomes`, `test:campaign-outcomes` (19) |
+| Patrol detects journey/profit/price gaps | **CONNECTED + TESTED** | `engine/ops/engineerPatrol.ts` checks `customers.journey`, `products.pricing`, `agents.profit`; `test:engineer-guardian` (117), `test:site-engineer` (96) |
+| Brain view surfaces signals, journey verdict and campaign outcomes | **CONNECTED** | `src/components/agent/CentralBrainCognitionPanel.tsx` (read-only cards) |
+| Photo → published post → live comment → sale with real provider IDs in production | **BLOCKED (owner session)** | Requires connected provider accounts, owner approval click and real customer traffic. Not claimed as PASS. |
+| Production financial reconciliation with showroom books | **BLOCKED (owner session)** | Explicit `assurance.matchedWithShowroomBooks: false` in the legacy-exclusions audit; needs owner books session. |
+
+Net profit is `null` unless every sale has a recorded device cost **and** the month has a recorded expense. Sales value is never labelled profit, and engagement is never treated as a sale.

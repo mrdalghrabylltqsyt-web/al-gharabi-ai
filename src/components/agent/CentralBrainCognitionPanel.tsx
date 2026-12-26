@@ -67,18 +67,24 @@ export const CentralBrainCognitionPanel: React.FC = () => {
   const [strategy, setStrategy] = useState<any>(null);
   const [ledger, setLedger] = useState<any>(null);
   const [mandate, setMandate] = useState<any>(null);
+  const [commercial, setCommercial] = useState<any>(null);
+  const [journey, setJourney] = useState<any>(null);
+  const [outcomes, setOutcomes] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true); setError(null);
     try {
-      const [cog, lp, rep, strat, led, man] = await Promise.all([
+      const [cog, lp, rep, strat, led, man, comm, jrn, out] = await Promise.all([
         apiService.getCognitionState().catch(() => null),
         apiService.getCognitionLearningLoop().catch(() => null),
         apiService.getCognitionReports().catch(() => null),
         apiService.getBrainStrategyState().catch(() => null),
         apiService.getCognitionDecisionLedger().catch(() => null),
         apiService.getBrainMandate().catch(() => null),
+        apiService.getCommercialSignals().catch(() => null),
+        apiService.getCommercialJourney().catch(() => null),
+        apiService.getCampaignOutcomes().catch(() => null),
       ]);
       setCognition(cog);
       setLoop(lp?.learningLoop || null);
@@ -86,6 +92,9 @@ export const CentralBrainCognitionPanel: React.FC = () => {
       setStrategy(strat?.strategyState || null);
       setLedger(led || null);
       setMandate(man?.mandate || null);
+      setCommercial(comm || null);
+      setJourney(jrn || null);
+      setOutcomes(out || null);
     } catch (e: any) {
       setError(e?.message || 'تعذر تحميل لوحة الإدراك.');
     } finally {
@@ -150,6 +159,74 @@ export const CentralBrainCognitionPanel: React.FC = () => {
               </div>
             ))}
           </div>
+        </Card>
+      ) : null}
+
+      {/* الإشارات التجارية: المال والمخزون والسعر — من السجلات، والغائب يُعلن غير متاح. */}
+      {commercial ? (
+        <Card title="الإشارات التجارية للعقل — مال ومخزون وسعر"
+          hint="كل رقم من سجل حقيقي ويحمل مصدره: قيمة المبيعات ليست ربحاً، وصافي الربح يبقى غير متاح حتى تُسجَّل تكلفة الجهاز. الغائب لا يصير صفراً.">
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-2 mb-3">
+            {(commercial.signals || []).slice(0, 12).map((sig: any) => (
+              <div key={sig.id} className={`p-3 rounded-xl border ${!sig.available ? 'bg-slate-950 border-slate-800 opacity-80' : sig.verified ? 'bg-emerald-950/20 border-emerald-800' : 'bg-amber-950/20 border-amber-800'}`}>
+                <div className="text-[10px] text-slate-500">{sig.labelAr}</div>
+                <div className="text-sm font-black text-white mt-0.5">
+                  {sig.available ? `${Number(sig.value).toLocaleString('en-US')}${sig.unit === 'iqd' ? ' د.ع' : sig.unit === 'count' ? '' : ''}` : 'غير متاح'}
+                </div>
+                <div className="text-[10px] mt-1 text-slate-400">{sig.available ? (sig.verified ? 'متحقق' : 'غير متحقق') : sig.reasonAr}</div>
+              </div>
+            ))}
+          </div>
+          {(commercial.hints || []).length ? (
+            <ul className="space-y-1">
+              {commercial.hints.map((h: any, i: number) => (
+                <li key={i} className="text-[11px] text-slate-300 p-2 rounded-lg bg-slate-950 border border-slate-800">
+                  <span className={h.severity === 'critical' ? 'text-rose-300 font-bold' : 'text-amber-300 font-bold'}>{h.titleAr}</span> — {h.whyAr}
+                </li>
+              ))}
+            </ul>
+          ) : <p className="text-[11px] text-emerald-300">لا إشارة تجارية تحتاج إجراءً الآن.</p>}
+        </Card>
+      ) : null}
+
+      {/* الرحلة: منتج → إعلان → زبون → بيع → ربح → تعلّم، بأدلة السجلات فقط. */}
+      {journey ? (
+        <Card title="الرحلة التجارية بالأدلة (منتج → بيع → ربح → تعلّم)"
+          hint="ناقص = محجوب، وبلا دليل = غير متحقق. لا تُعلن الرحلة مكتملة إذا كانت إحدى وصلاتها الأساسية غير مثبتة.">
+          <div className="flex flex-wrap items-center gap-2 mb-3">
+            <span className={`text-[11px] font-black px-2 py-1 rounded-lg ${journey.assessment?.verdict === 'ready' ? 'bg-emerald-950/40 text-emerald-300' : journey.assessment?.verdict === 'unverified' ? 'bg-amber-950/40 text-amber-300' : 'bg-rose-950/40 text-rose-300'}`}>
+              {journey.assessment?.verdict === 'ready' ? 'مكتملة بدليل' : journey.assessment?.verdict === 'unverified' ? 'غير متحققة' : 'محجوبة'}
+            </span>
+            <span className="text-[11px] text-slate-400">{journey.productName || 'لا منتج محدّد'}</span>
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2 mb-3">
+            {(journey.stages || []).map((st: any) => (
+              <div key={st.stage} className={`p-2 rounded-lg border text-[10px] ${st.verdict === 'ready' ? 'bg-emerald-950/20 border-emerald-800 text-emerald-200' : st.verdict === 'unverified' ? 'bg-amber-950/20 border-amber-800 text-amber-200' : 'bg-slate-950 border-slate-800 text-slate-400'}`}>
+                <div className="font-bold">{st.labelAr}</div>
+                <div className="mt-0.5">{st.verdict === 'ready' ? 'بدليل' : st.verdict === 'unverified' ? 'غير متحقق' : 'محجوب'}</div>
+              </div>
+            ))}
+          </div>
+          <p className="text-[11px] text-slate-300">الإجراء التالي: {journey.nextActionAr}</p>
+        </Card>
+      ) : null}
+
+      {/* نتائج الحملات: الربح يسبق التفاعل، والتوقيت لا يُوصى به بلا عيّنة. */}
+      {outcomes ? (
+        <Card title="نتائج الحملات — ربح موثّق مقابل تفاعل"
+          hint="التفاعل ليس بيعاً، وقيمة المبيعات ليست ربحاً. التوصية تفضّل الأربح موثّقاً، والتوقيت لا يُدّعى بلا عيّنة كافية.">
+          {(outcomes.outcomes || []).length ? (
+            <ul className="space-y-1 mb-3">
+              {outcomes.outcomes.map((o: any) => (
+                <li key={o.campaignId} className="text-[11px] p-2 rounded-lg bg-slate-950 border border-slate-800 flex flex-wrap gap-2 justify-between">
+                  <span className="text-slate-200 font-bold">{o.campaignName || o.campaignId}</span>
+                  <span className="text-slate-400">تفاعل {o.engagement} · صفقات {o.salesCount} · إيراد صافٍ {Number(o.netRevenue).toLocaleString('en-US')} · ربح {o.grossProfit === null ? 'غير مؤكد' : Number(o.grossProfit).toLocaleString('en-US')}</span>
+                </li>
+              ))}
+            </ul>
+          ) : <p className="text-[11px] text-slate-500 mb-3">لا حملات مسجّلة بعد.</p>}
+          <p className="text-[11px] text-slate-300">{outcomes.comparison?.verdictAr}</p>
+          <p className="text-[11px] text-slate-500 mt-2">التوقيت: {outcomes.timing?.status === 'supported' ? `${outcomes.timing.reason} (عيّنة ${outcomes.timing.sampleSize})` : (outcomes.timing?.reason || 'لا توصية')}</p>
         </Card>
       ) : null}
 
