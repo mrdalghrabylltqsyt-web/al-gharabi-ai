@@ -1,0 +1,27 @@
+name: Commercial journey contract
+on:
+  pull_request:
+    paths:
+      - 'engine/brain/commercialJourney.ts'
+      - 'engine/tests/brain/commercial.journey.test.ts'
+      - '.github/workflows/commercial-journey-contract.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'engine/brain/commercialJourney.ts'
+      - 'engine/tests/brain/commercial.journey.test.ts'
+      - '.github/workflows/commercial-journey-contract.yml'
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npx tsx engine/tests/brain/commercial.journey.test.ts
+      - run: npm run lint
