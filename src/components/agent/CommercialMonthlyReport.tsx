@@ -73,7 +73,7 @@ export function CommercialMonthlyReport() {
       {profit && (
         <div className="rounded-xl bg-slate-950/60 border border-slate-800 p-3">
           <p className="text-[11px] font-bold text-slate-200">الربح: {profit.status === 'verified' ? `صافي ${fmt(profit.totals?.netProfit)} د.ع` : 'غير متاح (مدخلات ناقصة)'}</p>
-          <p className="text-[10px] text-slate-500">{profit.note} • مدخلات ناقصة: {Array.isArray(profit.missingInputs) ? profit.missingInputs.length : 0} • مصروفات ملغاة: {fmt(profit.totals?.voidedExpenses)}</p>
+          <p className="text-[10px] text-slate-500">{profit.note} • مدخلات ناقصة: {Array.isArray(profit.missingInputs) ? profit.missingInputs.length : 0} • مصروفات ملغاة: {fmt(profit.totals?.voidedExpenses)} • مرتجعات ملغاة: {fmt(profit.totals?.voidedReturns)}</p>
         </div>
       )}
       {invalidAmountSales > 0 && <p className="text-[10px] text-amber-300">{invalidAmountSales} صفقة مستبعدة لأن مبلغها غير صالح (الدينار الصحيح فقط).</p>}

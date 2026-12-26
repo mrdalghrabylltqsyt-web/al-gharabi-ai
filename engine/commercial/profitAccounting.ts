@@ -40,6 +40,10 @@ export interface ProfitReturnRecord {
   amount: number;
   reason: string | null;
   requestId?: string | null;
+  /** إلغاء بقيد عكسي موثّق: لا حذف، ويُستبعد من خصم الإيراد. */
+  voidedAt?: string | null;
+  voidedBy?: string | null;
+  voidReason?: string | null;
   recordedBy: string;
   recordedAt: string;
 }
@@ -83,8 +87,9 @@ export interface ProfitStatement {
     /** ربح إجمالي ضمن الصفقات ذات تكلفة معروفة فقط (ليس صافي ربح). */
     grossProfitKnownScope: number | null;
     expenses: number;
-    /** مصروفات ملغاة (قيد عكسي) استُبعدت من الشهر — عدد فقط. */
+    /** مصروفات ومرتجعات ملغاة (قيد عكسي) استُبعدت من الشهر — عدد فقط. */
     voidedExpenses: number;
+    voidedReturns: number;
     /** صافي الربح؛ لا يُملأ إلا بحالة verified. */
     netProfit: number | null;
   };
@@ -139,7 +144,11 @@ export function buildProfitReturn(input: {
   if (!isPositiveSafeInt(input?.amount)) return null;
   const reason = input.reason == null || String(input.reason).trim() === '' ? null : String(input.reason).trim().slice(0, 200);
   const requestId = input.requestId == null || String(input.requestId).trim() === '' ? null : String(input.requestId).trim().slice(0, 100);
-  return { id: String(input.id), saleId, amount: Number(input.amount), reason, requestId, recordedBy: String(input.recordedBy), recordedAt: String(input.recordedAt) };
+  return {
+    id: String(input.id), saleId, amount: Number(input.amount), reason, requestId,
+    voidedAt: null, voidedBy: null, voidReason: null,
+    recordedBy: String(input.recordedBy), recordedAt: String(input.recordedAt),
+  };
 }
 
 export function normalizeProfitExpense(raw: any): ProfitExpense | null {
@@ -160,7 +169,19 @@ export function normalizeProfitExpense(raw: any): ProfitExpense | null {
 }
 
 export function normalizeProfitReturn(raw: any): ProfitReturnRecord | null {
-  return raw && typeof raw === 'object' ? buildProfitReturn({ id: String(raw.id ?? ''), saleId: raw.saleId, amount: raw.amount, reason: raw.reason, requestId: raw.requestId, recordedBy: String(raw.recordedBy ?? 'unknown'), recordedAt: String(raw.recordedAt ?? '') }) : null;
+  if (!raw || typeof raw !== 'object') return null;
+  const base = buildProfitReturn({
+    id: String(raw.id ?? ''), saleId: raw.saleId, amount: raw.amount, reason: raw.reason, requestId: raw.requestId,
+    recordedBy: String(raw.recordedBy ?? 'unknown'), recordedAt: String(raw.recordedAt ?? ''),
+  });
+  if (!base) return null;
+  // حقول الإلغاء تُحفظ كما هي (لا حذف ولا فقدان أثر).
+  return {
+    ...base,
+    voidedAt: typeof raw.voidedAt === 'string' && raw.voidedAt ? raw.voidedAt : null,
+    voidedBy: typeof raw.voidedBy === 'string' && raw.voidedBy ? raw.voidedBy : null,
+    voidReason: typeof raw.voidReason === 'string' && raw.voidReason ? raw.voidReason : null,
+  };
 }
 
 /**
@@ -179,7 +200,7 @@ export function buildProfitStatement(input: {
     month,
     currency: 'IQD',
     lines: [],
-    totals: { salesCount: 0, contractedSales: 0, returns: 0, netRevenue: 0, knownCosts: 0, grossProfitKnownScope: null, expenses: 0, voidedExpenses: 0, netProfit: null },
+    totals: { salesCount: 0, contractedSales: 0, returns: 0, netRevenue: 0, knownCosts: 0, grossProfitKnownScope: null, expenses: 0, voidedExpenses: 0, voidedReturns: 0, netProfit: null },
     status: 'incomplete',
     missingInputs: [{ code: 'no_sales', detailAr: 'لا توجد مبيعات مسجّلة في هذا الشهر — لا يُعلن أي ربح.' }],
     note: 'لا ربح بلا بيانات: قيمة المبيعات ليست صافي ربح.',
@@ -207,10 +228,13 @@ export function buildProfitStatement(input: {
   });
   const returns = (Array.isArray(input.returns) ? input.returns : []);
   const returnsBySale = new Map<string, number>();
+  let voidedReturns = 0;
   for (const record of returns) {
     if (!record || typeof record.saleId !== 'string') continue;
-    if (!isPositiveSafeInt(record.amount)) { missing.push({ code: 'invalid_return', saleId: record.saleId, detailAr: 'مرتجع بمبلغ غير صالح — لم يُحسب.' }); continue; }
     const sale = monthSales.find((s) => s.id === record.saleId);
+    // الملغى بقيد عكسي يبقى في السجل ولا يُخصم من الإيراد — يُعدّ فقط ضمن شهر البيع.
+    if (record.voidedAt) { if (sale) voidedReturns += 1; continue; }
+    if (!isPositiveSafeInt(record.amount)) { missing.push({ code: 'invalid_return', saleId: record.saleId, detailAr: 'مرتجع بمبلغ غير صالح — لم يُحسب.' }); continue; }
     if (!sale) { missing.push({ code: 'return_unknown_sale', saleId: record.saleId, detailAr: 'مرتجع مرتبط ببيعة غير موجودة في هذا الشهر — لم يُحسب في الإيراد.' }); continue; }
     returnsBySale.set(record.saleId, (returnsBySale.get(record.saleId) || 0) + Number(record.amount));
   }
@@ -266,7 +290,7 @@ export function buildProfitStatement(input: {
     month,
     currency: 'IQD',
     lines,
-    totals: { salesCount: lines.length, contractedSales, returns: totalReturns, netRevenue, knownCosts, grossProfitKnownScope, expenses, voidedExpenses: voidedExpenses.length, netProfit },
+    totals: { salesCount: lines.length, contractedSales, returns: totalReturns, netRevenue, knownCosts, grossProfitKnownScope, expenses, voidedExpenses: voidedExpenses.length, voidedReturns, netProfit },
     status,
     missingInputs: lines.length === 0 ? [{ code: 'no_sales', detailAr: 'لا توجد مبيعات مسجّلة في هذا الشهر — لا يُعلن أي ربح.' }, ...missing] : missing,
     note: status === 'verified'

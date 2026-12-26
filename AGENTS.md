@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 250 أمر تشغيل في السلسلة (منها 4 مجموعات مالية) · `final-audit` = 2027 فحصاً.
+**الأعداد الحالية:** `npm test` = 251 أمر تشغيل في السلسلة (منها 5 مجموعات مالية) · `final-audit` = 2028 فحصاً.
 
 **ربط رمز Drive بعميل OAuth — سبب الرفض بدليل لا بتخمين (2026-12-25، `tools/dr/token-binding.mjs`):**
 `invalid_grant` كان يُشخَّص دائماً بـ«أعد الربط» بلا تمييز بين سببين مختلفين: تغيّر عميل OAuth بعد
@@ -320,7 +320,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2027 فحصاً)
+npm run final-audit    # node final-audit.mjs (2028 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
@@ -459,6 +459,17 @@ publishRecords.providerPostId → postId → post.campaignLink.campaignId`)، و
 **لا يُضاف إلى `PROBE_ROUTES`** عمداً (فحص الدوري كل 10 د يقرأ القاعدة فيوقظ Neon مجاناً بلا داعٍ) — يُستدعى بطلب
 المالك فقط، وفحص `profit-legacy-exclusions-readonly` في final-audit يرفض إضافته. الاختبار: `test:commercial-legacy-exclusions`
 (44 فحصاً على خادم حقيقي: 401/403، الأسباب، عدم اتهام الصفوف السليمة، ثبات البصمة، الصمود بعد SIGKILL).
+
+**إلغاء المرتجع بقيد عكسي (2026-12-25):** كان للمصروف إلغاء موثّق (`/expenses/:id/void`) والمرتجع لا — فمرتجع مسجّل
+خطأً يخصم من الإيراد إلى الأبد بلا تصحيح، وكان أي مرتجع ملغى (لو وُجد) يظل يستهلك سقف قيمة البيع. الآن:
+`POST /api/owner/profit/returns/:id/void` بقيد عكسي محفوظ (`voidedAt/voidedBy/voidReason`), يمرّ بـ`withCommercialLedgerLock`
+ثم `persistCommercialLedgerStrict` **قبل** تعديل الذاكرة (فشل الحفظ ⇒ 503 `PERSIST_FAILED` بلا تغيير رقم)، وسبب قصير ⇒ 400
+`RETURN_VOID_REASON_REQUIRED`، ومعرّف مجهول ⇒ 404 `RETURN_NOT_FOUND`، وتكرار ⇒ 409 `RETURN_ALREADY_VOIDED`.
+**لا حذف:** `GET /api/owner/profit/returns?month=` يعرض الملغى بوسمه، والمرتجع الملغى يُستبعد من خصم الإيراد في
+`buildProfitStatement` (`totals.voidedReturns` و`inputs.voidedReturnsInMonth/voidedReturnsAllTime`) وفي
+`buildCampaignFinance`، ويعيد **سقف قيمة البيع** (فحص `RETURN_EXCEEDS_SALE` يتجاهل الملغى). الاختبار:
+`test:commercial-returns-void` (53 فحصاً محاسبياً على خادم حقيقي: الأساس 350,000 → مرتجع 200,000 = 150,000 → إلغاء = 350,000،
+تطابق التقرير الشهري، السقف بعد الإلغاء، فشل الحفظ، والصمود بعد SIGKILL بلا حذف). فحص final-audit: `profit-return-void-reversal`.
 
 ## الإقلاع الآمن لا يعلن جاهزية قبل الخدمات (Issue #189، 2026-12-24)
 
