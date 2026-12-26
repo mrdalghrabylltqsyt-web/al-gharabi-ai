@@ -107,6 +107,7 @@ import { buildVerifiedLeadCohort } from "./engine/commercial/verifiedCohort";
 import { normalizeIqdAmount, isValidIqdAmount } from "./engine/commercial/money";
 import { resolveCampaignAttribution, buildCampaignFinance, type CampaignAttribution } from "./engine/commercial/campaignAttribution";
 import { buildProfitStatement, buildProfitExpense, buildProfitReturn, normalizeProfitExpense, normalizeProfitReturn, type ProfitExpense, type ProfitReturnRecord } from "./engine/commercial/profitAccounting";
+import { auditLegacyFinanceSnapshot } from "./engine/commercial/legacyExclusions";
 import {
   type JobAutomationState,
   defaultJobAutomationState,
@@ -17938,6 +17939,41 @@ app.get("/api/owner/profit/statement", requireOwner, (req, res) => {
       noteAr: 'السقوف معلنة: عند بلوغ السقف يُسقَط الأقدم عند الكتابة. صدّر الفترة قبل بلوغه.',
     },
   });
+});
+
+/**
+ * جرد السجلات المالية التاريخية المستبعدة (للمالك) — **قراءة فقط**.
+ *
+ * الصفوف التي لا تمرّ من التطبيع تُسقَط من الذاكرة، فلا يمكن رؤيتها من أي قائمة عادية.
+ * لذلك نقرأ لقطة مفتاح `commercial` الخام من التخزين كما هي، ثم نسمّي كل صف مستبعد وسببه:
+ * لا حذف ولا تعديل ولا تصحيح تلقائي. لا يُطابق هذا مع سجلات المعرض (يحتاج جلسة المالك).
+ * خارج `PROBE_ROUTES` عمداً: قراءة قاعدة عند طلب المالك فقط، فلا يُبقي Neon مستيقظاً.
+ */
+app.get("/api/owner/profit/legacy-exclusions", requireOwner, async (_req, res) => {
+  if (!storageReady) {
+    return res.status(503).json({
+      success: false, code: 'STORAGE_UNAVAILABLE', retryable: true,
+      error: 'التخزين غير جاهز الآن، فلم تُقرأ أي سجلات ولم يُدَّع شيء. أعد المحاولة بعد عودة التخزين.',
+    });
+  }
+  let snapshot: unknown = null;
+  try {
+    snapshot = await storageAdapter.read<any>(COMMERCIAL_LEAD_STATE_KEY);
+  } catch {
+    return res.status(503).json({
+      success: false, code: 'STORAGE_READ_FAILED', retryable: true,
+      error: 'تعذّرت قراءة اللقطة المالية من التخزين؛ لا جرد بلا بيانات مقروءة.',
+    });
+  }
+  const audit = auditLegacyFinanceSnapshot(snapshot);
+  if (!audit) {
+    return res.json({
+      success: true, readOnly: true, available: false,
+      note: 'لا لقطة مالية محفوظة بعد (تشغيل أول أو لقطة غير مقروءة) — لا يُختلق جرد فارغ كأنه سليم.',
+      assurance: { level: 'listing-only', matchedWithShowroomBooks: false },
+    });
+  }
+  return res.json({ success: true, available: true, ...audit });
 });
 
 /**

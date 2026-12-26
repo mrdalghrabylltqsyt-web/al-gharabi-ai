@@ -1981,6 +1981,14 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
     return data;
   },
 
+  /** جرد السجلات المالية التاريخية المستبعدة (للمالك) — قراءة فقط، لا حذف ولا تعديل. */
+  async auditLegacyProfitExclusions(): Promise<any> {
+    const res = await fetch('/api/owner/profit/legacy-exclusions', { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر جرد السجلات المستبعدة');
+    return data;
+  },
+
   /** مالية حملة واحدة: متحقق/إقرار مالك منفصلان والمصروف المسجّل فقط. */
   async getCampaignFinance(campaignId: string, month?: string): Promise<any> {
     const q = month ? `?month=${encodeURIComponent(month)}` : '';

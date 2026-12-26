@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 248 أمر تشغيل في السلسلة (منها 3 مجموعات مالية جديدة) · `final-audit` = 2026 فحصاً.
+**الأعداد الحالية:** `npm test` = 250 أمر تشغيل في السلسلة (منها 4 مجموعات مالية) · `final-audit` = 2027 فحصاً.
 
 **ربط رمز Drive بعميل OAuth — سبب الرفض بدليل لا بتخمين (2026-12-25، `tools/dr/token-binding.mjs`):**
 `invalid_grant` كان يُشخَّص دائماً بـ«أعد الربط» بلا تمييز بين سببين مختلفين: تغيّر عميل OAuth بعد
@@ -320,7 +320,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2026 فحصاً)
+npm run final-audit    # node final-audit.mjs (2027 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
@@ -445,6 +445,20 @@ publishRecords.providerPostId → postId → post.campaignLink.campaignId`)، و
 (`CommercialMonthlyReport.tsx`). المسارات الجديدة في `PROBE_ROUTES`: `monthly-report`، `profit/statement`، `profit/expenses`.
 الاختبارات: `test:commercial-money`، `test:campaign-attribution`، `test:commercial-ledger` (خادم حقيقي: فشل كتابة + SIGKILL
 + 20 كتابة متوازية)، وعمل CI `commercial-ledger-integrity.yml`.
+
+**جرد السجلات المالية المستبعدة (2026-12-25، `engine/commercial/legacyExclusions.ts`):** الصفوف التي لا تمرّ من
+`normalizeProfitExpense`/`normalizeProfitReturn`/`normalizeCommercialSaleRecord` تُسقَط عند التحميل، فلا تظهر في أي
+شاشة — وكان ذلك يعني أن تدقيق «هل هناك قيود تاريخية مستبعدة بصمت؟» لا يمكن الإجابة عليه من الواجهة. المسار
+`GET /api/owner/profit/legacy-exclusions` (للمالك فقط) يقرأ **لقطة مفتاح `commercial` الخام** من التخزين ويسمّي كل
+صف مستبعد بمعرّفه وسببه (`amount_invalid`/`month_invalid`/`note_missing`/`sale_id_missing`/`id_missing`/
+`product_name_missing`)، ويفصل **البيع المحمَّل بمبلغ غير صحيح** (يبقى في الذاكرة ويُستبعد من التقارير) في قائمة
+منفصلة، والحكم على الإسقاط يُؤخذ من الدوال المطبِّعة نفسها لا من نسخة ثانية من القواعد.
+**قراءة فقط:** لا حفظ ولا تعديل ولا تصحيح تلقائي — والاختبار يثبت ثبات بصمة SHA-256 لملف اللقطة قبل/بعد النداء وبعد
+إعادة تشغيل حقيقية. **حدود الصدق مصرَّحة في الاستجابة** (`assurance.matchedWithShowroomBooks: false`): هذا جرد لما
+يُستبعد، ولا يثبت سلامة الصفوف المقبولة؛ مطابقة الأرقام مع سجلات المعرض تحتاج جلسة المالك.
+**لا يُضاف إلى `PROBE_ROUTES`** عمداً (فحص الدوري كل 10 د يقرأ القاعدة فيوقظ Neon مجاناً بلا داعٍ) — يُستدعى بطلب
+المالك فقط، وفحص `profit-legacy-exclusions-readonly` في final-audit يرفض إضافته. الاختبار: `test:commercial-legacy-exclusions`
+(44 فحصاً على خادم حقيقي: 401/403، الأسباب، عدم اتهام الصفوف السليمة، ثبات البصمة، الصمود بعد SIGKILL).
 
 ## الإقلاع الآمن لا يعلن جاهزية قبل الخدمات (Issue #189، 2026-12-24)
 

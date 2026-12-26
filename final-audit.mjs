@@ -6589,6 +6589,21 @@ add('watcher-advisory-not-authority',
     read('src/components/agent/ProfitLedgerPanel.tsx').includes('listProfitExpenses') &&
     read('engine/tests/commercial.ledger.durability.test.ts').includes('نفس الإيراد في تقرير الشهر'),
     'لا حذف ولا صمت: الإلغاء قيد عكسي موثّق، والسقوف معلنة، وتقرير الشهر وبند الربح يتفقان على الإيراد بعد استبعاد المبالغ غير الصالحة');
+  // 17) جرد السجلات المالية المستبعدة: للمالك، قراءة فقط، ولا يوقظ Neon بدورية.
+  add('profit-legacy-exclusions-readonly',
+    server.includes('/api/owner/profit/legacy-exclusions') &&
+    server.includes('auditLegacyFinanceSnapshot(snapshot)') &&
+    server.includes("code: 'STORAGE_READ_FAILED'") &&
+    read('engine/commercial/legacyExclusions.ts').includes('readOnly: true') &&
+    read('engine/commercial/legacyExclusions.ts').includes('matchedWithShowroomBooks: false') &&
+    read('engine/commercial/legacyExclusions.ts').includes('normalizeProfitExpense(row)') &&
+    read('engine/commercial/legacyExclusions.ts').includes('normalizeCommercialSaleRecord(row)') &&
+    read('src/components/agent/ProfitLedgerPanel.tsx').includes('auditLegacyProfitExclusions') &&
+    !read('engine/ops/engineerProactive.ts').includes('/api/owner/profit/legacy-exclusions') &&
+    (pkg.scripts['test'] || '').includes('test:commercial-legacy-exclusions') &&
+    pkg.scripts['test:commercial-legacy-exclusions'] === 'tsx engine/tests/commercial.legacy.exclusions.test.ts' &&
+    read('engine/tests/commercial.legacy.exclusions.test.ts').includes('بصمة commercial.json لم تتغيّر'),
+    'السجلات المالية المستبعدة تُرى بمعرّفها وسببها من اللقطة الخام (لا من الذاكرة التي أسقطتها) — قراءة فقط، بلا حذف ولا تعديل، وبلا ادعاء مطابقة سجلات المعرض، وخارج الفحص الدوري فلا توقظ Neon');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);
