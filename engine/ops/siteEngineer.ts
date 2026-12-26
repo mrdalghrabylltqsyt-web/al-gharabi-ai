@@ -46,6 +46,13 @@ export interface Incident {
   target?: string;
   /** تهدئة خاصة بعد التصعيد/المراقبة (الافتراضي 6 س) — عطل إعداد لا يتغيّر بالساعة يُذكَّر به أقل. */
   cooldownMs?: number;
+  /**
+   * سبب جذري موحّد: كاشفات مختلفة (الدورية، سجل الأعطال، المراقب) قد ترصد العطل نفسه.
+   * بلا هذا الحقل يظهر للمالك «يوتيوب» أو «Drive» مرتين بحادثتين وتصعيدين لنفس السبب.
+   */
+  cause?: string | null;
+  /** مفاتيح حادثات دُمجت في هذه الحادثة (للشفافية ولإبقاء سجل التتبع متسقاً). */
+  mergedKeys?: string[];
 }
 
 export interface EngineerSnapshot {
@@ -68,6 +75,75 @@ const CYCLE_MODULE: Record<string, EngineerModule> = {
 const HEAVY_CYCLES = new Set(['brain', 'commercial', 'metrics']);
 /** رموز تعني أن الإصلاح بيد المالك (صلاحية/رمز ملغى) لا بيد المهندس. */
 const OWNER_CODES = new Set(['190', '10', '200', 'invalid_grant', 'AUTH', 'UNAUTHORIZED', 'TOKEN_REVOKED', 'REAUTH_REQUIRED']);
+
+/**
+ * سبب جذري موحّد من قاعدة سجل الأعطال (`DefectGroup.rule`) — فيتطابق ما يرصده السجل مع
+ * ما ترصده الدورية/المراقب لنفس العطل، ويُعرض للمالك مرة واحدة.
+ */
+export function canonicalCauseFromRule(rule: string | null | undefined): string | null {
+  const r = String(rule || '');
+  if (!r) return null;
+  if (r === 'backup-reauth') return 'drive-reauth';
+  if (r === 'backup-failed') return 'backup-failed';
+  const refresh = /^refresh:(\w+)$/.exec(r);
+  if (refresh) return `${refresh[1]}-reauth`;
+  const perm = /^graph-perm:(\w+)/.exec(r);
+  if (perm) return `${perm[1]}-reauth`;
+  const graph = /^graph:(\w+)/.exec(r);
+  if (graph) return `${graph[1]}-read`;
+  const metrics = /^metrics:(\w+)$/.exec(r);
+  if (metrics) return `${metrics[1]}-metrics`;
+  return null;
+}
+
+function uniq(list: string[]): string[] {
+  const out: string[] = [];
+  for (const x of list) { const s = String(x || '').trim(); if (s && !out.includes(s)) out.push(s); }
+  return out;
+}
+
+/** الحادثة التي تُعرض: من يملك إجراءً للمالك، ثم الأخطر، ثم حادثة السجل (تشخيصها أدق)، ثم الأولى. */
+function primaryIncident(a: Incident, b: Incident): Incident {
+  if (Boolean(a.needsOwner) !== Boolean(b.needsOwner)) return a.needsOwner ? a : b;
+  if (a.severity !== b.severity) return a.severity === 'critical' ? a : b;
+  if ((a.kind === 'defect_fix') !== (b.kind === 'defect_fix')) return a.kind === 'defect_fix' ? a : b;
+  return a;
+}
+
+/**
+ * دمج الحوادث التي تشترك في سبب جذري واحد: حادثة واحدة للمالك، وتصعيد واحد، مع الاحتفاظ
+ * بكل المفاتيح في `mergedKeys` (فلا يُغلق أي تتبع قديم صامتاً ولا يُخفى دليل).
+ */
+export function collapseIncidents(incidents: Incident[]): Incident[] {
+  const out: Incident[] = [];
+  const slot = new Map<string, number>();
+  for (const inc of incidents) {
+    const cause = inc.cause ? String(inc.cause) : '';
+    if (!cause) { out.push(inc); continue; }
+    const at = slot.get(cause);
+    if (at == null) { slot.set(cause, out.length); out.push({ ...inc, mergedKeys: inc.mergedKeys || [] }); continue; }
+    const prev = out[at];
+    const primary = primaryIncident(prev, inc);
+    const other = primary.key === prev.key ? inc : prev;
+    out[at] = {
+      ...primary,
+      severity: prev.severity === 'critical' || inc.severity === 'critical' ? 'critical' : 'warning',
+      needsOwner: primary.needsOwner ?? other.needsOwner ?? null,
+      observeOnly: primary.observeOnly === true && other.observeOnly === true ? true : undefined,
+      heavy: primary.heavy === true || other.heavy === true ? true : undefined,
+      evidence: uniq([...primary.evidence, ...other.evidence]).slice(0, 8),
+      mergedKeys: uniq([...(primary.mergedKeys || []), other.key, ...(other.mergedKeys || [])]).filter((k) => k !== primary.key),
+    };
+  }
+  return out;
+}
+
+/** الحادثات المصطنعة للمفاتيح المدمجة: تُبقي تتبعها حيّاً فلا يُغلق شيء صامتاً. */
+export function mergedAliasIncidents(collapsed: Incident[]): Incident[] {
+  const out: Incident[] = [];
+  for (const inc of collapsed) for (const k of inc.mergedKeys || []) out.push({ ...inc, key: k, mergedKeys: [] });
+  return out;
+}
 
 function missed(lastRunAt: string | null, cadenceMs: number | null, nowMs: number): number {
   if (!lastRunAt || !cadenceMs || cadenceMs <= 0) return 0;
@@ -103,6 +179,7 @@ export function detectIncidents(s: EngineerSnapshot, streaks: Record<string, num
     const ownerCode = OWNER_CODES.has(reason) || /drive_reauth_required|invalid_grant|no_refresh_token|refresh_token_undecryptable/i.test(reason);
     out.push({
       key: 'backup_stale', kind: 'backup_stale', module: 'backup', severity: s.backup.level === 'critical' ? 'critical' : 'warning', heavy: true,
+      cause: ownerCode ? 'drive-reauth' : 'backup-failed',
       title: 'النسخة الاحتياطية متأخرة', evidence: [`آخر نسخة ناجحة ${s.backup.lastSuccessAt || 'لا توجد'}`, s.backup.consecutiveFailures ? `${s.backup.consecutiveFailures} فشل متتالٍ` : '', reason ? `آخر سبب ${reason}` : ''].filter(Boolean),
       // عطل تفويض Drive لا يصلحه تكرار المحاولة: يُصعَّد للمالك بالإجراء الدقيق مباشرة.
       needsOwner: ownerCode ? 'أعد ربط Google Drive من «النسخ السحابي» ← «إعادة الربط بنقرة واحدة» — لا يصلحها التكرار.' : null,
@@ -112,6 +189,7 @@ export function detectIncidents(s: EngineerSnapshot, streaks: Record<string, num
     const code = String(f.code || '');
     out.push({
       key: `meta_read_failing:${f.platform}`, kind: 'meta_read_failing', target: f.platform, module: 'platforms', severity: 'warning',
+      cause: OWNER_CODES.has(code) ? `${f.platform}-reauth` : `${f.platform}-read`,
       title: `قراءة تعليقات ${f.platform} متعثّرة`, evidence: [`${f.streak} دورات فاشلة متتالية`, code ? `الرمز ${code}` : ''].filter(Boolean),
       needsOwner: OWNER_CODES.has(code) ? 'الصلاحية أو الرمز ملغى/ناقص — أعد ربط المنصة من «مركز ربط المنصات»' : null,
     });
@@ -120,6 +198,7 @@ export function detectIncidents(s: EngineerSnapshot, streaks: Record<string, num
     const code = String(s.youtube.lastError || '');
     out.push({
       key: 'youtube_errors', kind: 'youtube_errors', module: 'external', severity: s.youtube.consecutiveErrors >= 6 ? 'critical' : 'warning',
+      cause: OWNER_CODES.has(code) ? 'youtube-reauth' : 'youtube-read',
       title: 'مراقب يوتيوب يفشل', evidence: [`${s.youtube.consecutiveErrors} أخطاء متتالية`, code ? `آخر خطأ ${code}` : ''].filter(Boolean),
       needsOwner: OWNER_CODES.has(code) ? 'رمز يوتيوب ملغى — أعد ربط يوتيوب' : null,
     });
@@ -379,12 +458,13 @@ export function incidentsFromPatrol(checks: Array<{ id: string; module: Engineer
  * أعطال سجل الأعطال ⇒ مهام للمهندس. ما له إصلاح تشغيلي يُصلَح ويُتحقَّق منه؛ ما بيد المالك
  * يُصعَّد مرة كل 3 أيام بالإجراء الدقيق؛ عيب الكود يُحال لمهندس الكود (مراقبة بلا إزعاج).
  */
-export function incidentsFromDefects(defects: Array<{ fp: string; kind: string; severity: 'critical' | 'warning'; title: string; samples: string[]; plan: { action: string; instructions?: string; detail?: string } }>): Incident[] {
+export function incidentsFromDefects(defects: Array<{ fp: string; kind: string; severity: 'critical' | 'warning'; title: string; samples: string[]; rule?: string | null; plan: { action: string; instructions?: string; detail?: string } }>): Incident[] {
   const moduleOf = (kind: string): EngineerModule => (kind === 'config' || kind === 'provider' ? 'platforms' : kind === 'performance' ? 'monitor' : 'core');
   return defects.map((d) => {
     const base: Incident = {
       key: `defect:${d.fp}`, kind: 'defect_fix', target: d.fp, module: moduleOf(d.kind), severity: d.severity,
       title: d.title, evidence: [d.samples[0] || d.title].filter(Boolean),
+      cause: canonicalCauseFromRule(d.rule),
     };
     if (d.plan.action === 'owner') return { ...base, needsOwner: d.plan.instructions || 'يحتاج إجراءك', cooldownMs: 72 * 3600000 };
     if (d.plan.action === 'developer') return { ...base, observeOnly: true, cooldownMs: 72 * 3600000 };

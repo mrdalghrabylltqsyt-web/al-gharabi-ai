@@ -596,6 +596,30 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
           );
         }
       }
+      // دليل التعافي يُسقط حكم ما قبله: نسخة متحققة أُنشئت من لقطة القاعدة الحية نفسها، فأي
+      // «البيانات تغيّرت منذ آخر نقطة» أو «فشل مزامنة سابق» صار تاريخاً لا حالة قائمة. بدون هذا
+      // تبقى الشاشة تُعلن «النسخة أقدم من البيانات / sync_failed» بعد نجاح موثّق (رُصد في الإنتاج).
+      if (entry.lastSuccessVerified === true) {
+        const prevBal = control().driveDbBalance || {};
+        const sameFingerprint = entry.lastSuccessDatabaseHash || prevBal.pointFingerprint || null;
+        control().driveDbBalance = {
+          at: entry.at,
+          status: 'in_balance',
+          changed: false,
+          reason: 'verified_backup_snapshot',
+          basis: 'verified_backup_snapshot',
+          backupLagging: false,
+          liveFingerprint: sameFingerprint,
+          pointFingerprint: sameFingerprint,
+          productCount: prevBal.productCount ?? null,
+          saleCount: prevBal.saleCount ?? null,
+          checkCount: (prevBal.checkCount || 0) + 1,
+        };
+        deps.persistControl({ driveDbBalance: control().driveDbBalance });
+        const prevRecon = control().driveReconciliation || {};
+        control().driveReconciliation = { ...prevRecon, supersededByVerifiedBackupAt: entry.at };
+        deps.persistControl({ driveReconciliation: control().driveReconciliation });
+      }
     }
   }
 
@@ -1695,6 +1719,12 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
   /** حالة تشغيل صادقة للواجهة/الصحة: بلا أي سرّ. */
   function reconciliationStatus(): any {
     const last = control().driveReconciliation || null;
+    // «آخر فحص ساعي فشل» ليس حالة قائمة إن جاءت بعده نسخة متحققة: نجاح النسخة دليل أحدث.
+    const lastBackupSuccessAt = control().driveBackup?.lastSuccessAt ?? null;
+    const superseded = Boolean(
+      last?.lastReconciliationResult && last?.lastReconciliationAt && lastBackupSuccessAt
+      && Date.parse(String(lastBackupSuccessAt)) > Date.parse(String(last.lastReconciliationAt)),
+    );
     return {
       enabled: true,
       intervalMinutes: Math.round(RECONCILE_INTERVAL_MS / 60000),
@@ -1706,7 +1736,18 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       lastReconciliationReason: last?.lastReconciliationReason ?? null,
       lastReconciliationTreeHash: last?.lastReconciliationTreeHash ?? null,
       reconciliationCount: last?.reconciliationCount ?? 0,
-      databaseBalance: last?.databaseBalance ?? null,
+      /** هل تجاوزتها نسخة متحققة أحدث؟ (تاريخ لا حالة قائمة) */
+      lastReconciliationSuperseded: superseded,
+      lastReconciliationSupersededBy: superseded ? lastBackupSuccessAt : null,
+      effectiveResult: superseded ? 'superseded_by_verified_backup' : last?.lastReconciliationResult ?? null,
+      // أحدث حكم توازن فعلي (نسخة متحققة تُحدّثه فوراً، لا بعده بساعة).
+      databaseBalance: (() => {
+        const a = control().driveDbBalance || null;
+        const b = last?.databaseBalance || null;
+        if (!a) return b;
+        if (!b) return a;
+        return Date.parse(String(a.at || '')) >= Date.parse(String(b.at || '')) ? a : b;
+      })(),
     };
   }
 
@@ -1762,6 +1803,9 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       consecutiveFailures: ok ? 0 : (prev.consecutiveFailures || 0) + 1,
       lastRecoveryPointId: result.state === 'backed_up' ? result.recoveryPointId ?? null : prev.lastRecoveryPointId ?? null,
       lastError: ok ? null : result.reason ?? 'failed',
+      // سبب آخر تخطٍّ (owner_reauth_required/pressure_defer) تاريخٌ لا حالة: يُمحى بأول نجاح،
+      // وإلا ظلّت الشاشة تقرأ «ينتظر إعادة تفويض» بعد نسخة متحققة ناجحة (رُصد في الإنتاج).
+      lastSkippedReason: ok ? null : prev.lastSkippedReason ?? null,
       // بصمة الرمز لحظة فشل التفويض: تُستأنف المحاولة المجدولة فقط حين يتغيّر (إعادة ربط فعلية).
       lastFailureTokenFingerprint: ok ? null : (isOwnerActionableBackupFailure(result.reason) ? (tokenFingerprint ?? prev.lastFailureTokenFingerprint ?? null) : prev.lastFailureTokenFingerprint ?? null),
       runCount: (prev.runCount || 0) + 1,

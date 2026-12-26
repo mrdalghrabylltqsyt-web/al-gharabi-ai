@@ -98,6 +98,23 @@ async function main(): Promise<void> {
   check('403 صفحة تحدٍّ ⇒ challenge_blocked', cf403.verdict === 'challenge_blocked', cf403.verdict);
   const plain429 = judge(httpRes({ status: 429, payload: undefined, headers: {} }));
   check('429 بلا أثر Cloudflare ⇒ down (عطل حقيقي)', plain429.verdict === 'down', plain429.verdict);
+  // 2026-12-26: `cf-ray` يضعها Cloudflare على **كل** استجابة تمرّ بها — ومنها 503 من Render نفسه.
+  // فنقرأ 503 من الأصل (رأس Render) عطلاً حقيقياً، ولا نُخفيه بوصفه «حجب Cloudflare».
+  const origin503 = judge(httpRes({ status: 503, payload: undefined, headers: { 'cf-ray': '8a1b2c3d4e5f', server: 'cloudflare', 'x-render-origin-server': 'Render' }, text: '<html>Service Unavailable</html>' }));
+  check('503 من Render (cf-ray بلا صفحة تحدٍّ) ⇒ down لا challenge_blocked', origin503.verdict === 'down', origin503.verdict);
+  const mitigated = judge(httpRes({ status: 403, payload: undefined, headers: { 'cf-mitigated': 'challenge' }, text: '<html>blocked</html>' }));
+  check('cf-mitigated: challenge ⇒ challenge_blocked', mitigated.verdict === 'challenge_blocked', mitigated.verdict);
+  const limited = judge(httpRes({ status: 429, payload: undefined, headers: { 'cf-ray': '8a1b2c3d4e5f', 'retry-after': '120' }, text: 'error code: 1015' }));
+  check('تحديد معدّل Cloudflare (1015) ⇒ challenge_blocked', limited.verdict === 'challenge_blocked', limited.verdict);
+  check('retry-after يظهر في التفصيل (سبب قابل للتشخيص)', /retry-after=120/.test(limited.detail), limited.detail);
+
+  group('3ب) قناة التنبيه: لا تُعلن فجوة إن كان التطبيق الرئيسي يُنبّه فعلاً');
+  const noAlertWithApp = judgeCenterProbe({ url: URL_OK, http: httpRes({ payload: healthyPayload({ ownerAlert: { configured: false, channel: 'none' } }) }), nowMs: NOW, ownerChannelReachable: true });
+  check('قناة المركز غير مضبوطة + التطبيق يُنبّه ⇒ ok', noAlertWithApp.verdict === 'ok', noAlertWithApp.verdict);
+  check('لكن التفصيل يعلن غياب قناة المركز صراحةً', /قناة المركز المستقلة غير مضبوطة/.test(noAlertWithApp.detail), noAlertWithApp.detail);
+  check('ولا تبقى حالة قناة غير مضبوطة عطلاً مفتوحاً', centerProbeFailureLine(noAlertWithApp) === null);
+  const noAlertNoApp = judgeCenterProbe({ url: URL_OK, http: httpRes({ payload: healthyPayload({ ownerAlert: { configured: false, channel: 'none' } }) }), nowMs: NOW, ownerChannelReachable: false });
+  check('لا قناة في المركز ولا في التطبيق ⇒ alert_channel_missing', noAlertNoApp.verdict === 'alert_channel_missing', noAlertNoApp.verdict);
 
   group('5) خطة العطل: من يصلحه وما مستواه');
   check('drive_client_changed: حرج وبيد المالك', (() => { const p = centerVerdictPlan('drive_client_changed'); return p.severity === 'critical' && p.owner === 'owner'; })());
@@ -161,6 +178,7 @@ async function main(): Promise<void> {
   check('لا يوقظ المركز بلا زوار', /centerSkippedIdle \+= 1/.test(srv) && /CENTER_PROBE_POLICY\.selfWakeGuardMs/.test(srv));
   check('لا نداء شبكة خارج الإنتاج بلا DR_CENTER_URL صريح', /NODE_ENV !== "production"\) return centerLast/.test(srv));
   check('سطر العطل يُكتب في السجل ليقرأه سجل الأعطال', /centerProbeFailureLine\(r\)/.test(srv) && /console\.warn\(line\)/.test(srv));
+  check('الفحص يمرّر وجود قناة المالك (لا تجميد لعطل قناة كاذب)', /ownerChannelReachable/.test(srv) && /probeCenterHealth\(\{ url, ownerChannelReachable \}\)/.test(srv));
 
   group('9) لا سرّ في أي حكم أو سطر');
   const all = JSON.stringify([ok, down, changed, noToken, notConfigured, noAlert, unverified, cf, dead]);

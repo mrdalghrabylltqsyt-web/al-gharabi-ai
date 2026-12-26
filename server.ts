@@ -762,7 +762,7 @@ import { backupIncidentClosable } from "./engine/dr/backupRecovery";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
 import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
-import { detectIncidents, decideNext, trackIncidents, closeRecovered, closureReportAr, addReport, withTimeout, emptyEngineerState, normalizeEngineerState, incidentsFromPatrol, incidentsFromDefects, ENGINEER_POLICY, type EngineerState, type EngineerSnapshot, type Incident, type ReportStep, type EngineerReport } from "./engine/ops/siteEngineer";
+import { detectIncidents, decideNext, trackIncidents, closeRecovered, closureReportAr, addReport, withTimeout, emptyEngineerState, normalizeEngineerState, incidentsFromPatrol, incidentsFromDefects, collapseIncidents, mergedAliasIncidents, ENGINEER_POLICY, type EngineerState, type EngineerSnapshot, type Incident, type ReportStep, type EngineerReport } from "./engine/ops/siteEngineer";
 import { diagnoseIncident, verifiedOutcome } from "./engine/ops/engineerDiagnosis";
 import { engineerDiagnosisReports, engineerDiagnosisSummaryAr } from "./engine/ops/engineerReport";
 import { buildKnowledgeView, knowledgeFromDefectLedger } from "./engine/ops/engineerKnowledge";
@@ -4947,11 +4947,13 @@ async function ensureYouTubeAccessToken(opts: { ahead?: boolean } = {}): Promise
     const reasonCode = String(res.code || "provider_error");
     noteRenewal("youtube", false, res.code ? String(res.code) : null);
     console.log(`[youtube-oauth] outcome=${YOUTUBE_PERMANENT_REFRESH_ERRORS.has(reasonCode) ? "refresh_failed" : "refresh_retry"} reason=${reasonCode.slice(0, 40)}`);
-    // عطل عابر (شبكة/مهلة/ضغط Google) لا يقطع الربط: يُعاد التجديد في الدورة التالية. ثلاثة
-    // إخفاقات عابرة متتالية فقط تُعامل انقطاعاً. الرفض الدائم (invalid_grant…) يقطع فوراً.
+    // عطل عابر (شبكة/مهلة/ضغط Google) لا يقطع الربط: يُعاد التجديد في الدورة التالية. الرفض
+    // الدائم (invalid_grant…) يقطع فوراً. الحكم من سياسة حارس الرموز نفسها (`shouldMarkReauth`):
+    // إخفاقات عابرة متتالية لا تُعلن «أعد الربط» إلا إذا انتهى رمز الوصول فعلاً — 3 إخفاقات
+    // عابرة في ساعة كانت تُصعِّد للمالك إعادة ربط لا حاجة لها.
     const permanent = YOUTUBE_PERMANENT_REFRESH_ERRORS.has(reasonCode);
     youtubeTransientRefreshFailures = permanent ? 0 : youtubeTransientRefreshFailures + 1;
-    if (!permanent && youtubeTransientRefreshFailures < 3) {
+    if (!permanent && !shouldMarkReauth(reasonCode, youtubeTransientRefreshFailures, tokenExpiryMs(stored?.expiresAt) || null, Date.now())) {
       audit("system", "youtube_refresh_transient", reasonCode);
       return { ok: false, error: res.error || "تعذّر تجديد رمز Google مؤقتاً؛ ستُعاد المحاولة تلقائياً.", code: res.code ?? null };
     }
@@ -17238,12 +17240,18 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
     try { reconcileEscalations(nowMs); } catch { /* لا يُسقط الفحص */ }
     try { pruneRepairState(engineerState, nowMs); } catch { /* التقليم لا يُسقط الفحص */ }
     // الأعطال الحقيقية المرصودة تدخل قائمة مهام المهندس: يُصلح ما له إصلاح، ويُحيل الباقي لمالكه.
-    const defectIncidents = (() => { try { return incidentsFromDefects(openDefects(defectLedger).map((g) => ({ fp: g.fp, kind: g.kind, severity: g.severity, title: g.title, samples: g.samples, plan: effectiveRepairPlan(g) as any }))); } catch { return []; } })();
-    const incidents = [...detectIncidents(engineerSnapshot(), engineerStreaks), ...incidentsFromPatrol(Object.values(patrolInspections).flatMap((m) => m.checks)), ...defectIncidents];
+    const defectIncidents = (() => { try { return incidentsFromDefects(openDefects(defectLedger).map((g) => ({ fp: g.fp, kind: g.kind, severity: g.severity, title: g.title, samples: g.samples, rule: g.rule, plan: effectiveRepairPlan(g) as any }))); } catch { return []; } })();
+    // سبب جذري واحد ⇒ حادثة واحدة وتصعيد واحد. كاشفات مختلفة (الدورية + سجل الأعطال + المراقب)
+    // كانت تُظهر «يوتيوب»/«Drive» مرتين لنفس العطل وتُصعّد مرتين. المفاتيح المدمجة تبقى متتبَّعة
+    // (mergedAliasIncidents) فلا يُغلق أي تتبع قديم صامتاً.
+    const incidents = collapseIncidents([...detectIncidents(engineerSnapshot(), engineerStreaks), ...incidentsFromPatrol(Object.values(patrolInspections).flatMap((m) => m.checks)), ...defectIncidents]);
+    const mergedAliases = mergedAliasIncidents(incidents);
     engineerActiveIncidents = incidents;
     // بروتوكول الإغلاق: كل حادثة تُتذكَّر بعنوانها، وما زال منها يُغلق بتقرير ✅ (أصلحتُه / زال بعد إجراء
     // المالك / تعافى) — لا اختفاء صامت. أعطال السجل تُوثَّق في السجل نفسه (repair.closure) فلا تكرار هنا.
     trackIncidents(engineerState, incidents, nowMs);
+    // المفاتيح المدمجة تُسجَّل أيضاً (بعنوان الحادثة الأم) فتبقى «نشطة» ولا تُغلق بتقرير كاذب.
+    trackIncidents(engineerState, mergedAliases, nowMs);
     // بوابة دليل التعافي: «لم تعد تظهر» ليست دليلاً — النسخ يحتاج نسخة متحققة بعد الرصد،
     // والدورة تحتاج إكمالاً بعده، والحفظ يحتاج كتابة ناجحة بعده، والوارد/النشر يحتاج حدثاً بعده.
     // تُبنى من الحالة الحقيقية فقط، وما لا دليل له يبقى مفتوحاً بسببه المعلن.
@@ -17253,7 +17261,7 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
     engineerBlockedRecovery = blockedNotes;
     const clearedByProof = clearedEvidenceFromGates(gateEntries, gateFacts);
     const blockedClosures = new Set<string>(Object.keys(blockedNotes));
-    const recovered = closeRecovered(engineerState, new Set(incidents.map((i) => i.key)), nowMs, blockedClosures);
+    const recovered = closeRecovered(engineerState, new Set([...incidents, ...mergedAliases].map((i) => i.key)), nowMs, blockedClosures);
     // دورة الإصلاح: حادثة لم تعد تظهر في الفحص الحي = تحقق فعلي بالزوال. يُغلق التصعيد ويُوثَّق.
     for (const c of recovered) {
       const cyc = engineerState.repairCycles[c.key];
@@ -17806,7 +17814,15 @@ async function runCenterRound(opts: { manual?: boolean } = {}): Promise<CenterPr
   if (!opts.manual && Date.now() - lastExternalTrafficAt > CENTER_PROBE_POLICY.selfWakeGuardMs) { centerSkippedIdle += 1; return centerLast; }
   centerRunning = true;
   try {
-    const r = await probeCenterHealth({ url });
+    // قناة تنبيه المالك في هذا التطبيق (بريد Resend أو Telegram مربوط) — فغياب قناة المركز
+    // المستقلة ليس فجوة: هذا الخادم يفحص المركز ويُنبّه بنفسه عبر طابور المالك.
+    const ownerChannelReachable = (() => {
+      try {
+        const email = getOwnerEmailConfig().configured && getOwnerEmailConfig().fromConfigured;
+        return Boolean(email || ownerTelegramConfigured());
+      } catch { return false; }
+    })();
+    const r = await probeCenterHealth({ url, ownerChannelReachable });
     centerLast = r;
     const line = centerProbeFailureLine(r);
     if (line) console.warn(line);
