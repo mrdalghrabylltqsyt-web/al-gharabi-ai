@@ -962,6 +962,8 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
             bindingStatus: tokenBinding.status,
             tokenShape: refreshTokenDiagnostic.tokenShape ?? null,
             clientIdSource: tokenBinding.currentClientIdSource ?? null,
+            // آخر نسخة ناجحة تنقض فرضية «انتهاء 7 أيام» إن كانت قريبة.
+            lastSuccessAt: control().driveBackup?.lastSuccessAt ?? null,
           });
           return { code: r.rootCause, confidence: r.confidence, ownerAction: r.ownerAction, evidence: r.evidenceAr };
         })(),
