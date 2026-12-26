@@ -79,7 +79,7 @@
 حتى للرموز الأقدم من ميزة بصمة العميل). `notifyOwnerOnce('backup_recovered')` يرسل **رسالة تعافٍ** إلى بريد/Telegram
 عبر طابور المالك (`kind: backup_recovered`) — كان التعافي يُسكت التنبيه فقط. `/api/health` صار يحمل كتلة `backup`
 (freshness/lastSuccessAt/reauthRequired/verified) بنصّ صريح أن `/healthz` لا يثبت النسخ. الاختبار: `test:backup-recovery`
-(40 فحصاً) + 7 فحوص `backup-*` في final-audit. **إعادة ربط Drive تبقى بيد المالك — لا تُعلن PASS قبل نسخة متحققة جديدة.**
+(45 فحصاً) + 7 فحوص `backup-*` في final-audit. **إعادة ربط Drive تبقى بيد المالك — لا تُعلن PASS قبل نسخة متحققة جديدة.**
 
 **مركز الاستعادة المستقل — اكتشاف البنية والنقاط (2026-12-25):** `no_structure` كان يُجمّع ثلاث حالات
 مختلفة: مجلد فرعي متأخر غائب (key-vault/staging/recovery)، جذر أُعيدت تسميته فلم يجده البحث بالاسم، أو جذر

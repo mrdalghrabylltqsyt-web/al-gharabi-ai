@@ -56,6 +56,17 @@ const FAILURE_SINCE = '2026-12-25T23:40:00.000Z';
   check('الإجراء يذكر العميل لا «انتهاء الرمز»', /العميل/.test(r.actionAr), r.actionAr);
 }
 
+// ── 2ب) نفي فرضية الانتهاء بدليل الاستخدام الأخير ─────────────────────────
+{
+  const recent = explainDriveAuthRejection({ providerCode: 'invalid_grant', httpStatus: 400, bindingStatus: 'unrecorded', tokenShape: 'ok', lastSuccessAt: SUCCESS_BEFORE, nowMs: NOW });
+  check('الرمز كان يعمل قبل ساعات ⇒ فرضية 7 أيام مُسقَطة', recent.evidenceAr.some((e) => /ينقضها الدليل/.test(e)), JSON.stringify(recent.evidenceAr));
+  check('لا ذِكر لانتهاء 7 أيام كتفسير عند نقضه', !recent.evidenceAr.join(' ').includes('تنتهي بعد 7 أيام') || !/الفرضيات[^/]*7 أيام\)/.test(recent.evidenceAr.join(' ')), JSON.stringify(recent.evidenceAr));
+  check('يذكر ساعات الاستخدام الأخير بصدق', /الرمز كان يعمل قبل 12/.test(recent.actionAr), recent.actionAr);
+  check('الحكم يبقى likely لا proven', recent.confidence === 'likely');
+  const old = explainDriveAuthRejection({ providerCode: 'invalid_grant', httpStatus: 400, bindingStatus: 'unrecorded', tokenShape: 'ok', lastSuccessAt: '2026-12-01T00:00:00.000Z', nowMs: NOW });
+  check('استخدام قديم > 7 أيام ⇒ تبقى فرضية الانتهاء', /7 أيام/.test(old.evidenceAr.join(' ')), JSON.stringify(old.evidenceAr));
+}
+
 // ── 3) رمز تالف الشكل: ليس إلغاء إذن ───────────────────────────────────────
 {
   const r = explainDriveAuthRejection({ providerCode: 'invalid_grant', httpStatus: 400, bindingStatus: 'unrecorded', tokenShape: 'suspicious' });
@@ -158,3 +169,5 @@ if (failures.length) {
   process.exit(1);
 }
 console.log(`✅ backup recovery guard: ${passed} فحصاً ناجحاً`);
+
+// trigger

@@ -153,7 +153,9 @@ export interface DriveAuthRejectionInput {
   /** شكل الرمز بعد الفك: ok | suspicious | empty (بلا قيمة). */
   tokenShape?: string | null;
   clientIdSource?: string | null;
-  hadRecentSuccess?: boolean | null;
+  /** آخر استخدام ناجح للرمز: يبطل فرضية الانتهاء إن كان الرمز صالحاً قبل أقل من 7 أيام. */
+  lastSuccessAt?: string | null;
+  nowMs?: number;
 }
 
 export interface DriveAuthRejectionReport {
@@ -201,14 +203,27 @@ export function explainDriveAuthRejection(input: DriveAuthRejectionInput): Drive
   if (providerCode === 'invalid_grant') {
     // invalid_grant وحده لا يميّز الإلغاء من الانتهاء، ولا حتى من رمز صُكّ بعميل آخر
     // حين لا توجد بصمة محفوظة. الحكم «محتمل» والفرضيتان مذكورتان بلا اختراع سبب.
-    const hyps = ['إلغاء الإذن أو انتهاء صلاحيته (شاشة OAuth في وضع Testing تُنهي الرموز بعد 7 أيام)'];
+    // لكن الرمز الذي كان يعمل قبل ساعات لا يمكن أن يكون قد انتهى بقاعدة 7 أيام،
+    // فالفرضية التي ينقضها دليلنا تُسقَط ولا تُعرض كتفسير ممكن.
+    const validRecently = (() => {
+      const t = Date.parse(String(input.lastSuccessAt || ''));
+      if (!Number.isFinite(t)) return null;
+      const hours = (Number(input.nowMs ?? Date.now()) - t) / 3_600_000;
+      return hours >= 0 && hours < 7 * 24 ? Math.round(hours * 10) / 10 : null;
+    })();
+    const hyps = validRecently != null
+      ? [`إلغاء الإذن من جهة الحساب (كلمة مرور/إزالة وصول) — الرمز كان يعمل قبل ${validRecently} ساعة فانتهاء 7 أيام (Testing) مستبعَد`]
+      : ['إلغاء الإذن أو انتهاء صلاحيته (شاشة OAuth في وضع Testing تُنهي الرموز بعد 7 أيام)'];
+    if (validRecently != null) evidenceAr.push(`الرمز كان يعمل قبل ${validRecently} ساعة ⇒ فرضية انتهاء 7 أيام ينقضها الدليل`);
     if (binding === 'unrecorded' || binding === 'unknown') hyps.push('أو صُكّ الرمز بعميل OAuth آخر (لا بصمة محفوظة تُثبت أو تنفي)');
     return {
       rootCause: 'revoked_or_expired',
       confidence: 'likely',
       evidenceAr: [...evidenceAr, `الفرضيات: ${hyps.join(' / ')}`],
       ownerAction: true,
-      actionAr: 'أعد ربط Drive بنقرة واحدة بحساب Google نفسه، وتأكد أن شاشة الموافقة «In production». بعد الربط تُحفظ بصمة العميل فتُثبت أي تغيّر مستقبلي.',
+      actionAr: validRecently != null
+        ? `الرمز كان يعمل قبل ${validRecently} ساعة ثم رُفض: أعد ربط Drive بنقرة واحدة بحساب Google نفسه (لم ينتهِ بمرور الوقت)، وتأكد أن شاشة الموافقة «In production». بعد الربط تُحفظ بصمة العميل فتُثبت أي تغيّر مستقبلي.`
+        : 'أعد ربط Drive بنقرة واحدة بحساب Google نفسه، وتأكد أن شاشة الموافقة «In production». بعد الربط تُحفظ بصمة العميل فتُثبت أي تغيّر مستقبلي.',
     };
   }
   return { rootCause: 'unknown', confidence: 'unknown', evidenceAr, ownerAction: false, actionAr: 'راجع /api/dr/health/detail وتقرير المشرف؛ لا إجراء بلا دليل.' };
