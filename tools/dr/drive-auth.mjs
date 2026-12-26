@@ -313,7 +313,7 @@ function classifyTokenError(err) {
  * فحص تشخيصي للقراءة فقط لرمز التجديد — لا يكتب شيئاً إلى Google Drive،
  * ولا يغيّر الرمز، ولا يُعيد أي قيمة سرّية. يوضّح سبب الفشل بدقة.
  *
- * @param {{ encrypted?: any, env?: Record<string,string|undefined>, refreshToken?: string, transporter?: any }} options
+ * @param {{ encrypted?: any, env?: Record<string,string|undefined>, refreshToken?: string, transporter?: any, onRotated?: (token: string) => any }} options
  */
 export async function diagnoseDriveRefreshToken(options = {}) {
   const env = options.env || process.env;
@@ -342,7 +342,7 @@ export async function diagnoseDriveRefreshToken(options = {}) {
     return { stored: true, decryptable, tokenShape: shape.state, tokenLength: shape.length, providerRefresh: 'failed', reason: 'client_secret_missing', message: 'DRIVE_OAUTH_CLIENT_SECRET غير مضبوط.' };
   }
   // طلب تجديد واحد فعلي (بلا أي عملية Drive، بلا كتابة، بلا تغيير الرمز).
-  const refreshed = await refreshDriveAccessToken(plain, { env, transporter: options.transporter });
+  const refreshed = await refreshDriveAccessToken(plain, { env, transporter: options.transporter, onRotated: options.onRotated });
   if (refreshed.ok && refreshed.accessToken) {
     return { stored: true, decryptable, tokenShape: shape.state, tokenLength: shape.length, providerRefresh: 'ok', reason: 'token_refresh_ok', message: 'جلب Google رمز وصول بنجاح.' };
   }
@@ -387,7 +387,21 @@ export async function exchangeDriveAuthCode(code, options = {}) {
 
 /** يجدّد رمز الوصول من refresh token. يعيد تصنيفاً صريحاً عند الفشل. */
 export async function refreshDriveAccessToken(refreshToken, options = {}) {
-  const created = createDriveOAuthClient(options);
+  // المكتبة تُعيد رمز التجديد القديم دائماً (تستعيده في credentials)، فالمُدوَّر
+  // لا يُرى إلا في الاستجابة الخام. نلتقطه من الناقل نفسه بدل إسقاطه.
+  let capturedRotated = null;
+  const baseTransporter = options.transporter;
+  const wrapped = baseTransporter && typeof baseTransporter.request === 'function'
+    ? Object.assign(Object.create(Object.getPrototypeOf(baseTransporter) || Object.prototype), baseTransporter, {
+        request: async (opts) => {
+          const res = await baseTransporter.request(opts);
+          const data = res && res.data;
+          if (data && typeof data === 'object' && typeof data.refresh_token === 'string' && data.refresh_token) capturedRotated = data.refresh_token;
+          return res;
+        },
+      })
+    : baseTransporter;
+  const created = createDriveOAuthClient({ ...options, transporter: wrapped });
   if (!created.ok) return created;
   if (!refreshToken) return { ok: false, code: 'missing_refresh_token', message: 'رمز التجديد مفقود.' };
   try {
@@ -398,10 +412,12 @@ export async function refreshDriveAccessToken(refreshToken, options = {}) {
     const tokenTimeoutMs = envTimeoutMs(options.env || process.env, 'DRIVE_TOKEN_TIMEOUT_MS', DRIVE_TOKEN_TIMEOUT_MS);
     const res = await settleWithTimeout(created.client.refreshAccessToken(), tokenTimeoutMs);
     const tokens = res.tokens || res.credentials || {};
+    // المكتبة تُبقي رمز التجديد القديم في credentials؛ المُدوَّر يظهر في الاستجابة الخام فقط.
+    const rotatedRaw = capturedRotated || res?.res?.data?.refresh_token || res?.res?.data?.refreshToken || null;
     return {
       ok: true,
       accessToken: tokens.access_token || null,
-      refreshToken: tokens.refresh_token || refreshToken,
+      refreshToken: rotatedRaw || tokens.refresh_token || refreshToken,
       scope: tokens.scope || [DRIVE_FILE_SCOPE],
       expiryDate: tokens.expiry_date || null,
     };
@@ -431,6 +447,11 @@ export function createRefreshTokenProvider(options = {}) {
     if (!plain) throw Object.assign(new Error('no_refresh_token'), { code: 'no_refresh_token' });
     const refreshed = await refreshDriveAccessToken(plain, options);
     if (!refreshed.ok || !refreshed.accessToken) throw Object.assign(new Error(refreshed.code || 'token_refresh_other_error'), { code: refreshed.code, providerCode: refreshed.providerCode ?? null, httpStatus: refreshed.status ?? null });
+    // Google قد يعيد رمز تجديد جديداً: إسقاطه يعني أن المخزَّن يصير ميتاً لاحقاً
+    // فيرد Google invalid_grant بلا سبب ظاهر. الإبلاغ بالمُدوَّر واجب على المستدعي.
+    if (typeof options.onRotated === 'function' && refreshed.refreshToken && refreshed.refreshToken !== plain) {
+      try { await options.onRotated(refreshed.refreshToken); } catch { /* لا يُسقط الدورة */ }
+    }
     cached = { token: refreshed.accessToken, expiry: refreshed.expiryDate || now + 3_600_000 };
     return cached.token;
   };

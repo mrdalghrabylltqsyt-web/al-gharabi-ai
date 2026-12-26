@@ -256,6 +256,22 @@ async function main() {
     check('provider surfaces precise token error', err?.code === 'token_refresh_unauthorized' && err?.providerCode === 'unauthorized_client' && err?.httpStatus === 401);
   }
 
+  // --- رمز تجديد دوّره Google يُبلَّغ للمستدعي بدل إسقاطه ---
+  {
+    const seen: string[] = [];
+    const rotating = createRefreshTokenProvider({ env: AUTH_ENV, refreshToken: '1//old-token', transporter: makeFakeTokenTransport({}), onRotated: (t: string) => { seen.push(t); } });
+    await rotating();
+    check('rotated refresh token is reported', seen.length === 1 && seen[0] === '1//fake-refresh-token-not-real-abcdefghijklmnop', JSON.stringify(seen));
+    const same: string[] = [];
+    const noRotation = createRefreshTokenProvider({ env: AUTH_ENV, refreshToken: '1//fake-refresh-token-not-real-abcdefghijklmnop', transporter: makeFakeTokenTransport({}), onRotated: (t: string) => { same.push(t); } });
+    await noRotation();
+    check('unchanged refresh token is not re-reported', same.length === 0, JSON.stringify(same));
+    const failing = createRefreshTokenProvider({ env: AUTH_ENV, refreshToken: '1//x', transporter: makeFakeTokenTransport({}), onRotated: () => { throw new Error('persist down'); } });
+    let tokenWhenPersistFails: string | null = null;
+    try { tokenWhenPersistFails = await failing(); } catch { /* فشل الحفظ لا يُسقط الدورة */ }
+    check('rotation persistence failure does not break the call', tokenWhenPersistFails === 'ya29.fake-access-token');
+  }
+
   // --- تشفير رمز التجديد ---
   {
     const enc = encryptDriveSecret('1//super-secret-refresh', AUTH_ENV as any);
