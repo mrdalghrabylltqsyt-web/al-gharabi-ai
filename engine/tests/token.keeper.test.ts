@@ -92,6 +92,13 @@ check('★ الحارس يعمل بدورة مستقلة', server.includes('func
 check('★ التوقعات تستخدم الحارس لا «يوتيوب فقط»', !server.includes('refreshable: p.id === "youtube"') && server.includes('refreshable: t ? autoRenewable(t, nowMs) : false'));
 check('★ تجديد TikTok منفصل ويُستدعى استباقياً', server.includes('async function refreshTikTokNow()') && server.includes('if (id === "tiktok") { const r = await refreshTikTokNow();'));
 check('★ فشل TikTok العابر لا يقطع الربط', server.includes('if (!shouldMarkReauth(code, tr.failures, accessExp, Date.now()))'));
+// 2026-12-26: يوتيوب كان يقطع الربط ويطلب إعادة ربط بعد 3 إخفاقات عابرة (شبكة/5xx) بينما
+// رمز الوصول ما زال صالحاً — سياسة ثانية تخالف حارس الرموز، فيصل للمالك إنذار حرج بلا سبب.
+check('★ فشل يوتيوب العابر لا يقطع الربط (سياسة الحارس نفسها)', server.includes('if (!permanent && !shouldMarkReauth(reasonCode, youtubeTransientRefreshFailures, tokenExpiryMs(stored?.expiresAt) || null, Date.now()))'));
+check('★ لا سياسة «3 إخفاقات» موازية في مسار يوتيوب', !server.includes('youtubeTransientRefreshFailures < 3'));
+check('فشل يوتيوب العابر مع رمز صالح ⇒ لا إعادة ربط', !shouldMarkReauth('network', 3, NOW + 30 * MIN, NOW) && !shouldMarkReauth('rate_limit_exceeded', 5, NOW + 5 * MIN, NOW));
+check('فشل يوتيوب العابر بعد انتهاء الرمز ⇒ إعادة ربط بعد الحد', shouldMarkReauth('network', TOKEN_KEEPER_POLICY.transientLimit, NOW - MIN, NOW) && !shouldMarkReauth('network', TOKEN_KEEPER_POLICY.transientLimit - 1, NOW - MIN, NOW));
+check('رفض يوتيوب الدائم (invalid_grant) ⇒ إعادة ربط فورية', shouldMarkReauth('invalid_grant', 1, NOW + 30 * MIN, NOW));
 check('★ Threads يُمدَّد قبل الانتهاء عند الاستخدام أيضاً', server.includes('exp - Date.now() < leadFor("threads")'));
 check('★ Threads يحفظ عمر الرمز', server.includes('issuedAt: Date.now() });'));
 check('يوتيوب يُجدَّد مسبقاً بالحارس', server.includes('ensureYouTubeAccessToken({ ahead: true })'));

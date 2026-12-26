@@ -23,7 +23,38 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 257 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2049 فحصاً.
+**الأعداد الحالية:** `npm test` = 259 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2053 فحصاً.
+
+**محاسبة ما بعد التعافي + حادثة واحدة لكل سبب + سياسة رمز يوتيوب واحدة (2026-12-26):**
+عطل الإنتاج: النسخة `rp-154` نجحت وتحققت (verified=true, hashVerified=true) بينما بقيت الحالة تُعلن
+`autoBackup.lastSkippedReason=owner_reauth_required` و`hourlyReconciliation.lastReconciliationResult=sync_failed`
+و`databaseBalance.status=stale` مع `backupLagging=true` — فيقرأ المالك والمهندس «النسخ متوقف ويلزم إعادة تفويض»
+بعد دليل تعافٍ صريح. الإصلاح في `engine/dr/routes.ts`: (أ) `recordAutoBackupRun` يمحو `lastSkippedReason` بأول
+نجاح؛ (ب) نجاح متحقق يُعيد `driveDbBalance` إلى `in_balance` بقاعدة `basis=verified_backup_snapshot` (بصمة النقطة
+= بصمة الحكم) ويمسح `backupLagging`؛ (ج) `reconciliationStatus` يعلن `lastReconciliationSuperseded` و
+`effectiveResult=superseded_by_verified_backup` مع **الاحتفاظ** بنتيجة الفحص القديمة (تاريخ لا حذف)، ويعرض أحدث
+حكم موازنة فعلي. **القاعدة: نجاح متحقّق أحدث يُسقط حكم ما قبله، ولا يُحذف سجل.**
+**حادثة واحدة لكل سبب:** كاشفات مختلفة (الدورية + سجل الأعطال + المراقب) كانت تُظهر فشل Drive أو تجديد YouTube
+حادثتين وتصعيدين لنفس السبب. الآن `Incident.cause` موحّد (`canonicalCauseFromRule` في `engine/ops/siteEngineer.ts`
+يطابق `backup-reauth`/`refresh:<p>`/`graph-perm:<p>`/`graph:<p>`/`metrics:<p>`)، و`collapseIncidents` يدمج في حادثة
+أم واحدة (الأدلة والشدة الأعلى وإجراء المالك محفوظة و`mergedKeys` معلنة)، و`mergedAliasIncidents` تُبقي كل مفتاح
+متتبَّعاً في `trackIncidents`/`closeRecovered` فلا يُغلق تتبع قديم بتقرير كاذب.
+**يوتيوب:** `ensureYouTubeAccessToken` كان يقطع الربط ويطلب إعادة ربط بعد 3 إخفاقات عابرة (شبكة/5xx/429) ولو كان
+رمز الوصول صالحاً — سياسة ثانية تخالف حارس الرموز. صار الحكم من `shouldMarkReauth` نفسها (عابر ⇒ انتظار متزايد،
+دائم `invalid_grant` ⇒ إعادة ربط، عابر بعد انتهاء الرمز ⇒ إعادة ربط بعد الحد).
+**مركز الاستعادة:** `cf-ray` تضعها Cloudflare على كل استجابة تمرّ بها، فكان 503 من Render يُقرأ
+`challenge_blocked` (تحذير) فيُخفي انقطاعاً حقيقياً — الآن رؤوس الأصل (`x-render-origin-server`) و`cf-mitigated`
+وصفحة التحدّي/`error code:1015` تفصل الحالتين، و`retry-after` يظهر في التفصيل. وغياب قناة تنبيه المركز ليس فجوة
+تغطية إن كان التطبيق الرئيسي يُنبّه المالك فعلاً (`ownerChannelReachable` من بريد/Telegram المهندس) — يُذكر في
+التفصيل ولا يُعلن عطلاً؛ ويُعلن `alert_channel_missing` فقط إن غابت القناتان.
+**صحة الاستقبال:** كانت `ingestionEngine.status` تبقى `degraded` للأبد لأن أي حدث تاريخي من منصة بلا قناة
+(`x`/`snapchat`) يُعدّ «مصدراً غير متوقع». الآن `unexpectedSources` يبقى تشخيصاً معلناً، و`unexpectedSourcesRecent`
+(آخر 24 ساعة) وحده يجعل الحالة `degraded` — الأثر التاريخي ليس عطلاً قائماً (`UNEXPECTED_SOURCE_WINDOW_MS`).
+**عند إضافة كاشف حادثة جديد: أعطه `cause` وإلا تكرر العطل مرتين.** الاختبارات: `test:dr-recovery-bookkeeping` (22)،
+`test:engineer-incident-dedupe` (27)، `test:dr-center-probe` (63)، `test:token-keeper` (61) + 4 فحوص final-audit
+(`engineer-incident-dedupe-wired`، `dr-post-recovery-bookkeeping`، `youtube-transient-no-blind-reauth`،
+`center-probe-no-cloudflare-mask`).
+
 
 **العقل يقرأ المال: إشارات تجارية + رحلة موصولة بالأدلة + تعلّم من الربح (2026-12-25، Issue #216/PR #217):**
 كان العقل يرتّب أولوياته من الأعطال والجاهزية فقط، و`commercialJourney.ts` عقداً صافياً **غير موصول**. الآن:
@@ -376,7 +407,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2049 فحصاً)
+npm run final-audit    # node final-audit.mjs (2053 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

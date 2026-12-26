@@ -77,9 +77,23 @@ export interface CenterProbeResult {
 }
 
 const CHALLENGE_HINT = /too many requests|just a moment|cloudflare|attention required|access denied/i;
+/**
+ * أثر تحدٍّ فعلي من Cloudflare في الجسم (لا يكفي وجود `cf-ray`): Cloudflare تضع `cf-ray`
+ * على **كل** استجابة تمرّ بها، بما فيها 503 من Render نفسه. كان هذا يجعل انقطاع المركز
+ * الحقيقي يُقرأ «حجب Cloudflare» (تحذير) فلا يُرى العطل.
+ */
+const CF_CHALLENGE_BODY = /just a moment|attention required|cf_chl|cf-browser-verification|checking your browser|error code:?\s*10(15|16|20)/i;
+/** رؤوس تدل على أن الرد جاء من أصل Render (فالطلب وصل للمركز — ليس حجباً على الحافة). */
+const ORIGIN_HEADERS = ['x-render-origin-server', 'rndr-id', 'x-render-request-id'];
 
-/** حكم واحد على نتيجة الفحص — منطق صافٍ مختبر بلا شبكة. */
-export function judgeCenterProbe(input: { url: string; http: CenterHttpResult; nowMs: number }): CenterProbeResult {
+/**
+ * حكم واحد على نتيجة الفحص — منطق صافٍ مختبر بلا شبكة.
+ *
+ * `ownerChannelReachable`: هل يملك التطبيق الرئيسي قناة تنبيه للمالك (بريد/تيليغرام)؟
+ * فحينها غياب قناة المركز المستقلة ليس فجوة تغطية: المهندس في التطبيق الرئيسي يفحص
+ * المركز ويُنبّه بنفسه. لا نُعلن «بلا قناة» عطلاً إلا إن غابت القناتان فعلاً.
+ */
+export function judgeCenterProbe(input: { url: string; http: CenterHttpResult; nowMs: number; ownerChannelReachable?: boolean }): CenterProbeResult {
   const { url, http, nowMs } = input;
   const host = centerHost(url);
   const headers = Object.fromEntries(Object.entries(http.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
@@ -97,10 +111,13 @@ export function judgeCenterProbe(input: { url: string; http: CenterHttpResult; n
   if (!reachable) {
     return done('down', `المركز غير قابل للوصول: ${String(http.error || 'لا رد').slice(0, 90)}`, 'تحقق من خدمة المركز في Render (توقّف/نشر فاشل/حدّ الساعات) ثم أعد النشر.');
   }
+  const originReached = ORIGIN_HEADERS.some((h) => Boolean(headers[h]));
   const challenged = (http.status === 403 || http.status === 429 || http.status === 503)
-    && (Boolean(headers['cf-ray']) || Boolean(headers['server']?.includes('cloudflare')) || CHALLENGE_HINT.test(String(http.text || '')));
+    && !originReached
+    && (Boolean(headers['cf-mitigated']) || CF_CHALLENGE_BODY.test(String(http.text || '')) || Boolean(headers['cf-ray']) && CHALLENGE_HINT.test(String(http.text || '')));
   if (challenged) {
-    return done('challenge_blocked', `حجب Cloudflare استجابة المركز (${http.status}): الرصد من خادمنا محجوب — المركز نفسه يعلن صحته وينبّه.`, 'لا إجراء على المركز؛ إن تكرر فافحص قواعد Cloudflare/الحدّ على نطاق المركز.');
+    const retryAfter = headers['retry-after'] ? ` · retry-after=${headers['retry-after'].slice(0, 12)}` : '';
+    return done('challenge_blocked', `حجب Cloudflare استجابة المركز (${http.status}${retryAfter}): الرصد من خادمنا محجوب — المركز نفسه يعلن صحته وينبّه.`, 'لا إجراء على المركز؛ إن تكرر فافحص قواعد Cloudflare/الحدّ على نطاق المركز.');
   }
   if (http.status < 200 || http.status >= 400) {
     return done('down', `المركز يرجع ${http.status} — الزائر/المشرف لا يرى صحته`, 'افتح لوحة Render لخدمة المركز: نشر فاشل أو خدمة موقوفة أو نفاد ذاكرة.');
@@ -123,13 +140,18 @@ export function judgeCenterProbe(input: { url: string; http: CenterHttpResult; n
   if (payload.drive?.configured === false) {
     return done('drive_not_configured', 'المركز بلا اعتماد Drive (Client ID/Secret) — لا استعادة ممكنة', 'اضبط DRIVE_OAUTH_CLIENT_ID/SECRET في بيئة خدمة المركز (نفس العميل المستخدم في التطبيق).');
   }
-  if (base.alertChannelConfigured === false) {
+  if (base.alertChannelConfigured === false && input.ownerChannelReachable !== true) {
     return done('alert_channel_missing', 'قناة تنبيه المالك غير مضبوطة في المركز — عطله يبقى صامتاً حتى يفتحه أحد', 'أضف TELEGRAM_BOT_TOKEN وOWNER_TELEGRAM_CHAT_ID إلى بيئة خدمة المركز.');
   }
   if (base.driveAuthStatus === 'unverified') {
     return done('unverified', 'لا دليل على صلاحية تفويض Drive في المركز (التفويض سابق لتسجيل البصمة)', 'أعد الربط مرة واحدة من التطبيق الرئيسي لتُسجَّل بصمة العميل، فيصير الحكم قاطعاً (match أو client_changed).');
   }
-  return done('ok', `المركز سليم: ${http.status} خلال ${(http.ms / 1000).toFixed(1)} ث · build=${base.build || 'غير معلن'} · Drive=${base.driveAuthStatus || 'غير معلن'}`, 'none');
+  // قناة المركز المستقلة غير مضبوطة لكن التطبيق الرئيسي يُنبّه المالك فعلاً (بريد/تيليغرام):
+  // ليست فجوة تغطية — تُذكر صراحةً في التفصيل ولا تُعلن عطلاً (كانت تُبقي صحة المشروع معلّقة للأبد).
+  const channelNote = base.alertChannelConfigured === false
+    ? ' · قناة المركز المستقلة غير مضبوطة (التنبيه يصل عبر التطبيق الرئيسي)'
+    : '';
+  return done('ok', `المركز سليم: ${http.status} خلال ${(http.ms / 1000).toFixed(1)} ث · build=${base.build || 'غير معلن'} · Drive=${base.driveAuthStatus || 'غير معلن'}${channelNote}`, 'none');
 }
 
 /** مستوى العطل وجهة إصلاحه — يستخدمه سجل الأعطال بلا تكرار منطق. */
@@ -196,6 +218,8 @@ export async function probeCenterHealth(input: {
   retryDelayMs?: number;
   sleep?: (ms: number) => Promise<void>;
   nowMs?: number;
+  /** هل التطبيق الرئيسي يملك قناة تنبيه للمالك فعلاً؟ يمنع إعلان «بلا قناة» عطلاً كاذباً. */
+  ownerChannelReachable?: boolean;
 }): Promise<CenterProbeResult> {
   const sleep = input.sleep || ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const first = await probeCenterOnce(input);
@@ -203,5 +227,5 @@ export async function probeCenterHealth(input: {
   const http = needsRetry && (input.retryDelayMs ?? CENTER_PROBE_POLICY.retryDelayMs) > 0
     ? (await sleep(input.retryDelayMs ?? CENTER_PROBE_POLICY.retryDelayMs), await probeCenterOnce(input))
     : first;
-  return judgeCenterProbe({ url: input.url, http, nowMs: input.nowMs ?? Date.now() });
+  return judgeCenterProbe({ url: input.url, http, nowMs: input.nowMs ?? Date.now(), ownerChannelReachable: input.ownerChannelReachable });
 }

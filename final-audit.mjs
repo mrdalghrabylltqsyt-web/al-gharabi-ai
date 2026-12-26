@@ -6746,6 +6746,36 @@ add('watcher-advisory-not-authority',
     server.includes('commercialFact = (!at("products") && !at("customers") && !at("agents")) ? null : safe(() => {') &&
     server.includes('journeyBlockedStages: journey.stages.filter((st) => st.verdict !== "ready")'),
     'المهندس يكتشف تعطّل تدفق الرحلة وغياب دليل الربح وحاجة شروط السعر للاعتماد من حقائق تجارية اختيارية (غيابها «غير متاح» لا عطل) — بلا قاعدة ولا مزوّد في الدورية');
+  // 2026-12-26: عطل واحد لا يُعرض مرتين (Drive/YouTube ظهرا كحادثتين وتصعيدين)، ونجاح نسخة
+  // متحققة يُسقط أحكام ما قبله، وفشل التجديد العابر لا يطلب إعادة ربط بلا دليل، و503 من Render
+  // لا يُقرأ «حجب Cloudflare» فيُخفي عطلاً حقيقياً.
+  add('engineer-incident-dedupe-wired',
+    read('engine/ops/siteEngineer.ts').includes('export function collapseIncidents(') &&
+    read('engine/ops/siteEngineer.ts').includes("cause: ownerCode ? 'drive-reauth' : 'backup-failed'") &&
+    read('engine/ops/siteEngineer.ts').includes("cause: OWNER_CODES.has(code) ? 'youtube-reauth' : 'youtube-read'") &&
+    read('engine/ops/siteEngineer.ts').includes('cause: canonicalCauseFromRule(d.rule)') &&
+    server.includes('collapseIncidents([...detectIncidents(') &&
+    server.includes('trackIncidents(engineerState, mergedAliases, nowMs)') &&
+    pkg.scripts['test:engineer-incident-dedupe'] === 'tsx engine/tests/engineer.incident.dedupe.test.ts' &&
+    read('package.json').includes('npm run test:engineer-incident-dedupe'),
+    'سبب جذري واحد ⇒ حادثة واحدة وتصعيد واحد: الرصد وسجل الأعطال والمراقب يتشاركون cause، والمفاتيح المدمجة تبقى متتبَّعة فلا إغلاق صامت');
+  add('dr-post-recovery-bookkeeping',
+    read('engine/dr/routes.ts').includes('lastSkippedReason: ok ? null : prev.lastSkippedReason ?? null') &&
+    read('engine/dr/routes.ts').includes("basis: 'verified_backup_snapshot'") &&
+    read('engine/dr/routes.ts').includes("effectiveResult: superseded ? 'superseded_by_verified_backup'") &&
+    pkg.scripts['test:dr-recovery-bookkeeping'] === 'tsx engine/tests/dr/dr.recovery.bookkeeping.test.ts' &&
+    read('package.json').includes('npm run test:dr-recovery-bookkeeping'),
+    'نجاح نسخة متحققة يُسقط أحكام ما قبله: سبب آخر تخطٍّ يُمحى، وحكم الموازنة صار in_balance بدليل، وآخر فحص ساعي فاشل يُعلن متجاوَزاً (تاريخ محفوظ) — بلا ادّعاء تعافٍ بلا نسخة');
+  add('youtube-transient-no-blind-reauth',
+    server.includes('if (!permanent && !shouldMarkReauth(reasonCode, youtubeTransientRefreshFailures, tokenExpiryMs(stored?.expiresAt) || null, Date.now()))') &&
+    !server.includes('youtubeTransientRefreshFailures < 3'),
+    'فشل تجديد يوتيوب العابر لا يقطع الربط ولا يطلب إعادة ربط ما دام رمز الوصول صالحاً — سياسة حارس الرموز نفسها لا سياسة ثانية');
+  add('center-probe-no-cloudflare-mask',
+    read('engine/ops/centerProbe.ts').includes('ORIGIN_HEADERS') &&
+    read('engine/ops/centerProbe.ts').includes('CF_CHALLENGE_BODY') &&
+    read('engine/ops/centerProbe.ts').includes('ownerChannelReachable') &&
+    server.includes('probeCenterHealth({ url, ownerChannelReachable })'),
+    '503 من أصل Render لا يُقرأ «حجب Cloudflare» فيُخفي انقطاع المركز، وغياب قناة تنبيه المركز ليس عطلاً إن كان التطبيق الرئيسي يُنبّه المالك فعلاً');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);
