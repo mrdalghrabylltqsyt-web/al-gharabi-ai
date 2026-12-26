@@ -737,6 +737,7 @@ import {
 } from "./engine/ops/repairCycle";
 import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal, ownerTokenNeeds, autoRenewable, shouldMarkReauth, keeperSummary, leadFor, fmtDur, type TokenState, type RenewalKind, type KeeperRun } from "./engine/ops/tokenKeeper";
 import { recoveryGate, blockedRecoveryNotes, clearedEvidenceFromGates, waitingAgeText, type RecoveryFacts } from "./engine/ops/engineerRecoveryGate";
+import { installAsyncRouteSafety } from "./engine/ops/asyncRoutes";
 import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, reauthPlatformOf, notificationFamilyKey, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
 import { buildOwnIdentity, customerVoices, type OwnIdentity } from "./engine/social/ownVoice";
 import { memoryPressureAlert, baselineSlopePerHour } from "./engine/ops/memoryWatch";
@@ -891,6 +892,10 @@ async function loadDefectLedger(): Promise<void> {
 })();
 
 const app = express();
+// أمان المسارات غير المتزامنة: Express 4 لا يلتقط رفض الوعود، فمعالج `async` يرمي بعد
+// `await` يترك الطلب معلّقاً بلا رد ولا سبب ظاهر. التغليف يُمرّر الرفض إلى معالجة
+// الأخطاء المركزية أدناه (تصنيف + سجل أعطال + 500 منقّى) بلا تغيير أي مسار أو ترتيب.
+installAsyncRouteSafety(app);
 
 // N1 — سلامة العملية (تدقيق جنائي): `uncaughtException` يعني أن العملية في حالة
 // **غير معروفة** (أقفال معلّقة، كتابات نصف منجزة). الاستمرار بصمت يُخفي العطل عن

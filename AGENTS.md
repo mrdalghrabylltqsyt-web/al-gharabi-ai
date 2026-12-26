@@ -23,7 +23,22 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 259 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2053 فحصاً.
+**الأعداد الحالية:** `npm test` = 259 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2056 فحصاً.
+
+**رفض الوعود في مسارات Express — طلب لا يُعلَّق و500 مُصنَّف (2026-12-26، `engine/ops/asyncRoutes.ts`):**
+Express 4 يلتقط الرمي **المتزامن** فقط. معالج `async` يرمي بعد أول `await` كان يترك الطلب معلّقاً بلا رد
+إلى أن ينتهي مهلة العميل، ويظهر `unhandledRejection` عاماً لا يعرف أحد منه أي مسار تعطّل (أُثبت باختبار حقيقي:
+بلا الحماية لا يصل رد؛ معها يصل 500). الآن `installAsyncRouteSafety(app)` يُثبَّت **بعد إنشاء التطبيق وقبل أول
+مسار** ويغلّف معالجات `get/post/put/patch/delete/all` وحدها: الرفض يُمرَّر إلى `next(error)` فتتولاه معالجة
+الأخطاء المركزية القائمة (تصنيف + سجل أعطال + رد 500 منقّى). **لا يُغلَّف** معالج الأخطاء (٤ وسائط) ولا راوتر
+فرعي ولا تغليف مزدوج، و`fn.length` يُحفظ كي لا يختل تمييز Express، و`app.get('env')` يبقى قارئ إعدادات.
+**عند إضافة راوتر فرعي مستقبلاً أضفه للدالة (`.stack` يُتخطّى الآن) أو مرّر معالجاته عبر `wrapAsyncHandler`.**
+الاختبار: `test:async-routes` (20 فحصاً على خادم حقيقي) و3 فحوص `async-route-*` في final-audit.
+**إصلاح فحصين كاذبين كشفهما التنظيف:** `platform-webhook-foundation` و`youtube-publish-schedule-real` كانا
+يمرّان باستيراد **ميت** في الخادم (`secretHeaderVerifier`، `buildVideoInsertMetadata`) لا استدعاء فعلي. صارا
+يتحققان من السلوك الحقيقي: `hmacSignatureVerifier` موصول لفيسبوك/إنستغرام و`verifyTelegramSecret` يتحقق من
+ترويسة Telegram في مسار الوارد، و`buildVideoInsertMetadata` يُستدعى داخل وحدة يوتيوب مع `publishAt`.
+**قاعدة: فحص تدقيق يقبل «وجود اسم» بدل «سلوك موصول» يمرّ باستيراد ميت — اربط الفحص بالاستدعاء لا بالاسم.**
 
 **محاسبة ما بعد التعافي + حادثة واحدة لكل سبب + سياسة رمز يوتيوب واحدة (2026-12-26):**
 عطل الإنتاج: النسخة `rp-154` نجحت وتحققت (verified=true, hashVerified=true) بينما بقيت الحالة تُعلن
@@ -407,7 +422,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2053 فحصاً)
+npm run final-audit    # node final-audit.mjs (2056 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
