@@ -41,6 +41,18 @@ group('1) سقف تأجيل ضغط الاستهلاك');
   check('★ آخر نجاح قبل 51 ساعة + ضغط ⇒ تُنفَّذ (forced_stale)', d.run === true && d.reason === 'forced_stale', JSON.stringify(d));
   check('★ السقف 24 ساعة بالضبط', decideAutoBackupRun({ state: { ...prod, lastSuccessAt: iso(NOW - AUTO_BACKUP_MAX_DEFER_MS) }, nowMs: NOW, intervalMs: IV, trigger: 'scheduled', pressureDefer: true }).reason === 'forced_stale');
   check('لا نجاح معروف + ضغط ⇒ تُنفَّذ', decideAutoBackupRun({ state: { lastRunAt: iso(NOW - 7 * H) }, nowMs: NOW, intervalMs: IV, trigger: 'scheduled', pressureDefer: true }).run === true);
+  // رمز ميت + نفس البصمة: لا إعادة محاولة عند الإقلاع أيضاً (كل نشر كان يزيد الفشل بلا نتيجة).
+  {
+    const dead = { lastRunAt: new Date(NOW - 3600000).toISOString(), lastRunResult: 'failed', lastError: 'drive_reauth_required', lastFailureTokenFingerprint: 'fp-1' };
+    const boot = decideAutoBackupRun({ state: dead, nowMs: NOW, intervalMs: IV, trigger: 'boot', pressureDefer: false, tokenFingerprint: 'fp-1' });
+    check('boot does not retry a dead refresh token', boot.run === false && boot.reason === 'owner_reauth_required', boot.reason);
+    const manual = decideAutoBackupRun({ state: dead, nowMs: NOW, intervalMs: IV, trigger: 'manual', pressureDefer: false, tokenFingerprint: 'fp-1' });
+    check('manual attempt still allowed for owner diagnosis', manual.run === true, manual.reason);
+    const relinked = decideAutoBackupRun({ state: dead, nowMs: NOW, intervalMs: IV, trigger: 'boot', pressureDefer: false, tokenFingerprint: 'fp-2' });
+    check('boot resumes after the token actually changes', relinked.run === true, relinked.reason);
+    const noFp = decideAutoBackupRun({ state: { ...dead, lastFailureTokenFingerprint: null }, nowMs: NOW, intervalMs: IV, trigger: 'boot', pressureDefer: false, tokenFingerprint: null });
+    check('unknown fingerprint does not block forever', noFp.run === false, noFp.reason);
+  }
   check('الإقلاع لا يُؤجَّل بالضغط', decideAutoBackupRun({ state: recentOk, nowMs: NOW, intervalMs: IV, trigger: 'boot', pressureDefer: true }).run === true);
   check('اليدوي لا يُؤجَّل بالضغط', decideAutoBackupRun({ state: recentOk, nowMs: NOW, intervalMs: IV, trigger: 'manual', pressureDefer: true }).run === true);
   check('غير مستحقة ⇒ not_due حتى مع الضغط', decideAutoBackupRun({ state: { ...recentOk, lastRunAt: iso(NOW - H) }, nowMs: NOW, intervalMs: IV, trigger: 'scheduled', pressureDefer: true }).reason === 'not_due');
