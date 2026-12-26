@@ -62,6 +62,10 @@ import {
   ADVISOR_AGENT_IDS, CENTRAL_BRAIN_ID, CENTRAL_BRAIN_LABEL_AR,
 } from "./engine/brain/consolidation";
 import { buildCentralBrainMandate } from "./engine/brain/mandate";
+import { buildCommercialSignals } from "./engine/brain/commercialSignals";
+import { buildJourneyEvidence } from "./engine/brain/journeyEvidence";
+import { classifyCampaignOutcomes } from "./engine/brain/learning/campaignOutcomes";
+import { resolveProductFromPhoto } from "./engine/social/productPhotoIntake";
 import type { CognitiveBrainContext } from "./engine/brain/cognition/cognitiveLoop";
 import { escalateBrainDecision, type BrainEscalationHook } from "./engine/brain/team/brainEscalation";
 import { evaluateSixAgentAction, isAllowedSixAgentAction, SIX_AGENT_ALLOWED_ACTIONS, type StoredReplyPattern } from "./engine/brain/team/executionPolicy";
@@ -17276,6 +17280,35 @@ function patrolFacts(module: string | null = null): PatrolFacts {
   const tc: any = (telegramPollingState as any)?.controls || {};
   const sched = (s: any) => Boolean(s && safe(() => s.status().active, false));
   const products = (workspace.products || []) as any[];
+  // حقائق تجارية للدورية (اختيارية): هل المال والمخزون والسعر والرحلة موصولة فعلاً؟
+  // تُحسب فقط عند وقفة أقسامها، وقراءة من الذاكرة بلا قاعدة ولا مزوّد.
+  const commercialFact = (!at("products") && !at("customers") && !at("agents")) ? null : safe(() => {
+    const monthKey = monthKeyOf(nowIso) || "";
+    const signalsReport = buildCommercialSignals({
+      monthKey, products, sales: commercialSales, expenses: commercialExpenses,
+      returns: commercialReturns, campaigns: ((workspace as any).marketingCampaigns || []),
+    });
+    const netProfit = signalsReport.signals.find((x) => x.id === "profit.net.month");
+    const journey = buildJourneyEvidence({
+      productId: products[0]?.id ? String(products[0].id) : null,
+      products, posts: ((workspace as any).posts || []), publishRecords: ((workspace as any).publishRecords || []),
+      comments: (((workspace as any).socialComments || []) as any[]).filter((c) => c && c.ownedByMe !== true),
+      leads: commercialLeads as any[], sales: commercialSales, expenses: commercialExpenses, returns: commercialReturns,
+      lessons: (((brainMemoryStore as any)?.records || []) as any[]).filter((r) => typeof r?.id === "string" && r.id.startsWith("lesson:"))
+        .map((r) => ({ id: String(r.id), saleId: r?.refs?.saleId ?? null, campaignId: r?.refs?.campaignId ?? null })),
+      nowMs,
+    });
+    return {
+      salesMonth: Number(signalsReport.signals.find((x) => x.id === "sales.count.month")?.value || 0),
+      netProfitStatus: (netProfit?.verified ? "verified" : "incomplete") as "verified" | "incomplete",
+      priceNeedsApproval: signalsReport.inventory.priceNeedsApproval,
+      outOfStock: signalsReport.inventory.outOfStock,
+      campaignsSpendNoSales: Number(signalsReport.signals.find((x) => x.id === "campaign.spend_without_sales")?.value || 0),
+      journeyVerdict: journey.assessment.verdict,
+      journeyBlockedStages: journey.stages.filter((st) => st.verdict !== "ready").map((st) => st.labelAr),
+      journeyProductName: journey.productName,
+    };
+  }, null);
   const collections = !at("storage") ? [] : Object.keys(COLLECTION_CAPS).map((key) => {
     const size = Array.isArray((workspace as any)[key]) ? (workspace as any)[key].length : 0;
     const base = engineerState.baseline[key];
@@ -17416,6 +17449,7 @@ function patrolFacts(module: string | null = null): PatrolFacts {
     emailProviderReady: safe(() => getOwnerEmailConfig().configured, false),
     audienceKnown: Object.fromEntries(["facebook", "instagram", "youtube"].filter((p) => linked(p)).map((p) => [p, typeof (((workspace as any).platformAudience || {})[p]?.followers) === "number"])),
     performanceRecords: Array.isArray((workspace as any).performanceRecords) ? (workspace as any).performanceRecords.length : 0,
+    commercial: commercialFact,
     collections,
     ...safe(() => guardianFacts(nowMs, { geminiUsed: Number(g?.usedToday || 0), geminiLimit: Number(g?.dailyGuard || 0), youtubePercent: yq && typeof yq.usedPercent === "number" ? yq.usedPercent : null }), {}),
   };
@@ -26638,12 +26672,43 @@ registerCognitionRoutes(app, {
 
 // تفويض العقل المركزي: كل مهامه (تفكير/استشارات/تطوير/إدارة) وأولوياته الآن من أرقام حقيقية —
 // سجل الأعطال (المهندس) + جاهزية البيع (الموظف) + جاهزية النشر الموحّد + الردود المعلّقة. حتمي بلا Gemini.
-app.get("/api/agent/brain/mandate", authenticateToken, requireOwner, (_req, res) => {
+/**
+ * مدخلات العقل التجارية من السجلات الحقيقية — مصدر واحد للمسارات الثلاثة.
+ * قراءة فقط من الذاكرة (بلا قاعدة بيانات ولا مزوّد)، فالفحص الدوري لا يوقظ Neon.
+ */
+function commercialBrainReadInputs() {
+  const products = (workspace.products || []) as any[];
+  const campaigns = ((workspace as any).marketingCampaigns || []) as any[];
+  const posts = ((workspace as any).posts || []) as any[];
+  const publishRecords = ((workspace as any).publishRecords || []) as any[];
+  const comments = ((workspace as any).socialComments || []) as any[];
+  const performanceRecords = ((workspace as any).performanceRecords || []) as any[];
+  const lessons = ((brainMemoryStore as any)?.records || [])
+    .filter((r: any) => typeof r?.id === 'string' && r.id.startsWith('lesson:'))
+    .map((r: any) => ({ id: String(r.id), saleId: r?.refs?.saleId ?? null, campaignId: r?.refs?.campaignId ?? null, kind: r?.kind }));
+  return { products, campaigns, posts, publishRecords, comments, performanceRecords, lessons };
+}
+
+function resolveReportMonth(requested: unknown): string {
+  const raw = typeof requested === 'string' ? requested.trim() : '';
+  return /^\d{4}-\d{2}$/.test(raw) ? raw : (monthKeyOf(new Date().toISOString()) || '');
+}
+
+app.get("/api/agent/brain/mandate", authenticateToken, requireOwner, (req, res) => {
   const read = <T,>(fn: () => T): T | null => { try { return fn(); } catch { return null; } };
   const engineer = read(() => ledgerSummary(defectLedger));
   const readiness = read(() => salesReadinessReport());
   const publish = read(() => buildPublishReadinessReport().summary);
   const pending = read(() => outboundApprovals.filter((r) => r.status === "pending").length);
+  const monthKey = resolveReportMonth(req.query.month);
+  const commercial = read(() => {
+    const input = commercialBrainReadInputs();
+    const report = buildCommercialSignals({
+      monthKey, products: input.products, sales: commercialSales,
+      expenses: commercialExpenses, returns: commercialReturns, campaigns: input.campaigns,
+    });
+    return { monthKey: report.monthKey, signals: report.signals, hints: report.hints };
+  });
   res.json({
     success: true,
     generatedAt: new Date().toISOString(),
@@ -26655,7 +26720,78 @@ app.get("/api/agent/brain/mandate", authenticateToken, requireOwner, (_req, res)
       } : null,
       publishing: publish ? { readyNow: publish.readyNow, connectRequired: publish.connectRequired, externalSetupRequired: publish.externalSetupRequired } : null,
       pendingApprovals: pending,
+      commercial,
     }),
+    usesGemini: false,
+  });
+});
+
+/** الإشارات التجارية وحدها للمالك: المال والمخزون والسعر والحملات، بأدلتها. */
+app.get("/api/agent/brain/commercial-signals", authenticateToken, requireOwner, (req, res) => {
+  const monthKey = resolveReportMonth(req.query.month);
+  const input = commercialBrainReadInputs();
+  const report = buildCommercialSignals({
+    monthKey, products: input.products, sales: commercialSales,
+    expenses: commercialExpenses, returns: commercialReturns, campaigns: input.campaigns,
+  });
+  res.json({ success: true, generatedAt: new Date().toISOString(), ...report, usesGemini: false });
+});
+
+/** حكم الرحلة (منتج → ... → تعلّم) من السجلات فقط: ناقص = محجوب، بلا دليل = غير متحقق. */
+app.get("/api/agent/brain/commercial-journey", authenticateToken, requireOwner, (req, res) => {
+  const requestedProduct = typeof req.query.productId === 'string' ? req.query.productId.trim() : '';
+  const products = (workspace.products || []) as any[];
+  const productId = requestedProduct || (products[0]?.id ? String(products[0].id) : null);
+  const input = commercialBrainReadInputs();
+  const report = buildJourneyEvidence({
+    productId,
+    products, posts: input.posts, publishRecords: input.publishRecords, comments: input.comments,
+    leads: commercialLeads as any[], sales: commercialSales,
+    expenses: commercialExpenses, returns: commercialReturns, lessons: input.lessons,
+  });
+  res.json({
+    success: true,
+    generatedAt: new Date().toISOString(),
+    ...report,
+    productIdSource: requestedProduct ? 'owner_selection' : 'first_registered_product',
+    note: 'حكم واحد بالسجلات: لا تُعلن الرحلة مكتملة إذا كانت إحدى وصلاتها الأساسية غير مثبتة. لا كتابة ولا مزوّد.',
+    usesGemini: false,
+  });
+});
+
+/** نتائج الحملات: تفاعل مقابل بيع مقابل ربح موثّق + توقيت من عيّنة حقيقية. */
+app.get("/api/agent/brain/campaign-outcomes", authenticateToken, requireOwner, (req, res) => {
+  const monthKey = resolveReportMonth(req.query.month);
+  const input = commercialBrainReadInputs();
+  const report = classifyCampaignOutcomes({
+    campaigns: input.campaigns, posts: input.posts, publishRecords: input.publishRecords,
+    comments: input.comments, performanceRecords: input.performanceRecords,
+    leads: commercialLeads as any[], sales: commercialSales,
+    expenses: commercialExpenses, returns: commercialReturns, products: input.products,
+    monthKey,
+  });
+  res.json({ success: true, generatedAt: new Date().toISOString(), monthKey, ...report, usesGemini: false });
+});
+
+/**
+ * استقبال صورة منتج من المالك → حسم المنتج من سجل مسجّل + حقائق موثّقة.
+ * لا يكتب شيئاً ولا ينشر: يعيد الحكم وخطة الكليشة وما ينقص. الصورة وحدها لا تُعرّف منتجاً.
+ */
+app.post("/api/social/product-photo-intake", authenticateToken, requireOwner, (req, res) => {
+  const body = req.body || {};
+  const products = (workspace.products || []) as any[];
+  const report = resolveProductFromPhoto({
+    products,
+    imageRef: body.imageRef,
+    modelText: body.modelText,
+    barcode: body.barcode,
+    productId: body.productId,
+  });
+  res.status(200).json({
+    success: true,
+    ...report,
+    product: report.product ? { id: report.product.id, name: report.product.name, category: report.product.category, specs: report.product.specs } : null,
+    note: 'لا اختراع: الحقائق من سجل المنتج فقط. الصورة مرفق للكليشة وليست دليل تعريف آلياً.',
     usesGemini: false,
   });
 });

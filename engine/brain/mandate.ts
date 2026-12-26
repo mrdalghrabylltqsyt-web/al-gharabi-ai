@@ -15,6 +15,7 @@
  */
 
 import { ADVISOR_AGENT_IDS, ADVISOR_ROLES_AR, BRAIN_COORDINATOR_AGENT_ID, CENTRAL_BRAIN_ID, CENTRAL_BRAIN_LABEL_AR } from './consolidation';
+import type { CommercialPriorityHint, CommercialSignal } from './commercialSignals';
 
 export type MandatePillar = 'thinking' | 'consultation' | 'development' | 'management';
 
@@ -89,6 +90,11 @@ export interface MandateLiveInput {
   publishing?: { readyNow: string[]; connectRequired: string[]; externalSetupRequired: string[] } | null;
   /** ردود جاهزة تنتظر موافقة المالك. */
   pendingApprovals?: number | null;
+  /**
+   * الإشارات التجارية الحقيقية (`buildCommercialSignals`): المال والمخزون
+   * والسعر والحملات. كل إشارة تعلن توفرها وتحققها؛ الغائب لا يُقدَّر.
+   */
+  commercial?: { monthKey: string; signals: CommercialSignal[]; hints: CommercialPriorityHint[] } | null;
 }
 
 export interface MandatePriority {
@@ -126,6 +132,14 @@ export function derivePriorities(input: MandateLiveInput): MandatePriority[] {
     const missing = pub.connectRequired.length + pub.externalSetupRequired.length;
     if (missing > 0) out.push({ pillar: 'management', severity: 'info', actor: 'owner', title: `${missing} منصة تنتظر الربط أو الإعداد الخارجي`, why: [...pub.connectRequired, ...pub.externalSetupRequired].slice(0, 6).join('، ') });
   }
+  // الإشارات التجارية: الأولويات المالية والمخزنية تسبق التفاصيل التقنية لأنها
+  // تمسّ صافي الربح مباشرة. التوصية تحمل سببها من الرقم نفسه (لا نص عام).
+  const commercial = input.commercial;
+  if (commercial) {
+    for (const hint of commercial.hints || []) {
+      out.push({ pillar: hint.actor === 'brain' ? 'thinking' : 'management', severity: hint.severity, actor: hint.actor, title: hint.titleAr, why: hint.whyAr });
+    }
+  }
   return out
     .sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity])
     .map((x, i) => ({ rank: i + 1, ...x }));
@@ -138,8 +152,17 @@ export function buildCentralBrainMandate(input: MandateLiveInput = {}) {
     labelAr: MANDATE_PILLAR_LABELS_AR[pillar],
     duties: CENTRAL_BRAIN_DUTIES.filter((d) => d.pillar === pillar),
   }));
+  const commercial = input.commercial || null;
   const live = {
     engineer: input.engineer ? { available: true, ...input.engineer } : { available: false },
+    commercial: commercial ? {
+      available: true,
+      monthKey: commercial.monthKey,
+      signalCount: commercial.signals.length,
+      verifiedSignals: commercial.signals.filter((s) => s.verified).length,
+      unavailableSignals: commercial.signals.filter((s) => !s.available).map((s) => s.id),
+      signals: commercial.signals,
+    } : { available: false },
     employee: input.employee ? { available: true, ...input.employee } : { available: false },
     publishing: input.publishing ? { available: true, readyCount: input.publishing.readyNow.length, ...input.publishing } : { available: false },
     pendingApprovals: typeof input.pendingApprovals === 'number' ? input.pendingApprovals : null,
