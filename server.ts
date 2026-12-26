@@ -131,7 +131,8 @@ import {
 import { classifyConversation } from "./engine/brain/audience/conversationIntelligence";
 import { capabilityRow } from "./engine/brain/strategy/capabilityMatrix";
 import { registerDriveRoutes } from "./engine/dr/routes";
-import { inspectDriveAuthEnv, createRefreshTokenProvider } from "./tools/dr/drive-auth.mjs";
+import { inspectDriveAuthEnv, createRefreshTokenProvider, encryptDriveSecret } from "./tools/dr/drive-auth.mjs";
+import { buildTokenBinding } from "./tools/dr/token-binding.mjs";
 import { DriveClient, createGaxiosTransport } from "./tools/dr/drive-client.mjs";
 import { settleWithTimeout, envTimeoutMs, DRIVE_PUBLIC_HOST_TIMEOUT_MS } from "./tools/dr/drive-timeouts.mjs";
 import { publishVideoPublicly } from "./engine/social/videoPublicHosting";
@@ -7825,7 +7826,23 @@ function buildMarketingDriveClient(): InstanceType<typeof DriveClient> | null {
   const info = inspectDriveAuthEnv(process.env as NodeJS.ProcessEnv);
   if (!info.configured) return null;
   if (!drControl.driveRefreshToken) return null;
-  const provider = createRefreshTokenProvider({ env: process.env, encryptedRefreshToken: drControl.driveRefreshToken });
+  const provider = createRefreshTokenProvider({
+    env: process.env,
+    encryptedRefreshToken: drControl.driveRefreshToken,
+    // رمز دوّره Google يُحفظ فوراً بدل إسقاطه (وإلا صار المخزَّن ميتاً لاحقاً).
+    onRotated: (plainNew: string) => {
+      try {
+        if (!plainNew) return;
+        const encryptedNew = encryptDriveSecret(plainNew, process.env as NodeJS.ProcessEnv);
+        const binding = buildTokenBinding({ env: process.env as NodeJS.ProcessEnv, plainToken: plainNew });
+        drControl.driveRefreshToken = encryptedNew;
+        drControl.driveTokenClientFingerprint = binding.clientFingerprint;
+        drControl.driveTokenFingerprint = binding.tokenFingerprint;
+        drControl.driveAuthorizedAt = binding.authorizedAt;
+        saveControlState();
+      } catch { /* لا يُسقط الدورة */ }
+    },
+  });
   const client = new DriveClient({ transport: createGaxiosTransport(), tokenProvider: provider, onRequest: recordDriveApiCallFromRequest });
   // غلاف صريح يضمن أن أي نداء Drive (حتى لو تجاهل التنفيذ الداخلي خيار timeout)
   // ينتهي خلال مهلة محددة بدل أن يعلّق الطلب العام بلا نهاية. يُخزَّن آخر مهلة/خطأ

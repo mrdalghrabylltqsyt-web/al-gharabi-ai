@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 256 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2040 فحصاً.
+**الأعداد الحالية:** `npm test` = 256 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2043 فحصاً.
 
 **العقل يقرأ المال: إشارات تجارية + رحلة موصولة بالأدلة + تعلّم من الربح (2026-12-25، Issue #216/PR #217):**
 كان العقل يرتّب أولوياته من الأعطال والجاهزية فقط، و`commercialJourney.ts` عقداً صافياً **غير موصول**. الآن:
@@ -360,7 +360,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2040 فحصاً)
+npm run final-audit    # node final-audit.mjs (2043 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

@@ -201,6 +201,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
         encrypted: control().driveRefreshToken,
         env: env as Record<string, string | undefined>,
         transporter: deps.oauthTransport,
+        onRotated: (t: string) => persistRotatedRefreshToken(t),
       });
     } catch (e: any) {
       value = { stored: true, decryptable: false, providerRefresh: 'failed', reason: String(e?.code || e?.message || 'diagnostic_failed').slice(0, 60) };
@@ -258,13 +259,40 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
     }
   }
 
+  /**
+   * يحفظ رمز تجديد دوّره Google بدل إسقاطه: إسقاطه كان يجعل المخزَّن ميتاً لاحقاً
+   * فيرد invalid_grant بلا سبب ظاهر (قاعدة 100 رمز/عميل تُبطل الأقدم صامتة).
+   */
+  function persistRotatedRefreshToken(plainNew: string): void {
+    try {
+      if (typeof plainNew !== 'string' || !plainNew) return;
+      const encryptedNew = encryptDriveSecret(plainNew, env as NodeJS.ProcessEnv);
+      const binding = buildTokenBinding({ env: env as NodeJS.ProcessEnv, plainToken: plainNew, at: now() });
+      control().driveRefreshToken = encryptedNew;
+      control().driveTokenClientFingerprint = binding.clientFingerprint;
+      control().driveTokenFingerprint = binding.tokenFingerprint;
+      control().driveAuthorizedAt = binding.authorizedAt;
+      deps.persistControl({
+        driveRefreshToken: encryptedNew,
+        driveTokenClientFingerprint: binding.clientFingerprint,
+        driveTokenFingerprint: binding.tokenFingerprint,
+        driveAuthorizedAt: binding.authorizedAt,
+      });
+      refreshDiagCache = null;
+    } catch { /* لا يُسقط الدورة: النسخة تعمل برمز الوصول الحالي */ }
+  }
+
   /** يبني عميل Drive من البيئة أو من رمز التجديد المشفّر المخزّن. */
   function buildClient() {
     if (deps.clientFactory) return deps.clientFactory(env);
     const info = inspectDriveAuthEnv(env as NodeJS.ProcessEnv);
     if (!info.configured) return null;
     const encrypted = control().driveRefreshToken;
-    const provider = createRefreshTokenProvider({ env, encryptedRefreshToken: encrypted || undefined });
+    const provider = createRefreshTokenProvider({
+      env,
+      encryptedRefreshToken: encrypted || undefined,
+      onRotated: (t: string) => persistRotatedRefreshToken(t),
+    });
     return new DriveClient({ transport: createGaxiosTransport(), tokenProvider: provider });
   }
 
