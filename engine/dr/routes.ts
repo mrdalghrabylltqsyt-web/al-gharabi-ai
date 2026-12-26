@@ -64,7 +64,8 @@ import { RECOVERY_SECRET_INVENTORY } from './recoveryVault/inventory';
 import { buildRestorePlan, runRecoveryDrill, verifyRecoveryPoint, applyDatabaseDump } from '../../tools/dr/restore.mjs';
 import { pruneCompletedRestorePoints, retentionEnabled, resolveKeep, resolveProtectedIds } from '../../tools/dr/retention.mjs';
 import { listRecoveryPoints, runStandaloneRestore, inspectRecoveryReadiness, inspectTargetEnvironment } from '../../tools/dr/standalone-recovery.mjs';
-import { buildTokenBinding, assessTokenBinding } from '../../tools/dr/token-binding.mjs';
+import { buildTokenBinding, assessTokenBinding, currentClientFingerprint } from '../../tools/dr/token-binding.mjs';
+import { assessBackupRecovery, explainDriveAuthRejection, isOwnerActionableBackupReason } from './backupRecovery';
 import { computeLiveDatabaseFingerprint, evaluateDatabaseBalance } from './dbBalance';
 import { describeStorageError, formatStorageErrorLog, publicStorageDiagnostics } from '../storage/errorDiagnostics';
 import {
@@ -122,7 +123,7 @@ export interface DriveRoutesDeps {
    * السوشيال/العقل). تُستخدم لتنبيه فشل النسخة وكشف عدم توازن قاعدة البيانات.
    * بلا سرّ: عنوان ونص عامّان فقط. غيابها لا يُسقط الدورة — يُعلن التنبيه غير المُسلَّم.
    */
-  notifyOwner?: (input: { kind: 'backup_failed' | 'database_stale'; title: string; body: string; severity: 'warning' | 'critical'; detail?: string | null }) => { delivered: boolean; channel: string | null; error: string | null };
+  notifyOwner?: (input: { kind: 'backup_failed' | 'database_stale' | 'backup_recovered'; title: string; body: string; severity: 'info' | 'warning' | 'critical'; detail?: string | null }) => { delivered: boolean; channel: string | null; error: string | null };
   /**
    * حارس ضغط الاستهلاك: إن أعاد `true` تُؤجَّل **نبضة النسخ الاحتياطي المجدولة**
    * الواحدة (لا تُعطَّل النسخة؛ تُؤجَّل حتى النبضة التالية عند زوال الضغط) — كي لا
@@ -530,9 +531,44 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
       lastSuccessCommit: result?.state === 'backed_up' ? result?.commit ?? null : previous.lastSuccessCommit ?? null,
       lastRecoveryPointId: result?.state === 'backed_up' ? result?.recoveryPointId ?? null : previous.lastRecoveryPointId ?? null,
       lastSuccessDatabaseHash: result?.state === 'backed_up' ? (dbFingerprint ?? dbHash ?? null) : previous.lastSuccessDatabaseHash ?? null,
+      // سلامة آخر نسخة ناجحة — شرط إغلاق حادثة النسخ (لا إغلاق بنجاح غير متحقق).
+      lastSuccessVerified: succeeded ? result?.verified === true : previous.lastSuccessVerified ?? null,
+      // بداية سلسلة الفشل الحالية: تُثبَّت عند أول فشل وتُمحى بأول نجاح، فيصير
+      // «نسخة بعد بداية العطل» دليلاً قابلاً للاختبار لا انطباعاً.
+      failureSince: succeeded ? null : (previous.failureSince ?? now()),
+      // بصمة عميل OAuth الفعّال عند آخر نجاح (بلا معرّف): تكشف تبدّل العميل لاحقاً
+      // حتى للرموز التي سُكّت قبل ميزة ربط الرمز بالعميل.
+      clientFingerprintAtUse: succeeded ? currentClientFingerprint(env as any).fingerprint : previous.clientFingerprintAtUse ?? null,
     };
     control().driveBackup = entry;
     deps.persistControl({ driveBackup: entry });
+    // تنبيه تعافٍ صريح (لا مجرد إسكات التنبيه): يُرسل مرة واحدة لكل نقطة استعادة،
+    // ويحمل دليل التعافي (نقطة الاستعادة + التحقق + التاريخ). لا ادعاء بلا نسخة متحققة.
+    if (succeeded) {
+      const hadFailure = previous.state === 'failed' || Boolean(previous.failureSince) || Boolean(previous.reason && previous.reason !== result?.reason);
+      if (hadFailure) {
+        const report = assessBackupRecovery({
+          nowMs: Date.now(),
+          lastSuccessAt: entry.lastSuccessAt,
+          lastRecoveryPointId: entry.lastRecoveryPointId,
+          lastSuccessVerified: entry.lastSuccessVerified,
+          lastResultState: entry.state,
+          failureSince: previous.failureSince ?? previous.at ?? null,
+          failureReason: previous.reason ?? null,
+          running: false,
+        });
+        if (report.verdict === 'recovered' && report.messageAr) {
+          notifyOwnerOnce(
+            'backup_recovered',
+            'عاد النسخ الاحتياطي للعمل',
+            `${report.messageAr} (${report.evidenceAr.slice(0, 4).join(' · ')})`,
+            'info',
+            `backup_recovered:${entry.lastRecoveryPointId ?? entry.lastSuccessAt ?? entry.at}`,
+            { persistent: true },
+          );
+        }
+      }
+    }
   }
 
   /**
@@ -542,7 +578,7 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
    * لا يُعلن الإشعار مُسلَّماً إن لم تُنشأ التنبيهة فعلاً (بلا ادّعاء).
    */
   const ALERT_DEDUP_MS = 6 * 60 * 60 * 1000;
-  function notifyOwnerOnce(kind: 'backup_failed' | 'database_stale', title: string, body: string, severity: 'warning' | 'critical', dedupKey: string, opts: { persistent?: boolean } = {}): { delivered: boolean; channel: string | null; error: string | null; deduped?: boolean } {
+  function notifyOwnerOnce(kind: 'backup_failed' | 'database_stale' | 'backup_recovered', title: string, body: string, severity: 'info' | 'warning' | 'critical', dedupKey: string, opts: { persistent?: boolean } = {}): { delivered: boolean; channel: string | null; error: string | null; deduped?: boolean } {
     if (!deps.notifyOwner) return { delivered: false, channel: null, error: 'notifier_unavailable' };
     const alerts = control().driveAlerts || {};
     const lastAt = Number(alerts[dedupKey]?.atMs || 0);
@@ -909,11 +945,26 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
         refreshToken: {
           stored: refreshTokenDiagnostic.stored,
           decryptable: refreshTokenDiagnostic.decryptable,
+          // شكل الرمز بعد الفك (ok/suspicious/empty) بلا أي قيمة: يمنع نسبة الرفض
+          // إلى «إلغاء الإذن» حين يكون الرمز المخزّن تالفاً/مقصوصاً أصلاً.
+          shape: refreshTokenDiagnostic.tokenShape ?? null,
           providerRefresh: refreshTokenDiagnostic.providerRefresh,
           reason: refreshTokenDiagnostic.reason,
           providerCode: refreshTokenDiagnostic.providerCode ?? null,
           httpStatus: refreshTokenDiagnostic.httpStatus ?? null,
         },
+        // السبب الجذري المفصول بدرجة يقين — بلا بيانات تعريف سرّية.
+        rootCause: (() => {
+          const r = explainDriveAuthRejection({
+            providerCode: refreshTokenDiagnostic.providerCode ?? null,
+            httpStatus: refreshTokenDiagnostic.httpStatus ?? null,
+            reason: refreshTokenDiagnostic.reason ?? null,
+            bindingStatus: tokenBinding.status,
+            tokenShape: refreshTokenDiagnostic.tokenShape ?? null,
+            clientIdSource: tokenBinding.currentClientIdSource ?? null,
+          });
+          return { code: r.rootCause, confidence: r.confidence, ownerAction: r.ownerAction, evidence: r.evidenceAr };
+        })(),
         // حقائق صادقة: هل أُثبت رمز التجديد فعلاً؟ وهل يلزم إعادة تفويض؟
         refreshTokenTested: refreshTested,
         refreshTokenUsable: refreshTested,

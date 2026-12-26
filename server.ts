@@ -757,6 +757,7 @@ import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, act
 import { evaluateNeonBudget, neonBudgetLimitCuHours, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
 import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult, isOwnerActionableBackupFailure } from "./engine/dr/autoBackup";
+import { backupIncidentClosable } from "./engine/dr/backupRecovery";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
 import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
@@ -16665,7 +16666,15 @@ function engineerSnapshot(): EngineerSnapshot {
       { key: "commercial", label: "العقل التجاري", cadenceMs: 10 * 60 * 1000 * usagePressureMultiplier(), lastRunAt: commercialLastRun?.at || null, active: commercialKillSwitchEnabled(), deferred: normalizeDeferralState(commercialDeferral).deferred },
       { key: "metrics", label: "مزامنة الأرقام", cadenceMs: METRICS_SYNC_INTERVAL_MS, lastRunAt: metricsSyncState.lastRunAt || null, active: true, deferred: false },
     ],
-    backup: { configured: Boolean(drControl.driveRefreshToken), level: fresh ? fresh.level : null, running: Boolean(dr?.running), lastSuccessAt: fresh ? fresh.lastSuccessAt : null, consecutiveFailures: Number(dr?.consecutiveFailures || 0) },
+    backup: {
+      configured: Boolean(drControl.driveRefreshToken),
+      level: fresh ? fresh.level : null,
+      running: Boolean(dr?.running),
+      lastSuccessAt: fresh ? fresh.lastSuccessAt : null,
+      consecutiveFailures: Number(dr?.consecutiveFailures || 0),
+      lastError: drControl.driveBackup?.reason || fresh?.lastError || null,
+      lastSuccessVerified: drControl.driveBackup?.lastSuccessVerified === true,
+    },
     metaFailing: Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>)
       .filter(([p, st]) => linked(p) && Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES)
       .map(([platform, st]) => ({ platform, code: st?.lastErrorCode ? String(st.lastErrorCode) : null, streak: Number(st?.consecutiveErrors || 0) })),
@@ -17180,7 +17189,23 @@ async function engineerTick(trigger: "schedule" | "manual" = "schedule"): Promis
     // بروتوكول الإغلاق: كل حادثة تُتذكَّر بعنوانها، وما زال منها يُغلق بتقرير ✅ (أصلحتُه / زال بعد إجراء
     // المالك / تعافى) — لا اختفاء صامت. أعطال السجل تُوثَّق في السجل نفسه (repair.closure) فلا تكرار هنا.
     trackIncidents(engineerState, incidents, nowMs);
-    const recovered = closeRecovered(engineerState, new Set(incidents.map((i) => i.key)), nowMs);
+    // بوابة دليل التعافي: حادثة النسخ لا تُغلق بزوال ظهورها (نسخة «قيد التشغيل» تُخفيها
+    // لحظياً) — تُغلق فقط بنسخة جديدة متحققة بعد بدء الحادثة.
+    const blockedClosures = new Set<string>();
+    {
+      const inc = (engineerState.incidents as any)["backup_stale"];
+      if (inc) {
+        const gate = backupIncidentClosable({
+          incidentFirstSeenAt: inc.firstSeenAt ? new Date(inc.firstSeenAt).toISOString() : null,
+          lastSuccessAt: drControl.driveBackup?.lastSuccessAt || null,
+          lastSuccessVerified: drControl.driveBackup?.lastSuccessVerified === true,
+          lastResultState: drControl.driveBackup?.state || null,
+          running: Boolean((drControl.driveAutoBackup as any)?.running),
+        });
+        if (!gate.canClose) blockedClosures.add("backup_stale");
+      }
+    }
+    const recovered = closeRecovered(engineerState, new Set(incidents.map((i) => i.key)), nowMs, blockedClosures);
     // دورة الإصلاح: حادثة لم تعد تظهر في الفحص الحي = تحقق فعلي بالزوال. يُغلق التصعيد ويُوثَّق.
     for (const c of recovered) {
       const cyc = engineerState.repairCycles[c.key];
@@ -24282,6 +24307,25 @@ app.get("/api/health", (_req, res) => {
     status: storageHealthy ? "ok" : "degraded",
     // كتلة عامة صريحة: هل توجد دورة فائتة؟ ولماذا؟ (بلا أي بيانات عميل).
     cycleHealth,
+    // حالة النسخ الاحتياطي (بلا أسرار): نجاح /healthz لا يعني أن النسخ يعمل.
+    // التنبيه الحقيقي يبقى في /api/dr/health وسجل الحوادث؛ هذه الكتلة تمنع قراءة
+    // «ok» من الصحة كدليل سلامة نسخ، وتكشف التوقف مبكراً لأي مراقب.
+    backup: (() => {
+      const f = backupFreshness(drControl.driveAutoBackup, Date.now());
+      const reason = String(drControl.driveBackup?.reason || f.lastError || "");
+      const auto = drControl.driveAutoBackup as any;
+      return {
+        configured: Boolean((drControl as any).driveRefreshToken || auto),
+        freshness: f.level,
+        lastSuccessAt: f.lastSuccessAt,
+        ageHours: f.ageHours,
+        lastError: f.lastError,
+        reauthRequired: /drive_reauth_required|invalid_grant|REAUTHORIZATION_NEEDED|unauthorized|no_refresh_token|refresh_token_undecryptable/i.test(reason),
+        lastSuccessVerified: drControl.driveBackup?.lastSuccessVerified === true,
+        consecutiveFailures: Number(auto?.consecutiveFailures || 0),
+        note: "نسخ Drive حالة مستقلة: /healthz يثبت حياة العملية فقط. الحكم الكامل في /api/dr/health.",
+      };
+    })(),
     aiEnabled: hasKey,
     timestamp: new Date().toISOString(),
     service: "Al-Gharabi AI Backend",
@@ -26538,6 +26582,19 @@ registerDriveRoutes(app, {
   notifyOwner: (input) => {
     try {
       const n = pushNotification("owner", input.kind, input.title, input.body, input.severity);
+      // التعافي يُرسل إلى قنوات المالك الخارجية (بريد + Telegram) لا يُسكت التنبيه فقط:
+      // كان الفشل يصل عبر طابور «backup_stale» ولا تصل رسالة تعافٍ أبداً.
+      if (input.kind === "backup_recovered") {
+        const point = String(drControl.driveBackup?.lastRecoveryPointId || drControl.driveBackup?.lastSuccessAt || "unknown");
+        recordOwnerAlert({
+          key: ownerAlertKey("backup_recovered", null, point),
+          kind: "backup_recovered",
+          platform: null,
+          title: input.title,
+          snippet: truncateAlertSnippet(input.body),
+          at: new Date().toISOString(),
+        });
+      }
       return { delivered: Boolean(n?.id), channel: "in_app_notification", error: n?.id ? null : "notification_not_created" };
     } catch (e) {
       return { delivered: false, channel: null, error: e instanceof Error ? e.name : "notifier_failed" };

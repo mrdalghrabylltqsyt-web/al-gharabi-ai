@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 256 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2033 فحصاً.
+**الأعداد الحالية:** `npm test` = 256 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2040 فحصاً.
 
 **العقل يقرأ المال: إشارات تجارية + رحلة موصولة بالأدلة + تعلّم من الربح (2026-12-25، Issue #216/PR #217):**
 كان العقل يرتّب أولوياته من الأعطال والجاهزية فقط، و`commercialJourney.ts` عقداً صافياً **غير موصول**. الآن:
@@ -64,6 +64,22 @@
 **المشرف لا يقول «مفوّض» لرمز مخزَّن رفضه Google:** `backup.auth` في `engine/ops/engineerPatrol.ts`
 يفشل بـ`driveReauthNeeded` (مصدره آخر فشل نسخ/تجديد محفوظ) وينصح بإعادة الربط، و`backup.fresh` يُتخطّى
 فلا يطلب دورة نسخ لا تصلح شيئاً. الاختبار: `test:dr-oauth-binding` (55 فحصاً) + 13 فحصاً في final-audit.
+
+**توقف النسخ 12 ساعة (2026-12-26، P0) — سبب مفصول بدرجة يقين + إغلاق بدليل + تنبيه تعافٍ:**
+الإنتاج أعلن `drive_reauth_required` بينما `/healthz`=200، والرمز المخزَّن **يُفكّ** بمفتاحه (`tokenEncryptionKey: valid`)
+ورد Google `400 invalid_grant` (لا `invalid_client`) ⇒ الاعتماد مقبول والرمز نفسه مرفوض. هذا **لا يثبت** «انتهى الرمز»:
+قد يكون أُبطل/انتهى (Testing = 7 أيام)، أو صُكّ بعميل OAuth آخر، أو تالفاً في التخزين.
+`engine/dr/backupRecovery.ts` (منطق حقيقي بلا شبكة ولا ساعة) يعطي حكماً واحداً للمالك والمهندس:
+`explainDriveAuthRejection` ⇒ `client_changed` **proven** فقط عند اختلاف بصمة العميل المحفوظة، و`token_shape_suspicious`
+عند رمز لا يشبه رموز Google (قبل نفي التلف لا يُنسب الرفض إلى الإلغاء)، و`credentials_rejected` لـ`invalid_client`،
+و`provider_unavailable` لـ5xx/مهل، و`revoked_or_expired` **likely** مع الفرضيتين مذكورتين — و`inspectRefreshTokenShape`
+في `tools/dr/drive-auth.mjs` يعلن `shape` بلا أي قيمة. `assessBackupRecovery`/`backupIncidentClosable`: لا تعافٍ ولا
+إغلاق حادثة `backup_stale` إلا بنجاح **جديد متحقق** بعد بدء الحادثة (نسخة «قيد التشغيل» أو نجاح غير متحقق لا يكفيان)،
+و`recordBackupResult` يحفظ `failureSince` و`lastSuccessVerified` و`clientFingerprintAtUse` (تكشف تبدّل العميل لاحقاً
+حتى للرموز الأقدم من ميزة بصمة العميل). `notifyOwnerOnce('backup_recovered')` يرسل **رسالة تعافٍ** إلى بريد/Telegram
+عبر طابور المالك (`kind: backup_recovered`) — كان التعافي يُسكت التنبيه فقط. `/api/health` صار يحمل كتلة `backup`
+(freshness/lastSuccessAt/reauthRequired/verified) بنصّ صريح أن `/healthz` لا يثبت النسخ. الاختبار: `test:backup-recovery`
+(40 فحصاً) + 7 فحوص `backup-*` في final-audit. **إعادة ربط Drive تبقى بيد المالك — لا تُعلن PASS قبل نسخة متحققة جديدة.**
 
 **مركز الاستعادة المستقل — اكتشاف البنية والنقاط (2026-12-25):** `no_structure` كان يُجمّع ثلاث حالات
 مختلفة: مجلد فرعي متأخر غائب (key-vault/staging/recovery)، جذر أُعيدت تسميته فلم يجده البحث بالاسم، أو جذر
@@ -344,7 +360,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2033 فحصاً)
+npm run final-audit    # node final-audit.mjs (2040 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
