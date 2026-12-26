@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { apiService } from '../../services/api';
 import { useApp } from '../../context/AppContext';
-import { ClipboardList, UserPlus, RefreshCw, CheckCircle2, Clock3, Plus, Trash2 } from 'lucide-react';
+import { ClipboardList, UserPlus, CheckCircle2, Clock3, Plus, Trash2 } from 'lucide-react';
 import { CommercialFollowUpsPanel } from './CommercialFollowUpsPanel';
 
 const statusLabels: Record<string,string> = { new:'جديد', contacted:'تم التواصل', qualified:'مؤهل', proposal:'عرض مقدم', won:'مكتمل', lost:'غير مكتمل' };

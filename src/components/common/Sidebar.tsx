@@ -12,7 +12,7 @@ import {
   searchNav,
   navBadgeTone,
 } from './navConfig';
-import type { NavLeaf, NavBranch, NavSection } from './navConfig';
+import type { NavSection } from './navConfig';
 
 // نُعيد التصدير حفاظاً على أي مستورد قديم (لا كسر للتبعيات).
 export type { NavLeaf, NavBranch, NavSection } from './navConfig';

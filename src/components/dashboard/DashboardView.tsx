@@ -4,14 +4,12 @@ import { useApp } from '../../context/AppContext';
 import { platformDestination, goToDestination } from '../common/destinations';
 import {
   Sparkles,
-  TrendingUp,
   Users,
   MessageSquare,
   ShieldCheck,
   CheckCircle,
   Clock,
   Package,
-  BadgePercent,
   Calendar,
   AlertTriangle,
   ArrowUpRight,

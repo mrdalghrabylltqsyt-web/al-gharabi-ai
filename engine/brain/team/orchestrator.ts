@@ -19,8 +19,12 @@ import {
   type TeamConflict, type TeamSession, type TeamSessionState,
 } from './types';
 import {
-  analysisAgent, criticAgent, decisionAgent, researchAgent, strategyAgent,
-  platformsInTask, type TeamContext,
+  analysisAgent,
+  criticAgent,
+  decisionAgent,
+  researchAgent,
+  strategyAgent,
+  type TeamContext,
 } from './agents';
 import { type Confidence, type TeamTruthState } from './truth';
 

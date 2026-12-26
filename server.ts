@@ -3,7 +3,6 @@ import express from "express";
 import path from "path";
 import crypto from "crypto";
 import fs from "fs";
-import zlib from "zlib";
 import dotenv from "dotenv";
 import { AiEngine, type AiUsageGuard } from "./engine/ai/engine";
 import { createGeminiProvider } from "./engine/ai/provider";
@@ -58,8 +57,8 @@ import {
   summarizeDecisionLedger, type DecisionLedger, type LedgerOutcomeKind,
 } from "./engine/brain/cognition/decisionLedger";
 import {
-  centralBrainAuthorityContract, CENTRAL_BRAIN_CAPABILITIES, CENTRAL_BRAIN_CAPABILITY_LABELS_AR,
-  ADVISOR_AGENT_IDS, CENTRAL_BRAIN_ID, CENTRAL_BRAIN_LABEL_AR,
+  centralBrainAuthorityContract,
+  CENTRAL_BRAIN_ID,
 } from "./engine/brain/consolidation";
 import { buildCentralBrainMandate } from "./engine/brain/mandate";
 import { buildCommercialSignals } from "./engine/brain/commercialSignals";
@@ -67,8 +66,8 @@ import { buildJourneyEvidence } from "./engine/brain/journeyEvidence";
 import { classifyCampaignOutcomes } from "./engine/brain/learning/campaignOutcomes";
 import { resolveProductFromPhoto } from "./engine/social/productPhotoIntake";
 import type { CognitiveBrainContext } from "./engine/brain/cognition/cognitiveLoop";
-import { escalateBrainDecision, type BrainEscalationHook } from "./engine/brain/team/brainEscalation";
-import { evaluateSixAgentAction, isAllowedSixAgentAction, SIX_AGENT_ALLOWED_ACTIONS, type StoredReplyPattern } from "./engine/brain/team/executionPolicy";
+import { escalateBrainDecision } from "./engine/brain/team/brainEscalation";
+import { isAllowedSixAgentAction, SIX_AGENT_ALLOWED_ACTIONS, type StoredReplyPattern } from "./engine/brain/team/executionPolicy";
 import { executeSixAgentAction, type DeterministicActionDeps } from "./engine/brain/team/deterministicActions";
 import { emptySixAgentAudit, recordSixAgentAudit, summarizeSixAgentAudit, normalizeSixAgentAudit, type SixAgentAuditState } from "./engine/brain/team/auditLog";
 import { isEscalationOpen, escalationReasonFor, type EscalationReason, type EscalationRecord } from "./engine/social/escalation";
@@ -108,8 +107,8 @@ import {
   monthKeyOf,
 } from "./engine/commercial/commercialSales";
 import { buildVerifiedLeadCohort } from "./engine/commercial/verifiedCohort";
-import { normalizeIqdAmount, isValidIqdAmount } from "./engine/commercial/money";
-import { resolveCampaignAttribution, buildCampaignFinance, type CampaignAttribution } from "./engine/commercial/campaignAttribution";
+import { normalizeIqdAmount } from "./engine/commercial/money";
+import { resolveCampaignAttribution, buildCampaignFinance } from "./engine/commercial/campaignAttribution";
 import { buildProfitStatement, buildProfitExpense, buildProfitReturn, normalizeProfitExpense, normalizeProfitReturn, type ProfitExpense, type ProfitReturnRecord } from "./engine/commercial/profitAccounting";
 import { auditLegacyFinanceSnapshot } from "./engine/commercial/legacyExclusions";
 import {
@@ -144,11 +143,9 @@ import { computeLiveDatabaseFingerprint } from "./engine/dr/dbBalance";
 import { buildSecretsBundle } from "./tools/dr/secret-crypto.mjs";
 import { buildRecoveryInformation, buildRecoveryInstructions } from "./tools/dr/cloud-lib.mjs";
 import { collectTrustedSourceTree } from "./tools/dr/cloud-sync.mjs";
-import { buildCentralBrainState, brainDiagnostics } from "./engine/brain/state";
-import { capabilityMatrix } from "./engine/brain/strategy/capabilityMatrix";
-import { defineGoal } from "./engine/brain/goals/goalEngine";
+import { brainDiagnostics } from "./engine/brain/state";
 import { emptyBrainMemory, upsertMemoryRecord, summarizeBrainMemory, toMemoryRecord, type BrainMemoryStoreState, type BrainMemoryRecord } from "./engine/brain/memory/store";
-import { buildRuntimeBrain, decisionHistoryToMemoryRecords, type RuntimeBrainInput, type RuntimeComment, type RuntimeReply, type RuntimePublish, type RuntimeWatcherEntry, type RuntimeConnection, type RuntimeVerifiedFact, type RuntimeDecisionContext, type StrategyStateSummary, buildRuntimeDecisionContext } from "./engine/brain/runtime";
+import { buildRuntimeBrain, decisionHistoryToMemoryRecords, type RuntimeBrainInput, type RuntimeComment, type RuntimeReply, type RuntimePublish, type RuntimeWatcherEntry, type RuntimeConnection, type RuntimeVerifiedFact, type StrategyStateSummary, buildRuntimeDecisionContext } from "./engine/brain/runtime";
 import {
   runBrainRuntimeCycle,
   buildBrainRuntimeStatus,
@@ -167,7 +164,7 @@ import type { AgentToolContext } from "./engine/agent/tools";
 import { AGENT_TOOLS } from "./engine/agent/tools";
 import { describeProviders } from "./engine/agent/providerRouter";
 import { PLATFORM_SPECS, platformSupports, hasRealConnector, credentialModeOf, isSupportedPlatform, buildAdapters } from "./engine/social/registry";
-import { toUnifiedSocialEvent, buildIngestionEngine, buildIraqiPersonaPrompt, buildIngestionMatrix, type ShowroomFacts, type UnifiedSocialEvent } from "./engine/social/ingestionEngine";
+import { toUnifiedSocialEvent, buildIngestionEngine, buildIraqiPersonaPrompt, type ShowroomFacts, type UnifiedSocialEvent } from "./engine/social/ingestionEngine";
 import { buildYouTubeSalesCorrelation } from "./engine/social/youtubeSalesCorrelation";
 import { sanitizePublicHealthPayload, findForbiddenPublicKeys, findDisallowedWatcherPublicKeys, sanitizePublicErrorMessage } from "./engine/social/healthPrivacy";
 import { reserveOperationRate } from "./engine/social/operationRateLimiter";
@@ -220,14 +217,10 @@ import {
   missingScopeDependenciesFromCsv,
   FACEBOOK_DIALOG_PATH,
   FACEBOOK_SIGNATURE_HEADER,
-  interpretPostGrounding,
   buildPostVisibilityDiagnosis,
   FACEBOOK_POST_GROUNDING_FIELDS,
   FACEBOOK_POST_GROUNDING_FALLBACK_FIELDS,
-  type FacebookPostGrounding,
-  type FacebookFieldRead,
   type FacebookFetch,
-  type FacebookPageIdentity,
   createFacebookFetch,
 } from "./engine/social/facebook";
 import {
@@ -236,21 +229,15 @@ import {
   INSTAGRAM_REQUIRED_SCOPES,
   INSTAGRAM_SIGNATURE_HEADER,
   INSTAGRAM_SUBSCRIBED_FIELDS_DEFAULT,
-  INSTAGRAM_PROFESSIONAL_ACCOUNT_TYPES,
-  INSTAGRAM_CONTAINER_READY_STATES,
-  INSTAGRAM_CONTAINER_FAILED_STATES,
   isInstagramContainerReady,
   isInstagramContainerFailed,
   resolveInstagramScopes,
   missingInstagramScopeDependenciesFromCsv,
   type InstagramFetch,
-  type InstagramLinkedPage,
   createInstagramFetch,
 } from "./engine/social/instagram";
 import {
   ThreadsClient,
-  THREADS_CONTAINER_READY_STATES,
-  THREADS_CONTAINER_FAILED_STATES,
   isThreadsContainerReady,
   isThreadsContainerFailed,
   type ThreadsFetch,
@@ -271,8 +258,6 @@ import {
   buildPhotoPostBody,
   isPlausibleTikTokClientKey,
   clientKeyFingerprint,
-  maskSecretValue,
-  classifyTikTokClientKeyError,
   tiktokCapabilityStatus,
   tiktokCapabilityNeedsAudit,
   TIKTOK_OPEN_API_BASE,
@@ -294,7 +279,6 @@ import {
   TIKTOK_TRUTHFUL_STATES,
   TIKTOK_STATE_LABELS_AR,
   TIKTOK_STATE_TONES,
-  type TikTokTruthfulState,
 } from "./engine/social/tiktokState";
 import {
   WhatsAppClient,
@@ -302,22 +286,17 @@ import {
   evaluateWhatsAppSend,
   normalizeWhatsAppInbound,
   parseWhatsAppStatuses,
-  classifyWhatsAppProviderError,
   whatsappPhoneNumberIdFromEnv,
   whatsappAccessTokenFromEnv,
   whatsappDefaultTemplateFromEnv,
   WHATSAPP_ENV_NAMES,
   WHATSAPP_MESSAGE_WINDOW_HOURS,
-  type WhatsAppSendDecision,
 } from "./engine/social/whatsapp";
 import {
   GoogleBusinessClient,
   createGoogleBusinessFetch,
   validateGoogleBusinessPost,
-  buildGoogleBusinessPostBody,
   parseLocationResourceName,
-  classifyGoogleBusinessError,
-  GOOGLE_BUSINESS_SUMMARY_MAX,
   type GoogleBusinessLocalPostInput,
 } from "./engine/social/googleBusiness";
 import {
@@ -336,16 +315,15 @@ import {
   isAccessTokenExpired,
   inspectLoginConfigId,
   resolveLoginConfigId,
-  isPlausibleLoginConfigId,
   LOGIN_CONFIG_ENV_NAMES,
   OAUTH_STATE_TTL_MS,
   INSTAGRAM_ONBOARDING_EXTRAS,
   parseInstagramTokenFragment,
 } from "./engine/social/oauth";
-import { PLATFORM_READINESS, readinessFor, readinessSummary } from "./engine/social/readiness";
+import { readinessFor, readinessSummary } from "./engine/social/readiness";
 import { buildReadinessDetails, computeAllPlatformStatuses, computePlatformStatus, controlSummary, type LiveConnection } from "./engine/social/operations";
 import { buildPublishReadinessRow, summarizePublishReadiness, type PublishReadinessRow } from "./engine/social/publishReadiness";
-import { inspectPlatformCredentials, CREDENTIAL_SPECS, GLOBAL_CREDENTIALS } from "./engine/social/credentials";
+import { inspectPlatformCredentials } from "./engine/social/credentials";
 import { decodeTokenKey, inspectTokenKeyFromEnv } from "./engine/social/tokenKey";
 import { resolvePublicUrl, isLocalHost } from "./engine/social/publicUrl";
 import { canSetContentStatusByRole, canEditContent } from "./engine/social/contentStatusPolicy";
@@ -364,7 +342,6 @@ import {
 } from "./engine/social/siteVerification";
 import { legalPageForPath } from "./engine/social/legalPages";
 import {
-  secretHeaderVerifier,
   hmacSignatureVerifier,
   isReplayOrDuplicate,
   isValidWebhookPayload,
@@ -377,7 +354,6 @@ import {
   canAutoReply,
   classifyComment,
   evaluateReplyGuard,
-  fingerprintReply,
   isSelfAuthored,
   type ReplyFactSet,
   type ReplyRecord,
@@ -396,12 +372,6 @@ import {
 } from "./engine/social/idempotencyStore";
 import {
   buildPublishRecord,
-  canTransition,
-  collectAvailableMetrics,
-  engagementRate,
-  metricAvailability,
-  publishPreflight,
-  type PublishState,
 } from "./engine/social/publishing";
 import {
   YOUTUBE_REQUIRED_SCOPES,
@@ -410,7 +380,6 @@ import {
   YOUTUBE_FORCE_SSL_SCOPE,
   YOUTUBE_CAPABILITY_MATRIX,
   YOUTUBE_PRIVACY_STATUSES,
-  YOUTUBE_COMMENT_SCAN_VIDEO_LIMIT,
   commentScanVideoLimitFromEnv,
   resolveYouTubeScopes,
   YouTubeClient,
@@ -419,11 +388,8 @@ import {
   youtubeTokenUrl,
   youtubeUploadBase,
   youtubeWatchUrl,
-  buildVideoInsertMetadata,
   validateVideoUploadInput,
   youtubeUploadFingerprint,
-  classifyVideoUploadResult,
-  checkOperationRateLimit,
   YOUTUBE_DEFAULT_CATEGORY_ID,
   resolveYouTubeReplyState,
   YOUTUBE_REPLY_LIFECYCLE_LABELS_AR,
@@ -437,14 +403,11 @@ import {
   resolveYouTubeState,
   youtubeOnlyModeEnabled,
   guardExternalOperationPlatform,
-  YOUTUBE_ONLY_PLATFORM,
   type YouTubeStateInput,
-  type YouTubeTruthfulState,
 } from "./engine/social/youtubeState";
 import {
   defaultYouTubeDelegation,
   normalizeYouTubeDelegation,
-  youtubeDelegationStatus,
   summarizeYouTubeDelegation,
   buildYouTubeDelegation,
   revokeYouTubeDelegation,
@@ -474,31 +437,26 @@ import {
   releaseDeferredEntries,
   validateCadenceMinutes,
   cadenceMinutesToMs,
-  WATCHER_DEFAULT_CADENCE_MINUTES,
   WATCHER_MIN_CADENCE_MINUTES,
   WATCHER_MAX_CADENCE_MINUTES,
   YOUTUBE_COMMENT_STAGES,
-  YOUTUBE_COMMENT_STAGE_LABELS_AR,
   isExplicitTerminalDecision,
   repairProcessedDecisionCodes,
   selectFollowUpCandidates,
   evaluateFollowUpEngagement,
   followUpBaselineDelayMsFromEnv,
-  FOLLOWUP_BASELINE_DELAY_MS,
-  type CommentDecisionCode,
   type YouTubeWatcherControls,
   type WatcherProcessedEntry,
   type YouTubeCommentStage,
   type WatcherOpportunity,
 } from "./engine/social/youtubeWatcher";
-import { evaluateCustomerSendGate, isAutomaticSendActor } from "./engine/social/sendApprovalGate";
+import { evaluateCustomerSendGate } from "./engine/social/sendApprovalGate";
 import { FIVE_PLATFORMS, buildFivePlatformReadiness, type FivePlatformInput } from "./engine/social/fivePlatformReadiness";
 import { normalizeOutboundApprovals, findPendingForTarget, findDecidedForTarget, applyApprovalOutcome, approvalExecutorFor, summarizeApprovalsByPlatform, preparesRepliesForApproval, OUTBOUND_STATUS_LABELS_AR, type OutboundApprovalRequest } from "./engine/social/outboundApprovals";
 import { createWatcherScheduler, type WatcherScheduler } from "./engine/social/youtubeWatcherScheduler";
 import {
   META_WATCHER_PLATFORMS,
   defaultMetaPollingState,
-  defaultMetaPlatformIngestStats,
   applyMetaReadOutcome,
   aggregateMetaReadErrors,
   metaReadErrorCode,
@@ -536,7 +494,6 @@ import {
   YouTubeQuotaLedger,
   resolveYouTubeDailyQuota,
   resolveYouTubeQuotaAlertThreshold,
-  inspectYouTubeDailyQuota,
   buildYouTubeQuotaStatus,
   youtubeQuotaAlertReason,
   canAffordYouTubeQuota,
@@ -574,7 +531,6 @@ import {
   WATCHER_REVIEW_ACTION_LABELS_AR,
   WATCHER_BRIEF_WINDOW_MS,
   type WatcherReviewOverride,
-  type WatcherReviewAction,
   type WatcherBriefMetric,
 } from "./engine/social/watcherReview";
 import {
@@ -586,7 +542,6 @@ import {
   matchVideoByFingerprint,
   reconcileUnknownUpload,
   isFutureSchedule,
-  canTransitionContent,
   isTerminalContentState,
   summarizeContentQueue,
   computeContentBriefCounts,
@@ -615,7 +570,6 @@ import {
   buildDeterministicYouTubeDescription,
   buildYouTubeDescriptionPrompt,
   verifyUploadedDescription,
-  buildDescriptionHashtags,
   type YouTubeDescriptionInput,
 } from "./engine/social/youtubeDescription";
 import {
@@ -630,7 +584,6 @@ import {
 } from "./engine/brain/projections";
 import {
   buildContentPlan,
-  adaptForPlatform,
   type ContentBrief,
 } from "./engine/social/contentIntelligence";
 import {
@@ -651,7 +604,6 @@ import {
 } from "./engine/social/replyDialogue";
 import {
   resolveInquiry,
-  type ResolveInquiryResult,
 } from "./engine/social/inquiryResolver";
 import {
   buildShowroomKnowledge,
@@ -663,7 +615,6 @@ import {
   installmentMonthsText,
   SHOWROOM_SEED_DEFAULT_MONTHS,
 } from "./engine/social/showroomSeed";
-import { extractInquiryAttributes } from "./engine/social/productMatch";
 import {
   conversationKey,
   createConversationState,
@@ -701,7 +652,6 @@ import {
   createStorageAdapter,
   isPooledPostgresEndpoint,
   isEphemeralHost,
-  storageWriteAccounting,
   storageReadAccounting,
   STORAGE_KEY_STATE,
   STORAGE_KEY_USAGE,
@@ -758,7 +708,6 @@ import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, act
 import { evaluateNeonBudget, neonBudgetLimitCuHours, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
 import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult, isOwnerActionableBackupFailure } from "./engine/dr/autoBackup";
-import { backupIncidentClosable } from "./engine/dr/backupRecovery";
 import { summarizePublishHealth, formatPublishLogLine } from "./engine/ops/publishHealth";
 import { realProductPhrases } from "./src/utils/productPhrases";
 import { LiveEventBuffer, classifyLogLine, auditToLiveEvent, buildLiveModules, buildLiveInsights, buildLiveCycles, platformAr, type LiveEventInput } from "./engine/ops/liveRoom";
@@ -770,7 +719,7 @@ import { repairProposals } from "./engine/ops/engineerRepairProposal";
 import { correlateIncident, correlationSummaryAr, categoryOfDefect, serviceForCategory, type DeployEvent, type TelemetrySignal, type ServiceNode, type IncidentForCorrelation, type KnownPattern, type IncidentCorrelation } from "./engine/ops/engineerCorrelation";
 import { planRemediation, type RemediationTask, type RemediationPlan } from "./engine/ops/engineerRemediation";
 import { evaluateDeployReadiness, evaluateOwnerEscalations, type DeployReadiness, type ReadinessDefect, type EscalationItem } from "./engine/ops/engineerReadiness";
-import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, slopePerHour, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
+import { PATROL_ORDER, COLLECTION_CAPS, COLLECTION_AR, inspectModule, healthScore, healthBreakdown, growthPerDay, type PatrolFacts, type ModuleInspection } from "./engine/ops/engineerPatrol";
 import { SecuritySentinel, resolveClientIdentity, classifyRequest, classifyResponse, maskIp, SECURITY_KIND_AR, SENTINEL_POLICY, type ClientIdentity, type SecurityEventKind } from "./engine/ops/securitySentinel";
 import { runGuardCanary, guardFailureLine, GUARD_PROBES, type GuardDeps, type GuardRound } from "./engine/ops/guardCanary";
 import { edgeTargets, judgeEdge, edgeRound, edgeFailureLine, edgeRemedy, EDGE_POLICY, hostOf, type EdgeRound, type EdgeHttpResult, type EdgeTlsResult } from "./engine/ops/edgeProbe";
@@ -788,6 +737,7 @@ import {
 } from "./engine/ops/repairCycle";
 import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal, ownerTokenNeeds, autoRenewable, shouldMarkReauth, keeperSummary, leadFor, fmtDur, type TokenState, type RenewalKind, type KeeperRun } from "./engine/ops/tokenKeeper";
 import { recoveryGate, blockedRecoveryNotes, clearedEvidenceFromGates, waitingAgeText, type RecoveryFacts } from "./engine/ops/engineerRecoveryGate";
+import { installAsyncRouteSafety } from "./engine/ops/asyncRoutes";
 import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, reauthPlatformOf, notificationFamilyKey, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
 import { buildOwnIdentity, customerVoices, type OwnIdentity } from "./engine/social/ownVoice";
 import { memoryPressureAlert, baselineSlopePerHour } from "./engine/ops/memoryWatch";
@@ -799,7 +749,7 @@ import { defaultOwnerTelegramPairing, normalizeOwnerTelegramPairing, newPairingC
 import { parseFacebookPostMetrics, parseInstagramMediaMetrics, parseGraphInsights, parseFollowers, upsertPerformanceRecords, summarizePlatformMetrics, type MetricValues } from "./engine/social/metricsSync";
 import { resolveInteractionProduct, productFactStatement, productNamedInText, type ProductResolution } from "./engine/social/productResolution";
 import { decideCoalescedWrite, type CoalesceMemo, USAGE_INDICATOR_VOLATILE_PATHS } from "./engine/ops/writeCoalescing";
-import { SESSION_TTL_MS, signSession, verifySession, type SessionPayload } from "./engine/auth/sessions";
+import { SESSION_TTL_MS, signSession, verifySession } from "./engine/auth/sessions";
 import { CHALLENGE_TTL_MS, issueChallengeCode, matchChallengeWindow } from "./engine/auth/challenge";
 import { isScheduleInFuture, normalizeScheduleInput, wallClockToEpoch } from "./src/utils/scheduleTime";
 // C1: دوال مساحة العمل الصافية مستخرجة إلى وحدة مستقلة (بلا تغيير سلوك).
@@ -942,6 +892,10 @@ async function loadDefectLedger(): Promise<void> {
 })();
 
 const app = express();
+// أمان المسارات غير المتزامنة: Express 4 لا يلتقط رفض الوعود، فمعالج `async` يرمي بعد
+// `await` يترك الطلب معلّقاً بلا رد ولا سبب ظاهر. التغليف يُمرّر الرفض إلى معالجة
+// الأخطاء المركزية أدناه (تصنيف + سجل أعطال + 500 منقّى) بلا تغيير أي مسار أو ترتيب.
+installAsyncRouteSafety(app);
 
 // N1 — سلامة العملية (تدقيق جنائي): `uncaughtException` يعني أن العملية في حالة
 // **غير معروفة** (أقفال معلّقة، كتابات نصف منجزة). الاستمرار بصمت يُخفي العطل عن
@@ -15895,16 +15849,11 @@ const LEGACY_ERP_ROUTE_PREFIXES: readonly string[] = Object.freeze([
 // المفتاح لكن **بشكل منفصل** عن عائلات ERP أعلاه: عائلات المبيعات/المالية/دليل العملاء
 // كانت مؤمّنة بفحص دور (owner/manager/staff)، لكنها خارج النطاق المعلن فيجب ألا تكون
 // ظاهرة/قابلة للوصول للمستخدم العادي. تفصيله في قسم «Scope Boundary» بـAGENTS.md.
-const OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES: readonly string[] = Object.freeze([
-  "/api/sales",
-  "/api/control/alerts",
-  "/api/control/customer-directory",
-  "/api/control/cashflow",
-  "/api/control/reconciliation",
-  "/api/control/daily-brief",
-]);
 // عائلات فرعية لكل تبويب تجاري — تُعزل منفصلةً لأن قرار المالك (2026-10-13) يسمح
 // بإعادة تفعيل تبويب المبيعات وغرفة العمليات مستقلّين عبر علمَين صريحين (fail-closed).
+// هاتان القائمتان هما المصدر الوحيد المُنفَّذ فعلاً في `isOutOfScopeLiveRouteRequest`؛
+// كانت هناك نسخة ثالثة غير مُستدعاة (`OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES`) تكرّر المسارات
+// الستة فتتباعد بصمت — حُذفت لأن الفحص كان يقرأها بدل القائمة المُنفَّذة.
 const SALES_ROUTE_PREFIXES: readonly string[] = Object.freeze(["/api/sales"]);
 const OPERATIONS_ROUTE_PREFIXES: readonly string[] = Object.freeze([
   "/api/control/alerts",

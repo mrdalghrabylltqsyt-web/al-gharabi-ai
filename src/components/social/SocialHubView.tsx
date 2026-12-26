@@ -14,8 +14,6 @@ import {
   Heart,
   TrendingUp,
   Calendar,
-  Layers,
-  Filter,
   ExternalLink,
   ShieldCheck,
   Globe,

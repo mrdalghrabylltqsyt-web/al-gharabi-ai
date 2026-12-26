@@ -3,14 +3,6 @@ import { useApp } from '../../context/AppContext';
 import {
   BarChart3,
   TrendingUp,
-  Eye,
-  Heart,
-  MessageCircle,
-  Share2,
-  Users,
-  Package,
-  BadgePercent,
-  Sparkles,
   RefreshCw,
 } from 'lucide-react';
 

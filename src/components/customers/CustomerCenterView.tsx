@@ -8,19 +8,9 @@ import {
   UserCheck,
   Send,
   CheckCircle,
-  AlertCircle,
-  Clock,
-  Phone,
-  UserPlus,
   RefreshCw,
   Search,
-  Filter,
-  Package,
-  ChevronRight,
-  ShieldCheck,
-  Building,
 } from 'lucide-react';
-import { SocialPlatformId, CustomerConversation } from '../../types';
 import { PlatformInboundPanel } from './PlatformInboundPanel';
 
 export const CustomerCenterView: React.FC = () => {

@@ -337,12 +337,30 @@ add('process-safety-module', fs.existsSync(path.join(root, 'engine/runtime/proce
 add('uncaught-exception-exits', /createProcessSafety\(/.test(server) && server.includes('processSafety.handleUncaughtException') && read('engine/runtime/processSafety.ts').includes('deps.exit(1)'), 'uncaughtException يُفرّغ ثم يُغلق ثم يخرج 1 (لا استمرار صامت)');
 add('unhandled-rejection-counted', server.includes('unhandledRejectionCount') && server.includes('processHealth: { unhandledRejectionCount'), 'unhandledRejection يُعدّ ويظهر في /api/readiness');
 add('process-safety-tests', fs.existsSync(path.join(root, 'engine/tests/process.safety.test.ts')) && read('package.json').includes('test:process-safety'), 'اختبار انحدار N1 مُسجّل');
+const asyncRoutesModule = fs.existsSync(path.join(root, 'engine/ops/asyncRoutes.ts')) ? read('engine/ops/asyncRoutes.ts') : '';
+add('async-route-rejection-forwarded', asyncRoutesModule.includes('export function installAsyncRouteSafety') && asyncRoutesModule.includes('export function wrapAsyncHandler') && /result\.then\(undefined, \(error: unknown\) => next\(error\)\)/.test(asyncRoutesModule) && asyncRoutesModule.includes('fn.length >= 4') && asyncRoutesModule.includes('Array.isArray((fn as any).stack)'), 'رفض معالج async يُمرَّر إلى next(error) (Express 4 لا يلتقطه)، بلا تغليف معالج الأخطاء ولا راوتر فرعي');
+add('async-route-safety-wired', (() => {
+  const created = server.indexOf('const app = express();');
+  const installed = server.indexOf('installAsyncRouteSafety(app)');
+  const firstRoute = server.search(/\napp\.(get|post|put|patch|delete|all)\(/);
+  return created >= 0 && installed > created && firstRoute > installed && server.includes('import { installAsyncRouteSafety } from "./engine/ops/asyncRoutes"');
+})(), 'الحماية مثبَّتة على التطبيق بعد إنشائه وقبل تسجيل أي مسار (لا مسار بلا حماية)');
+add('async-route-safety-tests', fs.existsSync(path.join(root, 'engine/tests/async.routes.test.ts')) && read('package.json').includes('test:async-routes') && read('package.json').includes('npm run test:async-routes'), 'اختبار انحدار: تعليق الطلب بلا الحماية و500 معها، ومضمَّن في سلسلة npm test');
 // N2 — إغلاق نظيف: server.close أولاً ثم تحرير الأقفال ثم التفريغ.
 add('shutdown-stops-intake-first', (() => { const s = server.indexOf('const shutdown = (signal: string)'); const e = server.indexOf('process.once("SIGTERM"', s); const b = s >= 0 && e > s ? server.slice(s, e) : ''; return b.includes('httpServer.close(') && b.indexOf('httpServer.close(') < b.indexOf('drainQueue()'); })(), 'الإغلاق يوقف الاستقبال (server.close) قبل تفريغ الكتابات');
 add('shutdown-releases-leases', (() => { const s = server.indexOf('const shutdown = (signal: string)'); const e = server.indexOf('process.once("SIGTERM"', s); const b = s >= 0 && e > s ? server.slice(s, e) : ''; return b.includes('releaseLease(watcherLease') && b.includes('releaseLease(commercialLease'); })(), 'الإغلاق يُحرّر أقفال الدوام صراحةً');
 add('shutdown-hard-exit-watchdog', /shutdown deadline — forcing exit/.test(server), 'شبكة أمان: SIGTERM لا يُعلّق العملية أبداً');
 add('process-shutdown-tests', fs.existsSync(path.join(root, 'engine/tests/process.shutdown.n2.test.ts')) && read('package.json').includes('test:process-shutdown'), 'اختبار انحدار N2 مُسجّل');
-add('platform-webhook-foundation', fs.existsSync(path.join(root, 'engine/social/webhook.ts')) && server.includes('hmacSignatureVerifier') && server.includes('secretHeaderVerifier'), 'أساس webhook موحّد (ترويسة سرّية + HMAC)');
+add('platform-webhook-foundation', (() => {
+  // كان يمرّ باستيراد ميت (`secretHeaderVerifier` غير مُستدعى) — الآن يتحقق من التحقق الفعلي:
+  // HMAC لفيسبوك/إنستغرام، وترويسة Telegram السرّية بزمن ثابت في مسار الوارد.
+  const webhookModule = fs.existsSync(path.join(root, 'engine/social/webhook.ts')) ? read('engine/social/webhook.ts') : '';
+  const telegramModule = read('engine/social/telegram.ts');
+  return webhookModule.includes('export function hmacSignatureVerifier')
+    && /hmacSignatureVerifier\(FACEBOOK_SIGNATURE_HEADER/.test(server)
+    && telegramModule.includes('export function verifyTelegramSecret')
+    && /verifyTelegramSecret\(\{[\s\S]{0,200}TELEGRAM_SECRET_HEADER/.test(server);
+})(), 'أساس webhook موحّد: HMAC موصول لفيسبوك/إنستغرام + ترويسة Telegram السرّية تُتحقق فعلياً في مسار الوارد (لا استيراد ميت)');
 add('webhook-hmac-raw-body', server.includes('req.rawBody = buf') && server.includes('x-hub-signature-256'), 'توقيع webhook يُحسب على الجسم الخام (لا إعادة تسلسل)');
 add('webhook-replay-guard', server.includes('isReplayOrDuplicate') && fs.existsSync(path.join(root, 'engine/social/webhook.ts')), 'حماية replay/idempotency للأحداث الواردة');
 add('unified-publish-capability', server.includes('CAPABILITY_NOT_SUPPORTED') && server.includes('EXTERNAL_SETUP_REQUIRED') && /async function executePlatformPublish[\s\S]{0,5000}analyzeBusinessClaims/.test(server) && /\/api\/platforms\/:platform\/publish[\s\S]{0,300}executePlatformPublish/.test(server), 'النشر الموحّد يعلن CAPABILITY_NOT_SUPPORTED/EXTERNAL_SETUP_REQUIRED ويمر عبر Content Safety');
@@ -886,7 +904,7 @@ const youtubeRoutes = read('engine/social/routes.ts');
 add('youtube-full-operation-modules', fs.existsSync(path.join(root, 'engine/social/youtubeState.ts')) && fs.existsSync(path.join(root, 'engine/social/youtubeLearning.ts')), 'وحدات الحالة الصادقة والتعلّم منفّذة في وحدات مستقلة قابلة للاختبار');
 add('youtube-video-upload-real', youtubeModule.includes('uploadVideo(') && /upload\/youtube\/v3\/videos\?uploadType=resumable/.test(youtubeModule) && server.includes('youtubeClient().uploadVideo('), 'رفع الفيديو حقيقي عبر videos.insert resumable (لا محاكاة)');
 add('youtube-video-update-real', youtubeModule.includes('async updateVideo(') && server.includes('/api/platforms/youtube/video-update'), 'تحديث الفيديو حقيقي عبر videos.update');
-add('youtube-publish-schedule-real', server.includes('buildVideoInsertMetadata') && /publishAt/.test(server) && youtubeModule.includes('publishAt'), 'النشر والجدولة عبر publishAt الحقيقي لدى YouTube (لا حقل داخلي)');
+add('youtube-publish-schedule-real', /buildVideoInsertMetadata\(input\.metadata\)/.test(youtubeModule) && youtubeModule.includes('publishAt') && /publishAt[\s\S]{0,200}publishAt/.test(youtubeModule), 'النشر والجدولة عبر publishAt الحقيقي لدى YouTube داخل وحدة الموصل نفسها (لا حقل داخلي ولا استيراد ميت في الخادم)');
 add('youtube-comments-read-real', youtubeModule.includes('listCommentThreads(') && server.includes('ingestYouTubeComment'), 'قراءة التعليقات الحقيقية عبر commentThreads.list مع تطبيع وتخزين');
 add('youtube-comment-reply-real', youtubeModule.includes('replyToComment(') && /comments\?part=snippet/.test(youtubeModule) && server.includes('/api/platforms/youtube/reply'), 'الرد الحقيقي عبر comments.insert بلا تسجيل تسليم بلا معرّف من Google');
 add('youtube-idempotency-single-source', server.includes('youtubeUploadFingerprint(') && server.includes('youtubeOperationKeySeen(') && server.includes('recordYouTubeOperationKey('), 'idempotency موحّد يمنع الرفع/الرد/النشر المزدوج');
@@ -3722,19 +3740,27 @@ add('watcher-advisory-not-authority',
     'بادئات أسطح ERP/CRM/المالية القديمة كلها معزولة (بما فيها catalog/tasks/business/suppliers/expenses/contracts/installments/executive)');
 
   // عائلات خارج النطاق (سوشيال + AI + تسويق) لكنها مستهلكة بواجهات: المبيعات والمالية/
-  // دليل العملاء. تُعزل بنفس المفتاح في قائمة منفصلة (`OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES`)
-  // عبر `isOutOfScopeLiveRouteRequest` الموصولة داخل كتلة fail-closed. يمنع هذا الحارس
-  // إعادة أي منها إلى الواجهة الظاهرة أو إخراجها من العزل.
+  // دليل العملاء. تُعزل بنفس المفتاح في قائمتين **مُنفَّذتين فعلاً** (SALES/OPERATIONS)
+  // عبر `isOutOfScopeLiveRouteRequest` الموصولة داخل كتلة fail-closed. الفحص يقرأ القائمتين
+  // المُنفَّذتين لا نسخة ثالثة غير مُستدعاة، فلا تتباعد المسارات بصمت.
   add('out-of-scope-live-routes-isolated', (() => {
-    const m = server.match(/const OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES[^=]*=\s*Object\.freeze\(\[([\s\S]*?)\]\)/);
-    if (!m) return false;
-    const list = m[1];
-    const required = ['/api/sales', '/api/control/alerts', '/api/control/customer-directory', '/api/control/cashflow', '/api/control/reconciliation', '/api/control/daily-brief'];
-    const allListed = required.every((p) => list.includes(`"${p}"`));
+    const grab = (name) => {
+      const m = server.match(new RegExp(`const ${name}[^=]*=\\s*Object\\.freeze\\(\\[([\\s\\S]*?)\\]\\)`));
+      return m ? m[1] : '';
+    };
+    const sales = grab('SALES_ROUTE_PREFIXES');
+    const operations = grab('OPERATIONS_ROUTE_PREFIXES');
+    const requiredSales = ['/api/sales'];
+    const requiredOperations = ['/api/control/alerts', '/api/control/customer-directory', '/api/control/cashflow', '/api/control/reconciliation', '/api/control/daily-brief'];
+    const allListed = requiredSales.every((p) => sales.includes(`"${p}"`)) && requiredOperations.every((p) => operations.includes(`"${p}"`));
     const matcherWired = server.includes('function isOutOfScopeLiveRouteRequest') &&
+      /for \(const prefix of SALES_ROUTE_PREFIXES\)/.test(server) &&
+      /for \(const prefix of OPERATIONS_ROUTE_PREFIXES\)/.test(server) &&
       /isOutOfScopeLiveRouteRequest\(String\(req\.url \|\| ""\)\)/.test(server);
-    return allListed && matcherWired;
-  })(), 'عائلات المبيعات/المالية/دليل العملاء خارج النطاق ومُعزَلة عبر isOutOfScopeLiveRouteRequest (404 SCOPE_DISABLED)');
+    // يكفي ألا توجد *تعريفات* مكرّرة؛ ذكر الاسم في تعليق توضيحي ليس نسخة ثانية.
+    const noDeadCopy = !/const OUT_OF_SCOPE_LIVE_ROUTE_PREFIXES\s*:/.test(server);
+    return allListed && matcherWired && noDeadCopy;
+  })(), 'عائلات المبيعات/المالية/دليل العملاء خارج النطاق ومُعزَلة عبر القوائم المُنفَّذة نفسها (404 SCOPE_DISABLED) بلا نسخة مكرّرة');
   add('out-of-scope-no-visible-consumer',
     // لا مكوّن داخل النطاق (ظاهر) يستهلك مسارات خارج النطاق — وإلا لكان العزل يكسر واجهة ظاهرة.
     (() => {

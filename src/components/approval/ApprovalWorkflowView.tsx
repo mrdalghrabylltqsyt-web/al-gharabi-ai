@@ -5,17 +5,13 @@ import { apiService } from '../../services/api';
 import {
   ShieldCheck,
   CheckCircle,
-  Clock,
   Edit3,
   Calendar,
   Send,
   Trash2,
   History,
-  Eye,
   Check,
-  X,
   FileCheck,
-  Share2,
 } from 'lucide-react';
 import { Post, PostStatus } from '../../types';
 import { defaultScheduleInput, wallClockInputValue, wallClockToEpoch } from '../../utils/scheduleTime';

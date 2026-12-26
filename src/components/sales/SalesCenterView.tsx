@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react';
 import {apiService} from '../../services/api';
 import {useApp} from '../../context/AppContext';
-import {Banknote,CheckCircle2,Plus,RefreshCw,ShoppingCart,Wallet} from 'lucide-react';
+import { Banknote, CheckCircle2, Plus, RefreshCw, ShoppingCart } from 'lucide-react';
 const money=(n:number)=>`${Math.round(n||0).toLocaleString('ar-IQ')} د.ع`;
 export const SalesCenterView:React.FC=()=>{
  const {showToast}=useApp(); const [sales,setSales]=useState<any[]>([]),[products,setProducts]=useState<any[]>([]),[loading,setLoading]=useState(false),[selected,setSelected]=useState<any>(null);
