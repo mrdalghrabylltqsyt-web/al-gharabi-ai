@@ -77,7 +77,7 @@ import {
   createCommercialLead, mergeCommercialInteraction, commercialLeadKey,
   requestsNegotiation, parseRequestedDiscountPercent, hasBuyingSignal,
   isRealCommercialQuestion,
-  nextFollowUpAt, isFollowUpDue, applyFollowUpSent, buildCommercialFollowUpText,
+  nextFollowUpAt, isFollowUpDue, applyFollowUpSent, buildCommercialFollowUpText, isWithinMetaMessageWindow,
   buildCommercialProposal, confirmCommercialProposal, rejectCommercialProposal,
   toCommercialLeadRow, summarizeCommercialLeads, commercialPublicBlock, normalizeCommercialLeads,
   estimateCommercialCycleCost,
@@ -740,7 +740,7 @@ import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal,
 import { recoveryGate, blockedRecoveryNotes, clearedEvidenceFromGates, waitingAgeText, type RecoveryFacts } from "./engine/ops/engineerRecoveryGate";
 import { installAsyncRouteSafety } from "./engine/ops/asyncRoutes";
 import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, reauthPlatformOf, notificationFamilyKey, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
-import { buildOwnIdentity, customerVoices, type OwnIdentity } from "./engine/social/ownVoice";
+import { buildOwnIdentity, customerVoices, isOwnVoice, type OwnIdentity } from "./engine/social/ownVoice";
 import { memoryPressureAlert, baselineSlopePerHour } from "./engine/ops/memoryWatch";
 import { LiveWaiters, LIVE_WAIT_MAX_MS } from "./engine/ops/liveWait";
 import { oauthFailPage } from "./engine/social/oauthFailPage";
@@ -6304,6 +6304,12 @@ async function executeMetaMessageReply(
     const comment = (workspace as any).socialComments.find((c: any) => c.platform === platform && c.externalId === externalId && c.kind === 'message');
     const targetRecipient = recipientId || String(comment?.replyTarget?.recipientId || '');
     if (!comment && !targetRecipient) return { status: 404, body: { success: false, error: `لا توجد رسالة ${platform === 'facebook' ? 'Facebook' : 'Instagram'} واردة بهذا المعرّف؛ لا إرسال بلا رسالة حقيقية.` } };
+    // حارس نافذة Meta (24 ساعة من آخر رسالة للعميل) — مصدر واحد. ردّنا لا يفتح
+    // النافذة؛ متابعة بعد 48 ساعة من ردّنا تقع خارجها، فتُحجب بلا أي نداء مزوّد
+    // بدل إرسال يخالف السياسة ويعرّض الصفحة للتقييد.
+    if (!isWithinMetaMessageWindow(comment?.createdAt ? String(comment.createdAt) : null, new Date().toISOString())) {
+      return { status: 409, body: { success: false, error: 'انتهت نافذة مراسلة Meta (24 ساعة من آخر رسالة للعميل)؛ لا إرسال آلي خارجها.', code: 'OUTSIDE_META_WINDOW', withinWindow: false } };
+    }
     const classification = classifyComment(commentText || text);
     if (!canAutoReply(classification)) return { status: 422, body: { success: false, error: classification.reviewReason || 'هذه الرسالة تستوجب مراجعة بشرية قبل أي رد.', classification, requiresHumanReview: true } };
 
@@ -10150,6 +10156,9 @@ function telegramPollingPublicStatus() {
   const receiveReady = sendReady && webhookSecretConfigured;
   return {
     ...block,
+    // لا «healthy» بلا اتصال موثق: دورة المعالجة قد تعمل على سجل محفوظ، لكن
+    // المنصة غير متصلة ⇒ الحالة degraded صراحةً، والحقول المنفصلة تفسّر السبب.
+    status: connected ? block.status : "degraded",
     lastError: watcherPublicError(block.lastError),
     platformConnection: conn?.status || "disconnected",
     providerVerified: Boolean(conn?.providerVerified),
@@ -10981,11 +10990,19 @@ async function recordCommercialInteraction(input: InboundInteraction): Promise<C
 }
 
 /** هل هذا التفاعل مؤهّل ليُسجَّل كعميل محتمل؟ (حقيقي، ليس سباماً، وليس حساب المعرض). */
-function isEligibleCommercialInteraction(input: InboundInteraction): boolean {
+function isEligibleCommercialInteraction(input: InboundInteraction, own: OwnIdentity = ownIdentityNow()): boolean {
   const cls: any = input.classification;
   if (cls?.isSpam === true) return false;
-  const ownNames = [String(workspace.showroom?.name || ''), 'معرض الغرابي'].map((n) => n.trim()).filter(Boolean);
-  if (input.customerName && isSelfAuthored(input.customerName, ownNames)) return false;
+  // صوت المعرض ليس زبوناً: الوسم الصريح، أو معرّف/اسم حساب متصل، أو نص مطابق لرد
+  // أرسله المعرض فعلاً. الاعتماد على اسم العرض وحده كان يمرّر تعليقات إنستغرام
+  // (اسم المستخدم ≠ اسم المعرض) وردود الصفحة بلا اسم، فتُنشئ عملاء وهميين.
+  if (isOwnVoice({
+    authorName: input.customerName,
+    authorId: input.authorId || null,
+    text: input.text,
+    selfAuthored: input.selfAuthored === true,
+    ownedByMe: input.ownedByMe === true,
+  }, own)) return false;
   if (!String(input.text || '').trim()) return false;
   // PR-S5: «زبون حقيقي فقط» — الـlead يُنشأ **فقط** مع سؤال حقيقي (سعر/قسط/توفر/نية
   // شراء/سؤال منتج). إيموجي فقط، أو مدح/تحية بلا سؤال ⇒ لا lead ولا مسودة (يبقى في
@@ -11059,7 +11076,10 @@ function incomingToInteraction(row: any, nowIso: string): InboundInteraction | n
       : `thread:${String(row.postExternalId || 'thread')}:${externalId}`);
   const product = resolveProductForPost(row.postExternalId || null);
   return {
-    externalId, platform, conversationId, customerName: row.authorName || null, text,
+    externalId, platform, conversationId, customerName: row.authorName || null,
+    authorId: row.authorId ? String(row.authorId) : null,
+    selfAuthored: row.selfAuthored === true, ownedByMe: row.ownedByMe === true,
+    text,
     at: String(row.createdAt || nowIso), fromCustomer: true,
     kind: isMessage ? 'message' : 'comment',
     replyTarget: isMessage
@@ -11162,6 +11182,7 @@ async function runCommercialBrainCycle(trigger: string): Promise<{ ok: boolean; 
       .filter((c: any) => ['facebook', 'instagram', 'whatsapp'].includes(String(c.platform || '').toLowerCase()))
       .slice(0, 200);
     const seen = new Set<string>();
+    const own = ownIdentityNow();
     for (const row of inboundRows) {
       if (commercialKillSignal) break; // إيقاف فوري (Kill Switch) — لا يُنتظر انتهاء الدورة.
       if (processed >= COMMERCIAL_MAX_PER_CYCLE) break;
@@ -11169,7 +11190,7 @@ async function runCommercialBrainCycle(trigger: string): Promise<{ ok: boolean; 
       if (!interaction) continue;
       if (seen.has(interaction.externalId)) continue;
       seen.add(interaction.externalId);
-      if (!isEligibleCommercialInteraction(interaction)) continue;
+      if (!isEligibleCommercialInteraction(interaction, own)) continue;
       processed += 1;
       const lead = await recordCommercialInteraction(interaction);
       // تفاوض صريح ⇒ احسمه (اقتراح/تصعيد) بلا إغلاق.
@@ -11459,7 +11480,10 @@ app.get("/api/commercial/inbox", requireOwner, (_req, res) => {
     // PR-S4: يُضاف سياق الزبون الكامل (اسم حقيقي/نص/منشور/رابط/آخر 5 تفاعلات).
     leads: commercialLeads.slice(0, 1000).map((l) => {
       const context = customerContextForLead(l, nowIso);
-      return { ...toCommercialLeadRow(l), key: l.key, customerName: context.authorName, context };
+      // سبب منع المتابعة (أو أهلّيتها) صريح للمالك — لا يُخفي «مستحقة» غير قابلة
+      // للإرسال خارج نافذة Meta، ولا يخلط تعليقاً عاماً برسالة خاصة.
+      const followUp = evaluateFollowUpEligibility({ lead: l, drafts: commercialDrafts, nowIso });
+      return { ...toCommercialLeadRow(l), key: l.key, customerName: context.authorName, context, followUp };
     }),
     drafts: commercialDrafts.slice(0, 1000).map(draftRowForOwner),
     summary: summarizeCommercialLeads(commercialLeads, nowIso),

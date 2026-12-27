@@ -168,14 +168,14 @@ function writeCleanBootState(): void {
     const sm = await (await fetch(`${BASE}/api/agent/commercial/send-mode`, { method: 'POST', headers: auth, body: JSON.stringify({ mode: 'auto' }) })).json();
     check('تبديل وضع الإرسال إلى auto ينجح', sm.success === true && sm.sendMode === 'auto', JSON.stringify(sm).slice(0, 160));
 
-    group('4) بعد التفعيل ⇒ المتابعة المستحقة تُسلَّم فعلاً بمعرّف Meta حقيقي');
+    group('4) بعد التفعيل ⇒ لا إرسال خارج نافذة Meta (24 ساعة)');
     const beforeOn = mockState.sentMessages.length;
     const runEnabled = await (await fetch(`${BASE}/api/agent/commercial/run`, { method: 'POST', headers: auth, body: '{}' })).json();
     check('الدورة تعمل بعد التفعيل', runEnabled.success === true, JSON.stringify(runEnabled));
-    check('أُرسلت متابعة واحدة (followUpsSent=1)', runEnabled.result?.followUpsSent === 1, JSON.stringify(runEnabled.result));
+    check('لا إرسال خارج النافذة (followUpsSent=0)', runEnabled.result?.followUpsSent === 0, JSON.stringify(runEnabled.result));
+    check('الحجب مُعلن (windowBlocked>=1)', Number(runEnabled.result?.windowBlocked || 0) >= 1, JSON.stringify(runEnabled.result));
     const sent = mockState.sentMessages.slice(beforeOn);
-    check('وصلت متابعة حقيقية كرسالة خاصة (PSID_CB)', sent.length === 1 && sent[0].recipientId === 'PSID_CB', JSON.stringify(sent));
-    check('معرّف رسالة المتابعة حقيقي من Meta', sent.length === 1 && /^mid\./.test(sent[0].messageId || ''), JSON.stringify(sent));
+    check('لم تصل أي متابعة لمزوّد Meta', sent.length === 0, JSON.stringify(sent));
     check('لم تُرسل متابعة كتعليق عام إطلاقاً', mockState.commentReplies.length === 0, JSON.stringify(mockState.commentReplies));
 
     group('5) الحالة المفعَّلة تصمد بعد restart');

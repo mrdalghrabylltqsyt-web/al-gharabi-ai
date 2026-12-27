@@ -156,6 +156,13 @@ function unitTests(): void {
   const storyPayload = { object: 'instagram', entry: [{ id: 'IG1', messaging: [{ sender: { id: 'U4' }, recipient: { id: 'IG1' }, timestamp: 1700000000000, message: { mid: 'S1', text: 'رد ستوري' } }] }] };
   check('رد الستوري يُطبَّع كرسالة', parseInstagramWebhook(storyPayload).events[0]?.kind === 'message');
 
+  const echoPayload = { object: 'instagram', entry: [{ id: 'IG1', messaging: [{ sender: { id: 'IG1' }, recipient: { id: 'U9' }, timestamp: 1700000000000, message: { mid: 'ECHO1', text: 'أهلاً، السعر مليون دينار', is_echo: true } }] }] };
+  const echoParsed = parseInstagramWebhook(echoPayload);
+  check('صدى رسالتنا الصادرة (is_echo) لا يُنتج حدثاً وارداً', echoParsed.events.length === 0, JSON.stringify(echoParsed.events));
+  check('الصدى يُعلن متجاهلاً بسببه', echoParsed.ignored.some((x) => x.reason === 'outbound_echo'));
+  const echoByIdPayload = { object: 'instagram', entry: [{ id: 'IG1', messaging: [{ sender: { id: 'IG1' }, recipient: { id: 'U9' }, timestamp: 1700000000000, message: { mid: 'ECHO2', text: 'رسالة صادرة بلا وسم' } }] }] };
+  check('مرسل الحدث = حساب المعرض ⇒ لا حدث وارد', parseInstagramWebhook(echoByIdPayload).events.length === 0);
+
   const otherPayload = { object: 'instagram', entry: [{ id: 'IG1', changes: [{ field: 'mentions', value: { id: 'M1' } }] }] };
   const po = parseInstagramWebhook(otherPayload);
   check('حدث غير مدعوم لا يُصنَّف تعليقاً', po.events.length === 0 && po.ignored.length >= 1);

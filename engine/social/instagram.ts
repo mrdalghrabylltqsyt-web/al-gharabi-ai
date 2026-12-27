@@ -256,6 +256,12 @@ export function parseInstagramWebhook(payload: any, igAccountOverride?: string |
       ignored.push({ reason: 'unsupported_change_field', field });
     }
     for (const m of Array.isArray(entry?.messaging) ? entry.messaging : []) {
+      // صدى رسائلنا الصادرة (`is_echo`) ليس رسالة عميل؛ معالجته كواردة تُنشئ
+      // عميلاً وهمياً وردّاً على ردّنا. Facebook يرشّحه صراحةً، وInstagram لم يكن.
+      if (m?.message?.is_echo === true) {
+        ignored.push({ reason: 'outbound_echo', field: 'messaging' });
+        continue;
+      }
       const text = String(m?.message?.text ?? '').trim();
       const externalId = m?.message?.mid;
       if (!text || !externalId) {
@@ -263,6 +269,11 @@ export function parseInstagramWebhook(payload: any, igAccountOverride?: string |
         continue;
       }
       const senderId = m?.sender?.id ? String(m.sender.id) : null;
+      // دفاع ثانٍ: مرسل الحدث هو حساب المعرض نفسه ⇒ صدى صادر وليس زبوناً.
+      if (senderId && igAccountId && senderId === String(igAccountId)) {
+        ignored.push({ reason: 'outbound_echo', field: 'messaging' });
+        continue;
+      }
       const recipientId = m?.recipient?.id ? String(m.recipient.id) : igAccountId;
       events.push({
         kind: 'message',

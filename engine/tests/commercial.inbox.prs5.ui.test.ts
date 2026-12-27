@@ -33,7 +33,9 @@ group('2) قسم «متابعات» مطوي افتراضياً');
 check('حالة الطيّ موجودة', ui.includes('followUpsOpen') && ui.includes('setFollowUpsOpen'));
 check('القيمة الابتدائية false (مطوي)', /useState\(false\)/.test(ui) && ui.includes('const [followUpsOpen, setFollowUpsOpen] = useState(false)'));
 check('يُفتح بالضغط فقط (toggle)', ui.includes('setFollowUpsOpen((v) => !v)'));
-check('عنوان قسم المتابعات موجود', ui.includes('متابعات (24/72)'));
+check('عنوان قسم المتابعات يقول «قابلة للإرسال» لا 24/72', ui.includes('متابعات قابلة للإرسال') && !ui.includes('متابعات (24/72)'));
+check('يعرض المحجوب بنافذة Meta من ملخص الخادم', ui.includes('followUpsBlockedWindow') && ui.includes('محجوبة بنافذة Meta 24 ساعة'));
+check('بطاقة الزبون تعرض سبب منع المتابعة', ui.includes('OUTSIDE_META_WINDOW') && ui.includes('متابعة محجوبة'));
 
 group('3) زر «رفض الكل في هذا القسم» مع تأكيد');
 check('الزر موجود في القسمين', (ui.match(/رفض الكل في هذا القسم/g) || []).length >= 2);

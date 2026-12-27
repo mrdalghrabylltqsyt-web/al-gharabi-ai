@@ -134,22 +134,27 @@ function main(): void {
   // تعليق عام (kind=comment) ⇒ لا متابعة إطلاقاً.
   check('تعليق عام ⇒ PUBLIC_COMMENT_NO_FOLLOWUP',
     evaluateFollowUpEligibility({ lead: priceLead, drafts: [], nowIso: NOW }).code === 'PUBLIC_COMMENT_NO_FOLLOWUP');
-  // رسالة خاصة: رد المعرض قبل 49 ساعة، الزبون ساكت، داخل النافذة ⇒ مؤهّل.
+  // رسالة خاصة: رد المعرض قبل 49 ساعة، لكن آخر رسالة للعميل قبل 50 ساعة ⇒
+  // **خارج نافذة Meta 24 ساعة**؛ ردّنا لا يفتح النافذة. لا متابعة آلية.
   const reply49 = { ...msgLead, lastBusinessReplyAt: iso(49 * H) };
-  check('رسالة خاصة + رد معرض قبل 49س + الزبون ساكت ⇒ مؤهّل',
-    evaluateFollowUpEligibility({ lead: reply49, drafts: [], nowIso: NOW }).code === 'ELIGIBLE');
+  check('رسالة خاصة + رد معرض قبل 49س والعميل صامت 50س ⇒ OUTSIDE_META_WINDOW',
+    evaluateFollowUpEligibility({ lead: reply49, drafts: [], nowIso: NOW }).code === 'OUTSIDE_META_WINDOW');
+  // داخل النافذة فعلاً: آخر رسالة للعميل قبل ساعتين، وردّنا بعدها بساعة ⇒ مؤهّل.
+  const replyRecent = { ...msgLead, lastCustomerInteractionAt: iso(2 * H), lastBusinessReplyAt: iso(H) };
+  check('رسالة خاصة داخل نافذة Meta (عميل 2س، ردنا 1س) ⇒ مؤهّل',
+    evaluateFollowUpEligibility({ lead: replyRecent, drafts: [], nowIso: NOW }).code === 'ELIGIBLE');
   // خارج نافذة المتابعة (بعد 80 ساعة من ردّنا) ⇒ لا متابعة.
   const reply80 = { ...msgBase({ at: iso(90 * H) }), lastBusinessReplyAt: iso(80 * H) };
   check('خارج نافذة المراسلة ⇒ OUTSIDE_META_WINDOW',
     evaluateFollowUpEligibility({ lead: reply80, drafts: [], nowIso: NOW }).code === 'OUTSIDE_META_WINDOW');
   // المحادثة حيّة: الزبون ردّ بعد رد المعرض ⇒ لا متابعة.
-  const liveLead = { ...reply49, lastCustomerInteractionAt: iso(2 * H) };
+  const liveLead = { ...replyRecent, lastCustomerInteractionAt: iso(H), lastBusinessReplyAt: iso(2 * H) };
   check('ردّ الزبون بعد رد المعرض ⇒ CONVERSATION_LIVE',
     evaluateFollowUpEligibility({ lead: liveLead, drafts: [], nowIso: NOW }).code === 'CONVERSATION_LIVE');
   // متابعة واحدة فقط: مسودة متابعة قائمة ⇒ لا ثانية.
-  const oneDraft = draft({ id: 'm1', leadId: msgLead.id, leadKey: msgLead.key, purpose: 'follow_up', kind: 'message', externalId: 'msg1', recipientId: 'PSID9' });
+  const oneDraft = draft({ id: 'm1', leadId: replyRecent.id, leadKey: replyRecent.key, purpose: 'follow_up', kind: 'message', externalId: 'msg1', recipientId: 'PSID9' });
   check('متابعة واحدة قائمة ⇒ لا ثانية (FOLLOWUP_ONCE)',
-    evaluateFollowUpEligibility({ lead: reply49, drafts: [oneDraft], nowIso: NOW }).code === 'FOLLOWUP_ONCE');
+    evaluateFollowUpEligibility({ lead: replyRecent, drafts: [oneDraft], nowIso: NOW }).code === 'FOLLOWUP_ONCE');
   // القواعد القديمة تبقى سارية.
   const staleLead = leadFrom('كم سعر؟', { at: iso(20 * D) });
   check('20 يوماً ⇒ لا متابعة (STALE_BEYOND_7_DAYS)',
