@@ -196,6 +196,19 @@ group('8) الصفّ والملخص والكتلة العامة (بلا بيان
   check('الصفّ يحمل حالة المتابعة', typeof row.followUpLabelAr === 'string' && row.followUpLabelAr.length > 0);
   const summary = summarizeCommercialLeads([lead], hoursLater(1));
   check('الملخص يحسب الإجمالي وهذا التوزيع', summary.total === 1 && summary.byStage.QUALIFIED === 1);
+  // تعليق عام مستحق زمنياً: لا متابعة عليه، ويُعدّ «غير قابل للتنفيذ» لا «مستحقاً».
+  const dueComment: CommercialLead = {
+    ...lead,
+    kind: 'comment',
+    lastBusinessReplyAt: hoursLater(-48),
+    lastCustomerInteractionAt: hoursLater(-49),
+  };
+  const commentSummary = summarizeCommercialLeads([dueComment], hoursLater(1));
+  check('تعليق عام مستحق ⇒ followUpsDue=0 وnotActionable=1', commentSummary.followUpsDue === 0 && commentSummary.followUpsNotActionable === 1, JSON.stringify(commentSummary));
+  // رسالة خاصة مستحقة لكن نافذة Meta انتهت: محجوبة بالنافذة لا مستحقة.
+  const dueMessage: CommercialLead = { ...dueComment, kind: 'message' };
+  const messageSummary = summarizeCommercialLeads([dueMessage], hoursLater(1));
+  check('رسالة مستحقة خارج نافذة Meta ⇒ blocked=1 وdue=0', messageSummary.followUpsDue === 0 && messageSummary.followUpsBlockedWindow === 1, JSON.stringify(messageSummary));
   const pub = commercialPublicBlock([lead], hoursLater(1));
   check('الكتلة العامة: أرقام فقط بلا اسم/نص عميل', !('customerName' in pub) && !('lastCustomerText' in pub) && (pub as any).leads === 1);
   check('الكتلة العامة تعلن عدم التنفيذ الخارجي وعدم إغلاق بلا بشر', pub.executesExternalActions === false && pub.closesDealWithoutHuman === false);

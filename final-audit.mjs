@@ -6862,8 +6862,10 @@ add('watcher-advisory-not-authority',
     read('engine/commercial/leadQualification.ts').includes('isWithinMetaMessageWindow(lead.lastCustomerInteractionAt, nowIso)') &&
     server.includes('if (!isWithinMetaMessageWindow(comment?.createdAt ? String(comment.createdAt) : null, new Date().toISOString()))') &&
     read('engine/commercial/commercialBrain.ts').includes('followUpsBlockedWindow') &&
+    read('engine/commercial/commercialBrain.ts').includes('followUpsNotActionable') &&
+    read('engine/tests/commercial.brain.test.ts').includes('followUpsNotActionable') &&
     read('engine/tests/customer.journey.e2e.test.ts').includes("'الرسالة القديمة خارج نافذة Meta بسبب صريح'"),
-    'المتابعة تُقاس من آخر رسالة للعميل (24 ساعة) لا من ردّنا؛ تُفصل «مستحقة» عن «قابلة للإرسال» ويُحجب الإرسال بلا نداء مزوّد');
+    'المتابعة تُقاس من آخر رسالة للعميل (24 ساعة) لا من ردّنا؛ تُفصل «مستحقة» عن «قابلة للإرسال» وتعليقات عامة غير قابلة للمتابعة، ويُحجب الإرسال بلا نداء مزوّد');
   add('customer-journey-regression-tests',
     pkg.scripts['test:customer-journey'] === 'tsx engine/tests/customer.journey.e2e.test.ts' &&
     read('package.json').includes('npm run test:customer-journey'),
