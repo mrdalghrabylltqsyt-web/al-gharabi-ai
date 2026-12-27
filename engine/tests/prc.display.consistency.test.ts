@@ -115,7 +115,8 @@ const read = (p: string) => fs.readFileSync(path.join(root, p), 'utf8');
   const server = read('server.ts');
   const routes = read('engine/social/routes.ts');
   check('C2: مصدر واحد effectivePlatformConnection معرّف', /function effectivePlatformConnection\(/.test(server));
-  check('C2: Telegram لا «متصل» بلا اعتماد موصل فعّال', /platform === "telegram"[\s\S]{0,200}telegramConnectorConfigured\(\)/.test(server));
+  // الاتصال يعني القدرة على الإرسال (رمز البوت + مفتاح التشفير)؛ سرّ الاستقبال بعد مستقل.
+  check('C2: Telegram لا «متصل» بلا اعتماد إرسال فعّال', /platform === "telegram"[\s\S]{0,200}telegramSendConfigured\(\)/.test(server) && /function telegramReceiveConfigured\(\)/.test(server));
   check('C2: يُعلن reauth_needed عند فقد الاعتماد', /status: "reauth_needed", providerVerified: false/.test(server));
   check('C2: مسارات السوشيال تقرأ المصدر الواحد', /deps\.effectiveConnection \? deps\.effectiveConnection\(platform\)/.test(routes));
   check('C2: safeConnection يقرأ المصدر الواحد', /function safeConnection\(platform: string\) \{ const c:any=effectivePlatformConnection\(platform\)/.test(server));

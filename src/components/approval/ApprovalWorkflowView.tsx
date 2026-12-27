@@ -22,6 +22,7 @@ export const ApprovalWorkflowView: React.FC = () => {
   const {
     posts,
     products,
+    platforms,
     updatePostStatus,
     updatePostContent,
     deletePost,
@@ -281,10 +282,22 @@ export const ApprovalWorkflowView: React.FC = () => {
                         const tone = st.tone === 'ok' ? 'bg-emerald-950/50 border-emerald-500/30 text-emerald-300'
                           : st.tone === 'pending' ? 'bg-amber-950/40 border-amber-500/30 text-amber-300'
                           : 'bg-rose-950/40 border-rose-500/30 text-rose-300';
+                        // الحالة المحفوظة نتيجة محاولة سابقة، لا وصف الاتصال الحالي.
+                        // نعرض وقتها والاتصال الآن منفصلين حتى لا يُقرأ NOT_CONNECTED
+                        // القديم عطلاً قائماً على منصة متصلة.
+                        const nowConnected = platforms.find((p) => p.platform === pf || p.id === pf)?.status === 'connected';
+                        const staleNotConnected = r?.code === 'NOT_CONNECTED' && nowConnected;
                         return (
-                          <div key={pf} className={`px-3 py-1.5 rounded-xl border text-[11px] flex items-center gap-2 ${tone}`}>
-                            <span className="font-bold uppercase">{pf}</span>
-                            <span className="opacity-90">{st.label}</span>
+                          <div key={pf} className={`px-3 py-1.5 rounded-xl border text-[11px] flex flex-col gap-0.5 ${tone}`}>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold uppercase">{pf}</span>
+                              <span className="opacity-90">{st.label}</span>
+                            </div>
+                            <div className="flex items-center gap-2 flex-wrap opacity-80 text-[10px]">
+                              {r?.at && <span>آخر محاولة: {fmtDateTime(r.at)}</span>}
+                              <span>الحالة الآن: {nowConnected ? 'متصل' : 'غير متصل'}</span>
+                              {staleNotConnected && <span className="font-bold">— محاولة سابقة قبل الربط، ليست حالة راهنة</span>}
+                            </div>
                           </div>
                         );
                       })}

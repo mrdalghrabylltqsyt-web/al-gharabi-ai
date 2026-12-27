@@ -452,6 +452,7 @@ import {
 } from "./engine/social/youtubeWatcher";
 import { evaluateCustomerSendGate } from "./engine/social/sendApprovalGate";
 import { FIVE_PLATFORMS, buildFivePlatformReadiness, type FivePlatformInput } from "./engine/social/fivePlatformReadiness";
+import { buildPlatformTruth, summarizePlatformTruth, publishAttemptStaleForCurrentConnection, type PlatformTruthInput, type PlatformTruthRow } from "./engine/social/platformStatusTruth";
 import { normalizeOutboundApprovals, findPendingForTarget, findDecidedForTarget, applyApprovalOutcome, approvalExecutorFor, summarizeApprovalsByPlatform, preparesRepliesForApproval, OUTBOUND_STATUS_LABELS_AR, type OutboundApprovalRequest } from "./engine/social/outboundApprovals";
 import { createWatcherScheduler, type WatcherScheduler } from "./engine/social/youtubeWatcherScheduler";
 import {
@@ -2063,10 +2064,17 @@ const WORKSPACE_MAX_PUBLISH_RECORDS = 5000;
 const WORKSPACE_MAX_SOCIAL_CONVERSATIONS = CONVERSATION_STATE_MAX;
 
 // Migration guard: a post is never considered externally published merely because
-// an old/local record said so. Until a real provider execution receipt exists,
-// legacy "published" records are downgraded to approved.
+// an old/local record said so. But a real provider receipt must survive restarts —
+// otherwise every boot downgraded genuinely published posts to "approved" while
+// publishRecords still proved the publish, so two panels showed two truths.
+const postHasProviderReceipt = (post: any): boolean => {
+  const results = post?.platformPublishResults && typeof post.platformPublishResults === "object" ? Object.values(post.platformPublishResults) as any[] : [];
+  if (results.some((r) => r && r.state === "published" && Boolean(r.providerPostId || r.externalVideoId || r.providerPublishId))) return true;
+  const records = Array.isArray((workspace as any).publishRecords) ? (workspace as any).publishRecords as any[] : [];
+  return records.some((r) => r && r.postId === post?.id && !r.simulated && (r.state === "published" || r.state === "scheduled") && Boolean(r.providerPostId || r.externalVideoId || r.providerPublishId));
+};
 for (const post of workspace.posts) {
-  if (post?.status === "published") {
+  if (post?.status === "published" && !postHasProviderReceipt(post)) {
     post.status = "approved";
     delete post.publishedAt;
   }
@@ -3162,7 +3170,11 @@ function logTelegramWebhook(event: { updateId: number | null; externalId?: strin
   console.log(parts.join(" "));
 }
 /** هل موصل Telegram الحقيقي مكتمل الإعداد الآن؟ */
-function telegramConnectorConfigured(): boolean { return Boolean(telegramBotToken() && telegramWebhookSecret()); }
+// الإرسال يحتاج رمز البوت + مفتاح فكّ التوكن؛ الاستقبال يحتاج سرّ webhook منفصلاً.
+// دمجهما كان يجعل منصة تُعلن «غير متصلة» لأن قناة الاستقبال وحدها ناقصة، أو «متصلة» للاستقبال بلا سرّ.
+function telegramSendConfigured(): boolean { return Boolean(telegramBotToken() && tokenKeyBytes()); }
+function telegramReceiveConfigured(): boolean { return Boolean(telegramWebhookSecret()); }
+function telegramConnectorConfigured(): boolean { return telegramSendConfigured() && telegramReceiveConfigured(); }
 
 /**
  * C2: مصدر واحد لحالة اتصال المنصات المقروءة في الواجهات.
@@ -3173,7 +3185,7 @@ function telegramConnectorConfigured(): boolean { return Boolean(telegramBotToke
 function effectivePlatformConnection(platform: string): PlatformConnection | null {
   const c = platformConnections.get(platform) as PlatformConnection | undefined;
   if (!c) return null;
-  if (platform === "telegram" && c.status === "connected" && c.providerVerified === true && !telegramConnectorConfigured()) {
+  if (platform === "telegram" && c.status === "connected" && c.providerVerified === true && !telegramSendConfigured()) {
     return { ...c, status: "reauth_needed", providerVerified: false } as PlatformConnection;
   }
   return c;
@@ -4789,7 +4801,8 @@ function savePlatformConnections() {
  * انقطاعها السابقة «محلولة تلقائياً» (مقروءة + وقت الحل) — بلا حذف.
  */
 function resolveReauthNotificationsForConnected(): number {
-  const connected = new Set(Array.from(platformConnections.values()).filter((c: any) => c?.status === "connected").map((c: any) => String(c.platform)));
+  // إغلاق تنبيه الانقطاع يتطلب اتصالاً موثقاً، لا حالة محفوظة فقط.
+  const connected = new Set(Array.from(platformConnections.values()).filter((c: any) => c?.status === "connected" && c?.providerVerified === true).map((c: any) => String(c.platform)));
   if (!connected.size) return 0;
   const at = new Date().toISOString();
   let n = 0;
@@ -4811,7 +4824,12 @@ function loadPlatformConnections() {
   }
 }
 loadPlatformConnections();
-function connectedPlatformIds() { return Array.from(platformConnections.values()).filter(x => x.status === "connected").map(x => x.platform); }
+function connectedPlatformIds() {
+  // «متصل» في أي عدّاد = الحالة الفعلية + تحقّق المزوّد، لا مجرد status محفوظ.
+  return SUPPORTED_PLATFORMS
+    .map((p: any) => String(p.id))
+    .filter((id) => { const c: any = effectivePlatformConnection(id); return Boolean(c?.status === "connected" && c?.providerVerified === true); });
+}
 // القدرة تُقرأ من سجل الموصلات مباشرةً، فلا تعتمد على أي قائمة موازية.
 function hasCapability(platform: string, capability: string) { return platformSupports(platform, capability); }
 
@@ -5099,7 +5117,7 @@ function youtubeHealthState() {
     tokenRefreshable: Boolean(stored?.access_token) && Boolean(stored?.refresh_token) && Boolean(youtubeOAuthConfig()?.clientId && youtubeOAuthConfig()?.clientSecret),
     connectorConfigured: youtubeConnectorConfigured(),
     realConnector: hasRealConnector("youtube"),
-    connected: conn?.status === "connected",
+    connected: conn?.status === "connected" && conn?.providerVerified === true,
     providerVerified: conn?.providerVerified === true,
     // الحالة الصادقة (مفردات موحّدة) + وضع التشغيل المركّز.
     operationalState: truthful.state,
@@ -5192,7 +5210,7 @@ function brainScheduleSuggestion() {
 function brainConnections(): RuntimeConnection[] {
   return SUPPORTED_PLATFORMS.map((p: any) => {
     const c: any = platformConnections.get(p.id);
-    return { platform: p.id as PlatformId, connected: c?.status === "connected", verified: c?.providerVerified === true, accountName: c?.accountName ?? null };
+    return { platform: p.id as PlatformId, connected: c?.status === "connected" && c?.providerVerified === true, verified: c?.providerVerified === true, accountName: c?.accountName ?? null };
   });
 }
 
@@ -7251,7 +7269,7 @@ app.get("/api/platforms/tiktok/status", authenticateToken, async (req,res)=>{
     stateTone: truthful.tone,
     stateReason: truthful.reason,
     nextAction: truthful.nextAction,
-    connected: conn?.status==="connected",
+    connected: conn?.status==="connected" && verified === true,
     providerVerified: verified,
     accountId: stored?.openId||null,
     accountName: stored?.displayName||null,
@@ -7712,7 +7730,7 @@ function youtubeOperationGuard(): { ok: boolean; status?: number; code?: string;
   if (!c?.clientId || !c?.clientSecret || !tokenKeyBytes()) {
     return { ok: false, status: 503, code: "CONNECTOR_NOT_READY", error: "موصل YouTube غير مهيأ (بيانات Google أو مفتاح التشفير ناقص)." };
   }
-  const conn: any = platformConnections.get("youtube");
+  const conn: any = effectivePlatformConnection("youtube");
   if (!conn || conn.status !== "connected" || conn.providerVerified !== true) {
     return { ok: false, status: 409, code: "NOT_CONNECTED", error: "قناة YouTube غير متصلة باتصال موثق؛ لا يمكن تنفيذ أي عملية خارجية." };
   }
@@ -9658,7 +9676,7 @@ async function generateWatcherReply(input: {
 
 /** هل الرد على هذه المنصة جاهز فعلاً الآن (اتصال موثق + موصل حقيقي)؟ */
 function metaReplyReady(platform: MetaPlatform): { ready: boolean; code?: string; reason?: string } {
-  const conn: any = platformConnections.get(platform);
+  const conn: any = effectivePlatformConnection(platform);
   if (!conn || conn.status !== "connected" || conn.providerVerified !== true) {
     return { ready: false, code: "NOT_CONNECTED", reason: `${platform} غير متصل باتصال موثق.` };
   }
@@ -9681,7 +9699,7 @@ async function runMetaWatcherCycle(trigger: string): Promise<{ ok: boolean; trig
   let newDetected = 0, replied = 0, escalated = 0, skipped = 0, failed = 0, deferred = 0;
   try {
     for (const platform of META_WATCHER_PLATFORMS) {
-      const conn: any = platformConnections.get(platform);
+      const conn: any = effectivePlatformConnection(platform);
       if (!conn || conn.status !== "connected" || conn.providerVerified !== true) continue;
       const fetched = await fetchMetaInboundComments(platform);
       // فشل سحب التعليقات (قراءة فقط) لا يمنع معالجة الرسائل الواردة عبر webhook
@@ -10117,7 +10135,37 @@ function applyTelegramPollingStateSnapshot(raw: any): void {
 /** حالة عامة لمراقب Telegram (حقول تقنية فقط — بلا اسم/نص عميل) للنقطتين العامتين. */
 function telegramPollingPublicStatus() {
   const block = telegramPollingPublicBlock(telegramPollingState);
-  return { ...block, lastError: watcherPublicError(block.lastError) };
+  // «دورة المعالجة تعمل» ليست «المنصة متصلة»: كانت الكتلة تقول healthy بينما
+  // الاتصال disconnected، فيقرأ المالك نجاحاً وهمياً. الحالتان تُعلنان منفصلتين.
+  const conn: any = effectivePlatformConnection("telegram");
+  const connected = Boolean(conn?.status === "connected" && conn?.providerVerified === true);
+  const lastInboundAt = (() => {
+    try {
+      const snap: any = ingestionEngineSnapshot();
+      return (snap?.summary?.perPlatformLastAt || snap?.health?.lastIngestionPerPlatform || {}).telegram || null;
+    } catch { return null; }
+  })();
+  const sendReady = connected && telegramSendConfigured();
+  const webhookSecretConfigured = telegramReceiveConfigured();
+  const receiveReady = sendReady && webhookSecretConfigured;
+  return {
+    ...block,
+    lastError: watcherPublicError(block.lastError),
+    platformConnection: conn?.status || "disconnected",
+    providerVerified: Boolean(conn?.providerVerified),
+    sendReady,
+    webhookSecretConfigured,
+    receiveReady,
+    receiveChannel: "webhook",
+    lastInboundAt,
+    note: block.status === "healthy" && !connected
+      ? "دورة المعالجة تعمل، لكن Telegram غير متصل باتصال موثق: لا إرسال ولا استقبال فعلي حتى يتم الربط."
+      : connected && !sendReady
+        ? "الاتصال محفوظ لكن الإرسال غير مهيّأ (رمز البوت/مفتاح التشفير ناقص)."
+        : sendReady && !webhookSecretConfigured
+          ? "الإرسال مهيّأ، لكن الاستقبال متوقف: سرّ webhook غير مضبوط."
+          : block.note,
+  };
 }
 
 /** حالة مراقب Telegram الكاملة للمالك (تتضمّن السجل التفصيلي — مسار محمي فقط). */
@@ -10140,7 +10188,9 @@ function normalizeTelegramWatcherControlsForCycle() {
 
 /** هل مراقب Telegram جاهز للرد فعلاً (اتصال موثق)؟ لا إرسال بلا اتصال. */
 function telegramReplyReady(): { ready: boolean; code?: string; reason?: string } {
-  const conn: any = platformConnections.get("telegram");
+  // الحالة الفعلية: بوت مضبوط + اتصال موثّق. الحالة الخام وحدها قد تقول «متصل»
+  // بينما مفتاح البوت غاب، فيُعلن جاهزية إرسال غير قابلة للتنفيذ.
+  const conn: any = effectivePlatformConnection("telegram");
   if (!conn || conn.status !== "connected" || conn.providerVerified !== true) {
     return { ready: false, code: "NOT_CONNECTED", reason: "Telegram غير متصل باتصال موثق." };
   }
@@ -10163,7 +10213,7 @@ async function runTelegramWatcherCycle(trigger: string): Promise<{ ok: boolean; 
   const controls = normalizeTelegramWatcherControlsForCycle();
   let newDetected = 0, replied = 0, escalated = 0, skipped = 0, failed = 0, deferred = 0;
   try {
-    const conn: any = platformConnections.get("telegram");
+    const conn: any = effectivePlatformConnection("telegram");
     const connected = conn && conn.status === "connected" && conn.providerVerified === true;
     // لا قراءة خارجية (سحب DM) هنا: مصدر الاستقبال هو webhook، فنعالج السجل المحفوظ
     // الحقيقي فقط. غياب الاتصال لا يمنع المعالجة لكنه يمنع الرد (replyReady).
@@ -11874,6 +11924,18 @@ async function decideOutboundApproval(id: string, kindRaw: unknown, textRaw: unk
   return { status: 200, body: { success: true, sent: true, providerReplyId: out.providerReplyId, approval: row, note: 'أُرسل الرد عبر المنفّذ المركزي وثُبّت بمعرّف من المزوّد.' } };
 }
 
+/**
+ * آخر سجل نشر حقيقي لمنصة (الأحدث زمنياً) — لا «أول عنصر في المصفوفة».
+ * السجلات تُدفَع في المقدمة عادةً، لكن الاعتماد على الترتيب وحده يجعل محاولة
+ * قديمة تبدو حالة راهنة بعد إعادة الربط. الترتيب هنا بالوقت الفعلي.
+ */
+function latestPublishRecordFor(platform: string): any | null {
+  const records = ((((workspace as any).publishRecords || []) as any[])).filter((r) => r && r.platform === platform && !r.simulated);
+  if (!records.length) return null;
+  const at = (r: any) => Date.parse(String(r?.executedAt || r?.createdAt || r?.at || "")) || 0;
+  return records.slice().sort((a, b) => at(b) - at(a))[0] || null;
+}
+
 /** جاهزية المنصات الخمس المربوطة — من الحالة الحقيقية فقط (بلا شبكة ولا أسرار). */
 function fivePlatformReadinessReport() {
   const nowMs = Date.now();
@@ -11883,7 +11945,7 @@ function fivePlatformReadinessReport() {
   const ytControls = normalizeWatcherControls(watcherState.controls);
   const metaControls = normalizeMetaWatcherControlsForCycle();
   const inputs: FivePlatformInput[] = FIVE_PLATFORMS.map((platform) => {
-    const conn: any = platformConnections.get(platform);
+    const conn: any = effectivePlatformConnection(platform);
     const spec: any = SUPPORTED_PLATFORMS.find((x: any) => x.id === platform);
     const caps = (['publish', 'comments', 'comment_reply', 'messages', 'message_reply', 'analytics'] as const).filter((c) => hasCapability(platform, c));
     let read: FivePlatformInput['read'] = { attempted: false, ok: null, lastIngestAt: null, errorCode: null, error: null };
@@ -11897,7 +11959,9 @@ function fivePlatformReadinessReport() {
     }
     const watcher = platform === 'youtube' ? { enabled: ytControls.enabled, paused: ytControls.paused, autoReply: ytControls.autoReply }
       : platform === 'tiktok' ? null : { enabled: metaControls.enabled, paused: metaControls.paused, autoReply: metaControls.autoReply };
-    const last = records.find((r) => r?.platform === platform) || null;
+    // آخر محاولة نشر فعلية فقط (الأحدث زمنياً). فشل وقع قبل الربط الحالي يُعلَّم
+    // «سابق للربط» فلا يُعرض حالة راهنة (جذر تناقض NOT_CONNECTED على منصة متصلة).
+    const last = latestPublishRecordFor(platform);
     const m = mp[platform];
     const issue = m ? (m.error || (m.issues ? Object.entries(m.issues).map(([k, v]) => `${k}x${v}`).join(',') : null) || null) : null;
     const ap = byPlatform[platform] || { pending: 0, oldestPendingAt: null, sent24h: 0 };
@@ -11906,7 +11970,12 @@ function fivePlatformReadinessReport() {
       connected: Boolean(conn && conn.status === 'connected' && conn.providerVerified === true),
       capabilities: caps, read, watcher,
       approvals: { pending: ap.pending, oldestPendingAt: ap.oldestPendingAt, sent24h: ap.sent24h },
-      lastPublish: { at: last?.executedAt || null, ok: last ? last.state !== 'failed' : null, code: last?.code || null },
+      lastPublish: {
+        at: last?.executedAt || last?.createdAt || null,
+        ok: last ? (last.state !== 'failed' && Boolean(last.providerPostId || last.externalVideoId || last.providerPublishId)) : null,
+        code: last?.code || null,
+        staleForCurrentConnection: publishAttemptStaleForCurrentConnection(last?.executedAt || last?.createdAt || null, conn?.connectedAt || null),
+      },
       metrics: m ? { posts: Number(m.posts || 0), withMetrics: Number(m.withMetrics || 0), issue } : null,
     };
   });
@@ -11923,14 +11992,17 @@ function platformEvidenceReport() {
   const five: any = (() => { try { return fivePlatformReadinessReport(); } catch { return { platforms: [] }; } })();
   const fiveBy = new Map<string, any>(((five?.rows || []) as any[]).map((p: any) => [String(p.platform), p]));
   const tokens = (() => { try { return tokenStates(); } catch { return [] as TokenState[]; } })();
-  const records: any[] = ((workspace as any).publishRecords || []) as any[];
   const rows = SUPPORTED_PLATFORMS.map((p: any) => {
     const id = String(p.id);
-    const conn: any = platformConnections.get(id);
+    const conn: any = effectivePlatformConnection(id);
     const tok: any = tokens.find((t) => t.id === id);
     const fr: any = fiveBy.get(id);
     const readLine = (fr?.lines || []).find((l: any) => l.key === 'read') || null;
-    const lastPublish = records.find((r) => r?.platform === id) || null;
+    const lastPublish = latestPublishRecordFor(id);
+    const publishAt = lastPublish?.executedAt || lastPublish?.createdAt || null;
+    // فشل سابق للربط الحالي تاريخ لا حالة راهنة — لا يُضاف إلى أسباب «غير تشغيلية».
+    const publishStale = lastPublish?.state === 'failed'
+      && publishAttemptStaleForCurrentConnection(publishAt, conn?.connectedAt || null);
     const reasons: string[] = [];
     if (!conn) reasons.push('لا اتصال مسجّل: لم يكتمل OAuth لهذه المنصة.');
     else if (conn.status !== 'connected') reasons.push(`حالة الاتصال «${conn.status}»${conn.lastError ? `: ${conn.lastError}` : ''}.`);
@@ -11938,7 +12010,7 @@ function platformEvidenceReport() {
     if (tok?.accessExpiresAt && tok.accessExpiresAt < nowMs) reasons.push(`رمز الوصول انتهى في ${new Date(tok.accessExpiresAt).toISOString()}.`);
     if (readLine && readLine.state === 'blocked') reasons.push(`آخر قراءة فشلت: ${String(readLine.detail || '').slice(0, 140)}.`);
     if (fr?.state === 'blocked' && !reasons.length) reasons.push('جاهزية المنصة محجوبة — راجع مركز ربط المنصات.');
-    if (lastPublish && lastPublish.state === 'failed') reasons.push(`آخر نشر فشل (${lastPublish.code || 'خطأ'}).`);
+    if (lastPublish?.state === 'failed' && !publishStale) reasons.push(`آخر نشر فشل (${lastPublish.code || 'خطأ'}).`);
     if (id === 'tiktok') reasons.push('TikTok: الاتصال قد يكون قائماً لكن النشر العام مقيّد بمراجعة التطبيق (public/terms/privacy/OAuth مجمّدة).');
     const verified = Boolean(conn && conn.status === 'connected' && conn.providerVerified === true);
     return {
@@ -11953,7 +12025,11 @@ function platformEvidenceReport() {
         tokenExpiresAt: tok?.accessExpiresAt ? new Date(tok.accessExpiresAt).toISOString() : null,
         renewal: tok?.renewal || null, hasRefreshToken: Boolean(tok?.hasRefreshToken), appConfigured: tok?.appConfigured !== false,
         lastRead: fr?.read || null,
-        lastPublish: lastPublish ? { at: lastPublish.executedAt || null, state: lastPublish.state || null, code: lastPublish.code || null } : null,
+        lastPublish: lastPublish ? {
+          at: publishAt, state: lastPublish.state || null, code: lastPublish.code || null,
+          // يُعلن صراحةً أنه تاريخ لا حالة راهنة — فلا يُقرأ NOT_CONNECTED كعطل قائم.
+          staleForCurrentConnection: publishStale,
+        } : null,
       },
     };
   });
@@ -11966,6 +12042,155 @@ function platformEvidenceReport() {
     note: 'connected=true فقط عند status=connected وproviderVerified=true من المزوّد. لا يُدّعى اتصال بلا إثبات.',
   };
 }
+
+/** دليل القراءة الحقيقي لكل منصة من مراقبها — بلا نداء شبكة ولا كتابة. */
+function platformReadEvidence(platform: string): PlatformTruthInput['read'] {
+  const per: Record<string, string> = (() => {
+    try {
+      const snap: any = ingestionEngineSnapshot();
+      return (snap?.summary?.perPlatformLastAt || snap?.health?.lastIngestionPerPlatform || {}) as Record<string, string>;
+    } catch { return {}; }
+  })();
+  const lastAt = per[platform] || null;
+  if (platform === 'youtube') {
+    return { attempted: Boolean(watcherState.lastPollAt), ok: watcherState.lastError ? false : (watcherState.lastPollAt ? true : null), lastAt, errorCode: null, error: watcherState.lastError ? String(watcherState.lastError).slice(0, 200) : null };
+  }
+  if (platform === 'facebook' || platform === 'instagram') {
+    const st: any = (metaPollingState.platformStats as any)?.[platform] || {};
+    return { attempted: Boolean(st.lastOkAt || st.lastError || metaPollingState.lastPollAt), ok: Number(st.consecutiveErrors || 0) > 0 ? false : (st.lastOkAt ? true : null), lastAt: st.lastIngestAt || lastAt, errorCode: st.lastErrorCode || null, error: st.lastError || null };
+  }
+  if (platform === 'threads') {
+    return { attempted: Boolean(threadsReadStatus.lastAttemptAt), ok: threadsReadStatus.ok, lastAt: threadsReadStatus.lastIngestAt || lastAt, errorCode: threadsReadStatus.code, error: threadsReadStatus.error };
+  }
+  if (platform === 'telegram') {
+    // دورة المعالجة ليست قراءة مزوّد: نجاح القراءة يتطلب حدثاً وارِداً فعلياً.
+    return { attempted: Boolean(telegramPollingState.lastPollAt), ok: telegramPollingState.lastError ? false : (lastAt ? true : null), lastAt, errorCode: null, error: telegramPollingState.lastError ? String(telegramPollingState.lastError).slice(0, 200) : null };
+  }
+  if (platform === 'whatsapp') {
+    return { attempted: Boolean(lastAt), ok: lastAt ? true : null, lastAt, errorCode: null, error: null };
+  }
+  return { attempted: false, ok: null, lastAt, errorCode: null, error: null };
+}
+
+/** نتيجة سجل النشر: نجاح بمعرّف مزوّد فقط، وفشل صريح، وما بينهما غير محسوم. */
+function publishOutcomeOf(rec: any): boolean | null {
+  if (!rec) return null;
+  const state = String(rec.state || '');
+  const hasProviderId = Boolean(rec.providerPostId || rec.externalVideoId || rec.providerPublishId);
+  if (state === 'failed') return false;
+  if (state === 'published' || state === 'scheduled') return hasProviderId ? true : null;
+  if (state === 'publishing' || state === 'unknown_needs_reconciliation') return null;
+  return hasProviderId ? true : null;
+}
+
+/**
+ * تقرير «حقيقة حالة المنصة»: يفصل سبعة معانٍ في صف واحد لكل منصة، ويعلن
+ * العائق الواحد بيد المالك. لا يخترع اتصالاً ولا يحوّل فشلاً تاريخياً إلى حالة راهنة.
+ */
+function platformStatusTruthReport() {
+  const nowMs = Date.now();
+  const tokens = (() => { try { return tokenStates(); } catch { return [] as TokenState[]; } })();
+  const ingestionSnapshot: any = (() => { try { return ingestionEngineSnapshot() as any; } catch { return {}; } })();
+  const ingestion: any = ingestionSnapshot?.health || {};
+  const channels: Record<string, 'webhook' | 'polling' | 'none'> = (ingestion?.channels || {}) as any;
+  // آخر استقبال لكل منصة يعيش في الملخّص لا في كتلة الصحة — قراءته من المكان
+  // الخطأ كانت تجعل الدليل الوارد غير مرئي فتُعلن الاستقبال «محجوباً» بلا سبب.
+  const lastIngest: Record<string, string> = (ingestionSnapshot?.summary?.perPlatformLastAt || ingestion?.lastIngestionPerPlatform || {}) as any;
+  const rows: PlatformTruthRow[] = SUPPORTED_PLATFORMS.map((spec: any) => {
+    const id = String(spec.id);
+    const conn: any = effectivePlatformConnection(id);
+    const readiness: any = publicProviderReadiness(id);
+    const tok: any = tokens.find((t) => t.id === id);
+    const latest = latestPublishRecordFor(id);
+    const caps: readonly string[] = Array.isArray(spec.capabilities) ? spec.capabilities : [];
+    const accessExpiresAt = tok?.accessExpiresAt ?? null;
+    const noTokenModel = id === 'x' || id === 'snapchat';
+    return buildPlatformTruth({
+      platform: id,
+      name: spec.name || spec.displayName || id,
+      capabilities: caps,
+      configured: Boolean(readiness?.configured),
+      missing: Array.isArray(readiness?.missing) ? readiness.missing : [],
+      authorization: {
+        tokenStored: Boolean(tok?.hasToken),
+        refreshable: Boolean(tok?.hasRefreshToken) || tok?.renewal === 'extend_before_expiry',
+        expired: accessExpiresAt != null && accessExpiresAt < nowMs,
+        providerVerified: Boolean(conn?.providerVerified),
+        notApplicable: noTokenModel,
+      },
+      connection: {
+        status: (conn?.status === 'connected' || conn?.status === 'reauth_needed') ? conn.status : 'disconnected',
+        providerVerified: Boolean(conn?.providerVerified),
+        accountName: conn?.accountName || null,
+        connectedAt: conn?.connectedAt || null,
+      },
+      read: platformReadEvidence(id),
+      publish: {
+        attempted: Boolean(latest),
+        ok: publishOutcomeOf(latest),
+        lastAt: latest?.executedAt || latest?.createdAt || null,
+        code: latest?.code || null,
+        providerPostId: latest?.providerPostId || latest?.externalVideoId || latest?.providerPublishId || null,
+      },
+      receive: {
+        channel: channels[id] || 'none',
+        lastAt: lastIngest[id] || null,
+        configured: id === 'telegram' ? telegramReceiveConfigured() : true,
+      },
+      nowMs,
+    });
+  });
+
+  // نطاق كل عدّاد معلن صراحةً — لا رقمان مختلفان لنفس الاسم بلا تفسير.
+  const posts: any[] = ((workspace as any).posts || []) as any[];
+  const publishRecords: any[] = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated);
+  const queue: any[] = Array.isArray(contentQueue) ? contentQueue as any[] : [];
+  const jobCount = (s: string) => automationJobs.filter((j: any) => j.status === s).length;
+  const counts = {
+    posts: {
+      total: posts.length,
+      published: posts.filter((p) => p?.status === 'published').length,
+      scheduled: posts.filter((p) => p?.status === 'scheduled').length,
+      review: posts.filter((p) => p?.status === 'review' || p?.status === 'approved').length,
+      draft: posts.filter((p) => p?.status === 'draft' || p?.status === 'edited').length,
+      scopeAr: 'منشورات مساحة العمل (posts) بكل الحالات — قد يشمل مسودات ومراجعات لم تُنشر.',
+    },
+    publishRecords: {
+      total: publishRecords.length,
+      verified: publishRecords.filter((r) => publishOutcomeOf(r) === true).length,
+      failed: publishRecords.filter((r) => publishOutcomeOf(r) === false).length,
+      undetermined: publishRecords.filter((r) => publishOutcomeOf(r) === null).length,
+      scopeAr: 'سجلات محاولات النشر الفعلية (بلا محاكاة) — محاولة لكل زر نشر، لا منشور لكل فكرة.',
+    },
+    contentQueue: {
+      total: queue.length,
+      byState: queue.reduce((acc: Record<string, number>, item: any) => { const k = String(item?.state || 'unknown'); acc[k] = (acc[k] || 0) + 1; return acc; }, {}),
+      scopeAr: 'طابور محتوى YouTube (عناصر جاهزة/مسودات) — ليس عدد منشورات ولا عدد محاولات نشر.',
+    },
+    automationJobs: {
+      total: automationJobs.length, queued: jobCount('queued'), approved: jobCount('approved'), ready: jobCount('ready'), failed: jobCount('failed'),
+      scopeAr: 'مهام الأتمتة في النظام — ليست منشورات ولا طابور محتوى.',
+    },
+    approvals: {
+      pending: outboundApprovals.filter((r) => r.status === 'pending').length,
+      scopeAr: 'ردود جاهزة بانتظار قرار المالك — ليست منشورات.',
+    },
+    explanationAr: 'الأعداد تختلف لأن النطاق مختلف: posts = كل المنشورات، publishRecords = محاولات نشر فعلية، contentQueue = عناصر طابور المحتوى، automationJobs = مهام الأتمتة.',
+  };
+
+  return {
+    generatedAt: new Date().toISOString(),
+    projectVersion: PROJECT_VERSION,
+    summary: summarizePlatformTruth(rows),
+    platforms: rows,
+    counts,
+    note: 'سبعة معانٍ منفصلة: جاهزية الكود ≠ الإعداد ≠ التفويض ≠ الاتصال ≠ القراءة ≠ النشر ≠ الاستقبال. فشل نشر قبل الربط الحالي تاريخ لا حالة راهنة. لا تُعلن «متصل» بلا providerVerified.',
+  };
+}
+
+app.get("/api/platforms/status-truth", requireOwner, (_req, res) => {
+  res.json({ success: true, ...platformStatusTruthReport() });
+});
 
 app.get("/api/platforms/five-readiness", requireOwner, (_req, res) => {
   res.json({ success: true, ...fivePlatformReadinessReport(), sendMode: commercialSendMode, generatedAt: new Date().toISOString(), usesGemini: false });
@@ -14158,7 +14383,7 @@ async function resolvePublicVideoUrl(body: any): Promise<ResolvedPublicVideo> {
 
 /** هدف نشر Threads الحالي (حساب المستخدم + رمزه) من الاعتماد المشفّر المخزَّن عبر المسار العام. */
 function threadsPublishTarget(): { threadsUserId: string; accessToken: string } | { error: string } {
-  const conn: any = platformConnections.get("threads");
+  const conn: any = effectivePlatformConnection("threads");
   const threadsUserId = conn?.accountId ? String(conn.accountId) : "";
   const stored = getProviderToken("threads");
   const accessToken = stored?.access_token ? String(stored.access_token) : "";
@@ -14328,7 +14553,7 @@ async function executePlatformPublishInner(platform: string, body: any, actor: s
   if (!hasRealConnector(platform)) {
     return { status: 501, body: { success: false, error: "لا يوجد موصل نشر منفّذ لهذه المنصة بعد؛ يحتاج اعتماد تطبيق من المزود.", code: "EXTERNAL_SETUP_REQUIRED", platform } };
   }
-  const conn: any = platformConnections.get(platform);
+  const conn: any = effectivePlatformConnection(platform);
   if (!conn || conn.status !== "connected" || conn.providerVerified !== true) {
     return { status: 409, body: { success: false, error: "المنصة غير متصلة باتصال موثق؛ لا نشر خارجي.", code: "NOT_CONNECTED" } };
   }
@@ -15806,7 +16031,7 @@ app.get("/api/control/jobs/:id/preflight", authenticateToken, (req, res) => {
   const content = typeof job.payload?.content === "string" ? job.payload.content.trim() : "";
   const scheduledFor = job.scheduledFor || job.payload?.scheduledFor;
   const scheduleReady = !scheduledFor || (Number.isFinite(wallClockToEpoch(scheduledFor)) && wallClockToEpoch(scheduledFor) <= Date.now());
-  const checks = { content: Boolean(content), approval: job.status === "approved" || job.status === "ready", connection: platformConnections.get(platform)?.status === "connected", capability: hasCapability(platform, "publish"), schedule: scheduleReady };
+  const checks = { content: Boolean(content), approval: job.status === "approved" || job.status === "ready", connection: effectivePlatformConnection(platform)?.status === "connected", capability: hasCapability(platform, "publish"), schedule: scheduleReady };
   const ready = Object.values(checks).every(Boolean);
   res.json({ success:true, ready, checks, platform, status:job.status, note:"الفحص لا ينفذ أي نشر خارجي." });
 });
@@ -16059,7 +16284,7 @@ function runSafeJobPreflight() {
       const when = wallClockToEpoch(scheduledFor);
       if (!Number.isFinite(when) || when > now) continue;
     }
-    if (!platform || !content || !platformConnections.has(platform) || platformConnections.get(platform)?.status !== "connected" || !hasCapability(platform, "publish")) continue;
+    if (!platform || !content || !platformConnections.has(platform) || effectivePlatformConnection(platform)?.status !== "connected" || !hasCapability(platform, "publish")) continue;
     job.status = "ready";
     job.readyAt = new Date().toISOString();
     job.lastError = undefined;
@@ -16177,7 +16402,7 @@ async function markJobPublishing(job: any): Promise<{ ok: boolean; error?: strin
 async function executeApprovedJob(job: any, userId: string): Promise<{ status: number; body: any }> {
   if (!job) return { status: 404, body: { success: false, error: "المهمة غير موجودة." } };
   if (job.status !== "ready") return { status: 409, body: { success: false, error: "المهمة ليست جاهزة للتنفيذ." } };
-  const platform = String(job.payload?.platform || ""); const content = String(job.payload?.content || "").trim(); const conn: any = platformConnections.get(platform);
+  const platform = String(job.payload?.platform || ""); const content = String(job.payload?.content || "").trim(); const conn: any = effectivePlatformConnection(platform);
   // وضع YOUTUBE_ONLY_OPERATIONAL: يمنع تنفيذ أي مهمة خارجية على منصة غير YouTube.
   const onlyBlock = youtubeOnlyBlock(platform);
   if (onlyBlock.blocked) return { status: onlyBlock.status!, body: onlyBlock.body };
@@ -16286,7 +16511,7 @@ app.post("/api/control/jobs/:id/execute", requireOwner, async (req,res)=>{
 });
 
 app.post("/api/publish/preflight", authenticateToken, (req, res) => {
-  const platform = typeof req.body?.platform === "string" ? req.body.platform : ""; const approved = req.body?.approved === true; const hasContent = typeof req.body?.content === "string" && req.body.content.trim().length > 0; const connected = platformConnections.get(platform)?.status === "connected"; const reasons: string[] = [];
+  const platform = typeof req.body?.platform === "string" ? req.body.platform : ""; const approved = req.body?.approved === true; const hasContent = typeof req.body?.content === "string" && req.body.content.trim().length > 0; const connected = effectivePlatformConnection(platform)?.status === "connected"; const reasons: string[] = [];
   if (!hasContent) reasons.push("المحتوى غير موجود."); if (!approved) reasons.push("المحتوى لم تتم الموافقة عليه."); if (!connected) reasons.push("الحساب غير متصل باتصال فعلي."); if (!hasCapability(platform, "publish")) reasons.push("المنصة لا تملك قدرة نشر في هذا النظام.");
   res.json({ success: reasons.length === 0, ready: reasons.length === 0, platform, checks: { content: hasContent, approval: approved, connection: connected, capability: hasCapability(platform, "publish") }, reasons });
 });
@@ -20406,7 +20631,7 @@ app.get("/api/system/alerts", authenticateToken, (req, res) => {
 
 app.post("/api/control/jobs/preflight-all", requireOwner, (req, res) => {
   const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String).slice(0, 100) : automationJobs.filter((j:any)=>j.status === "queued" || j.status === "approved").map((j:any)=>j.id).slice(0,100);
-  const results = ids.map(id => { const job:any=automationJobs.find((j:any)=>j.id===id); if(!job) return {id, ok:false, reason:"المهمة غير موجودة"}; const platform=job.payload?.platform; const connection=platform ? platformConnections.get(platform) : null; const approved=job.status==="approved" || job.status==="ready"; const scheduled=!job.scheduledFor || wallClockToEpoch(job.scheduledFor) <= Date.now(); const connected=!job.requiresExternalConnection || connection?.status==="connected"; const content=typeof job.payload?.content === "string" ? job.payload.content.trim().length>0 : true; const ok=approved && scheduled && connected && content; return {id, ok, checks:{approved,scheduled,connected,content}, reason:ok?null:"المهمة غير جاهزة للتنفيذ"}; });
+  const results = ids.map(id => { const job:any=automationJobs.find((j:any)=>j.id===id); if(!job) return {id, ok:false, reason:"المهمة غير موجودة"}; const platform=job.payload?.platform; const connection=platform ? effectivePlatformConnection(platform) : null; const approved=job.status==="approved" || job.status==="ready"; const scheduled=!job.scheduledFor || wallClockToEpoch(job.scheduledFor) <= Date.now(); const connected=!job.requiresExternalConnection || connection?.status==="connected"; const content=typeof job.payload?.content === "string" ? job.payload.content.trim().length>0 : true; const ok=approved && scheduled && connected && content; return {id, ok, checks:{approved,scheduled,connected,content}, reason:ok?null:"المهمة غير جاهزة للتنفيذ"}; });
   audit((req as any).user.id,"jobs_preflight_all",String(results.length));
   res.json({success:true,results});
 });
@@ -22098,7 +22323,7 @@ async function runTeamSessionNow(
 
   // ---- العقل المركزي: يكوّن قراره المحكوم من مخرجات الوكلاء (Batch 6) ----
   // الوكلاء اقترحوا؛ العقل يقرّر ويمرّر عبر الحوكمة ويحدّد الحالة النهائية.
-  const conn = platformConnections.get(platform);
+  const conn = effectivePlatformConnection(platform);
   const providerVerified = Boolean(conn && conn.status === 'connected' && conn.providerVerified);
   // الرد يشمل رد التعليقات (comment_reply) أو رد الرسائل المباشرة (message_reply) —
   // منصة رسائلية مثل Telegram قادرة على الرد عبر message_reply وحده.
@@ -22179,7 +22404,7 @@ function cognitionAfterTeam(teamResult: any, e: { platform: PlatformId; eventIde
   try {
     const bd = teamResult?.brainDecision || null;
     if (!bd || !teamResult?.session) return;
-    const conn: any = platformConnections.get(e.platform);
+    const conn: any = effectivePlatformConnection(e.platform);
     const states: any = capabilityRow(e.platform).states;
     runCognitiveCycleNow({
       session: teamResult.session,
@@ -24103,8 +24328,10 @@ function pushNotification(userId:string|null, type:string, title:string, body:st
   return item;
 }
 function providerStatus(platform:string){
-  const account=platformConnections.get(platform);
-  return {platform, connected:Boolean(account?.status==="connected"), accountId:account?.accountId||null, providerVerified:Boolean(account?.providerVerified), adapter:SUPPORTED_PLATFORMS.some((p:any)=>p.id===platform)?"adapter-contract":"unsupported"};
+  // الاتصال لا يُعلن صحيحاً بلا تحقّق المزوّد، وبحالة الاتصال الفعلية (لا الحالة الخام).
+  const account=effectivePlatformConnection(platform);
+  const verified=Boolean(account?.status==="connected"&&account?.providerVerified===true);
+  return {platform, connected:verified, status:account?.status||"disconnected", accountId:account?.accountId||null, providerVerified:Boolean(account?.providerVerified), adapter:SUPPORTED_PLATFORMS.some((p:any)=>p.id===platform)?"adapter-contract":"unsupported"};
 }
 app.get("/api/notifications", authenticateToken, (req,res)=>{
   const u=(req as any).user as ServerUser; const all=(workspace as any).notifications||[];
@@ -24188,7 +24415,10 @@ function connectedPlatformNextHint(platform: string, c: any): string | null {
 }
 
 app.get("/api/system/deployment-checklist", requireOwner, (_req,res)=>{
-  const platformRows=SUPPORTED_PLATFORMS.map((p:any)=>{ const r=publicProviderReadiness(p.id); const c:any=platformConnections.get(p.id); return {platform:p.id,name:p.name,configured:Boolean(r.configured),connected:Boolean(c?.status==="connected"&&c?.providerVerified===true),providerVerified:Boolean(c?.providerVerified===true),productionReady:Boolean(c?.status==="connected"&&c?.providerVerified===true&&p.id==="telegram"),missing:r.missing||[],next:connectedPlatformNextHint(p.id, c) || r.next||"إضافة موصل إنتاجي معتمد"}; });
+  // الجاهزية الإنتاجية = اتصال موثّق + موصل إرسال/استقبال منفّذ فعلاً في الكود.
+  // كان الشرط مقصوراً على Telegram وحده فيظهر YouTube/Facebook/Instagram متصلة
+  // لكن «غير جاهزة إنتاجياً» في هذه الشاشة وحدها — تناقض بين الشاشات.
+  const platformRows=SUPPORTED_PLATFORMS.map((p:any)=>{ const r=publicProviderReadiness(p.id); const c:any=effectivePlatformConnection(p.id); const verified=Boolean(c?.status==="connected"&&c?.providerVerified===true); return {platform:p.id,name:p.name,configured:Boolean(r.configured),connected:verified,providerVerified:Boolean(c?.providerVerified===true),productionReady:Boolean(verified&&hasRealConnector(p.id)),realConnector:hasRealConnector(p.id),missing:r.missing||[],next:connectedPlatformNextHint(p.id, c) || r.next||"إضافة موصل إنتاجي معتمد"}; });
   const checks=[
     {id:"auth",label:"المصادقة والمالك",ok:serverUsers.some((u:any)=>u.role==="owner")},
     {id:"persistence",label:"التخزين والنسخ الاحتياطية",ok:Boolean(workspace&&typeof workspace==="object")&&storageStatus().healthy},
@@ -25911,7 +26141,7 @@ function campaignPlatformResources(platforms: string[]) {
   return platforms.map((id: string) => {
     const meta: any = SUPPORTED_PLATFORMS.find((p: any) => p.id === id);
     const readiness: any = publicProviderReadiness(id);
-    const conn: any = platformConnections.get(id);
+    const conn: any = effectivePlatformConnection(id);
     return {
       platform: id,
       name: meta?.name || id,

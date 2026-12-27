@@ -19,7 +19,6 @@ import { PlatformConnectionCenter } from './components/social/PlatformConnection
 import { ContentEngineView } from './components/content/ContentEngineView';
 import { ApprovalWorkflowView } from './components/approval/ApprovalWorkflowView';
 import { CustomerCenterView } from './components/customers/CustomerCenterView';
-import { ShowroomDatabaseView } from './components/database/ShowroomDatabaseView';
 import { ContentCalendarView } from './components/calendar/ContentCalendarView';
 import { AnalyticsView } from './components/analytics/AnalyticsView';
 import { UserManagementView } from './components/users/UserManagementView';
@@ -43,6 +42,8 @@ const CentralBrainView = lazyView(() => import('./components/agent/CentralBrainV
 const MarketingAgentView = lazyView(() => import('./components/agent/MarketingAgentView').then((m) => ({ default: m.MarketingAgentView })));
 const CloudBackupView = lazyView(() => import('./components/system/CloudBackupView').then((m) => ({ default: m.CloudBackupView })));
 const LiveBrainRoom = lazyView(() => import('./components/live/LiveBrainRoom').then((m) => ({ default: m.LiveBrainRoom })));
+// قاعدة بيانات المعرض لوحة ثقيلة لا يحتاجها الدخول/اللوحة؛ تُحمَّل عند فتح تبويبها.
+const ShowroomDatabaseView = lazyView(() => import('./components/database/ShowroomDatabaseView').then((m) => ({ default: m.ShowroomDatabaseView })));
 
 // LEGACY ERP: أسطح خارج نطاق المشروع المعلن، مخفية من التنقل (LEGACY_ERP_NAV_ENABLED=false).
 // تُحمَّل عند الطلب فقط (code splitting) فلا تثقل الحزمة الأولية، مع بقاء الحالات في

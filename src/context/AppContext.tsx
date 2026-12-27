@@ -155,7 +155,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           const m = remote.metrics && typeof remote.metrics === 'object' ? remote.metrics : null;
           return {
             ...local,
-            status: connection.status === 'connected' ? 'connected' : 'disconnected',
+            // «متصل» في الواجهة = حالة محفوظة + تحقّق مزوّد، وإلا ظهرت منصة غير متحققة كمتصلة.
+            status: connection.status === 'connected' && connection.providerVerified === true ? 'connected' : 'disconnected',
             handle: connection.accountName || local.handle,
             lastSyncTime: connection.connectedAt || 'غير مربوط بعد',
             // أرقام البطاقة من الخادم (مزامنة المؤشرات الحقيقية) — لا قيم ثابتة من الواجهة.

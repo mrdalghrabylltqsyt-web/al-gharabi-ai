@@ -23,7 +23,29 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 259 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية) · `final-audit` = 2056 فحصاً.
+**الأعداد الحالية:** `npm test` = 261 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2063 فحصاً.
+
+**حقيقة حالة المنصة — سبعة معانٍ منفصلة ومصدر واحد (2026-12-27، `engine/social/platformStatusTruth.ts`):**
+كانت الشاشات تخلط جاهزية الكود بالإعداد بالتفويض بالاتصال بالقراءة بالنشر بالاستقبال، فتُعلن منصة «متصلة»
+لأن `status` محفوظ، وتعرض أخرى `NOT_CONNECTED` بسبب فشل نشر وقع **قبل** الربط الحالي. الآن مسار واحد
+`GET /api/platforms/status-truth` (للمالك) يعطي صفاً لكل منصة بسبعة أبعاد مستقلة، وحكماً واحداً
+(`operational|degraded|not_connected|not_configured|unavailable`) مع `ownerBlocker` إجراءً دقيقاً.
+**قواعد ثابتة:** (أ) «متصل» = `status==='connected'` **و** `providerVerified===true` في كل عدّاد/شاشة
+(`connectedPlatformIds`، `brainConnections`، `AppContext`، إغلاق تنبيهات الانقطاع) — لا اتصال معلن بلا دليل.
+(ب) فشل نشر قبل `connectedAt` الحالي يُعلَّم `failed_stale`/`staleForCurrentConnection` تاريخاً لا حالة راهنة،
+وفشل بعده `failed` راهن؛ النجاح يحتاج `providerPostId`. (ج) `platformReadEvidence` و`telegramPolling` يقرآن
+آخر استقبال من `summary.perPlatformLastAt` لا من `health` (القراءة من المكان الخطأ كانت تجعل الدليل الوارد
+غير مرئي فتُعلن القراءة «محجوبة»). (د) دورة معالجة Telegram تُعلن منفصلة: `platformConnection` و`sendReady` و`webhookSecretConfigured`
+و`receiveReady` و`lastInboundAt`؛ الإرسال يحتاج رمز البوت + مفتاح التشفير، والاستقبال يحتاج سرّ webhook —
+و«الدورة تعمل» ليست «المنصة متصلة». (هـ) Threads قناة استقبال `polling` معلنة فلا تُعدّ
+«مصدراً غير متوقع». (و) حارس الهجرة لا يخفّض منشوراً «منشوراً» بعد كل إقلاع إلا إن غاب **كل** إيصال مزوّد
+(`platformPublishResults` أو `publishRecords` بمعرّف) — كان يخفّض الحقيقي أيضاً فيختلف عدّاد المنشورات عن
+سجل النشر. (ز) أعداد `/api/platforms/status-truth` تحمل نطاقاً صريحاً لكل عدّاد (منشورات ≠ محاولات نشر ≠
+طابور محتوى ≠ مهام أتمتة) فلا رقمان مختلفان لنفس الاسم. **عند إضافة عدّاد «متصل» أو «منشور»: مرّره عبر
+`effectivePlatformConnection` + `providerVerified`، وأضف حالته في `platform.status.truth.test.ts`.**
+الاختباران: `test:platform-status-truth` (39) و`test:platform-status-truth-server` (43 على خادم حقيقي)،
+و7 فحوص `platform-truth-*`/`publish-counts-provider-receipt`/`telegram-polling-connection-separated`/
+`ingestion-threads-channel-declared` في final-audit.
 
 **رفض الوعود في مسارات Express — طلب لا يُعلَّق و500 مُصنَّف (2026-12-26، `engine/ops/asyncRoutes.ts`):**
 Express 4 يلتقط الرمي **المتزامن** فقط. معالج `async` يرمي بعد أول `await` كان يترك الطلب معلّقاً بلا رد
@@ -422,7 +444,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2056 فحصاً)
+npm run final-audit    # node final-audit.mjs (2063 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
