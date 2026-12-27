@@ -6773,6 +6773,51 @@ add('watcher-advisory-not-authority',
     server.includes('commercialFact = (!at("products") && !at("customers") && !at("agents")) ? null : safe(() => {') &&
     server.includes('journeyBlockedStages: journey.stages.filter((st) => st.verdict !== "ready")'),
     'المهندس يكتشف تعطّل تدفق الرحلة وغياب دليل الربح وحاجة شروط السعر للاعتماد من حقائق تجارية اختيارية (غيابها «غير متاح» لا عطل) — بلا قاعدة ولا مزوّد في الدورية');
+  // 24) 2026-12-27: النشر الناجح لا يُتعلَّم فشلاً، والوارد الحقيقي يُعلّم، والبيع يُنتج درساً.
+  add('brain-learning-reads-provider-post-id',
+    fs.existsSync(path.join(root, 'engine/brain/runtimeRecords.ts')) &&
+    read('engine/brain/runtimeRecords.ts').includes('row?.externalVideoId ?? row?.providerPostId ?? row?.receipt?.videoId ?? row?.receipt?.postId') &&
+    read('engine/brain/runtime.ts').includes('export function publishSucceeded(') &&
+    read('engine/brain/runtime.ts').includes("String(p.state ?? \'\').trim().toUpperCase()") &&
+    read('engine/brain/runtime.ts').includes('const ok = Boolean(providerId) && publishSucceeded(p);') &&
+    server.includes('publishRowsToRuntime(((workspace as any).publishRecords || []) as any[], 1000)') &&
+    pkg.scripts['test:commercial-outcome-learning'] === 'tsx engine/tests/commercial.outcome.learning.test.ts' &&
+    read('engine/tests/commercial.outcome.learning.test.ts').includes('لا رسالة «نشر فشل» على نشر ناجح') &&
+    read('engine/tests/commercial.outcome.learning.test.ts').includes('النشر بلا معرّف لا يُعلن نجاحاً/فشلاً'),
+    'سجل Facebook/Instagram يحفظ المعرّف في providerPostId: العقل يقرؤه ويعلن النشر نجاحاً (state بحروف صغيرة بلا verified)، ولا يُعلن نجاحاً بلا معرّف مزوّد — كان يُسجّل النشر الناجح FAILURE فيتعلّم عكس الحقيقة');
+  add('brain-learning-from-real-inbound',
+    read('engine/brain/runtime.ts').includes("kind: 'AUDIENCE_RESPONSE'") &&
+    read('engine/brain/runtime.ts').includes('audience_response:${row.day}') &&
+    read('engine/brain/runtime.ts').includes('if (c.selfAuthored === true || c.ownedByMe === true) continue;') &&
+    server.includes('commentRowsToRuntime(customerComments(), 1000)') &&
+    read('engine/tests/commercial.outcome.learning.test.ts').includes('صوت المعرض مستبعد من العدد') &&
+    read('engine/tests/commercial.outcome.learning.test.ts').includes('حلقة التعلّم تعلّمت من تفاعل حقيقي'),
+    'الوارد الحقيقي (أصوات الزبائن) يُنتج حدث تعلّم مجمّعاً ليوم/منصة بعيّنة صادقة وثقة من حجمها، وصوت المعرض مستبعد من المصدر — كانت المؤشرات تبقى صفراً رغم تفاعل مسجّل');
+  add('sale-outcome-lesson-wired',
+    fs.existsSync(path.join(root, 'engine/commercial/saleOutcomeLesson.ts')) &&
+    read('engine/commercial/saleOutcomeLesson.ts').includes('lesson:sale-outcome:') &&
+    read('engine/commercial/saleOutcomeLesson.ts').includes('isFact: verified') &&
+    read('engine/commercial/saleOutcomeLesson.ts').includes('refs: { saleId: sale.id, campaignId: sale.campaignId || null }') &&
+    read('engine/brain/learning/learningLoop.ts').includes('refs?: Record<string, string | null>') &&
+    server.includes('persistCommercialSaleLesson(sale);') &&
+    server.includes('buildSaleOutcomeLesson({ sale, sales: commercialSales') &&
+    server.includes('saleId: r?.refs?.saleId ?? null, campaignId: r?.refs?.campaignId ?? null') &&
+    read('engine/tests/commercial.outcome.learning.test.ts').includes('مرحلة التعلّم تتحقق بالدرس المحفوظ'),
+    'كل بيع مسجّل يُنتج درساً محفوظاً بمرجعي saleId/campaignId، فتُطابق رحلة الأدلة الدرس بالبيع لا بالنص؛ والدرس لا يصير حقيقة بلا تكلفة شراء مسجّلة');
+  add('profit-verified-requires-recorded-expense',
+    read('engine/commercial/profitAccounting.ts').includes("'expense_missing'") &&
+    read('engine/commercial/profitAccounting.ts').includes('validExpenses.length === 0') &&
+    read('engine/commercial/profitAccounting.ts').includes('if (!allSales.some((s) => s.id === record.saleId))') &&
+    read('engine/tests/profit.accounting.test.ts').includes("m.code === 'expense_missing'") &&
+    read('engine/tests/profit.accounting.test.ts').includes('مرتجع على بيعة الشهر الماضي: يخصّ شهره ولا يمنع تحقق هذا الشهر'),
+    'صافي الربح لا يُعلن verified بلا مصروف مسجّل (غيابه ليس صفر إنفاق)، ومرتجع شهر آخر لا يجعل الشهر الحالي «ناقصاً» — كان يعرض صافياً بحالة verified بلا مصروف ويمنع التحقق بمرتجع قديم');
+  add('analytics-commercial-kpi-real',
+    server.includes('commercial,\n    metrics: providerMetrics ? metrics') &&
+    server.includes('salesRecorded: report.signals.find((s) => s.id === "sales.count.month")?.value ?? null') &&
+    read('src/components/analytics/AnalyticsView.tsx').includes('صفقات مسجّلة هذا الشهر') &&
+    read('src/components/analytics/AnalyticsView.tsx').includes("data?.commercial?.netProfitStatus === 'verified'") &&
+    !read('src/components/analytics/AnalyticsView.tsx').includes('عقود التقسيط المكتملة'),
+    'لوحة التحليلات تعرض الصفقات المسجّلة وقيمة البيع وصافي الربح بحالته من سجل المبيعات — لا «عقود مكتملة» من عدد المحادثات المغلقة');
   // 2026-12-26: عطل واحد لا يُعرض مرتين (Drive/YouTube ظهرا كحادثتين وتصعيدين)، ونجاح نسخة
   // متحققة يُسقط أحكام ما قبله، وفشل التجديد العابر لا يطلب إعادة ربط بلا دليل، و503 من Render
   // لا يُقرأ «حجب Cloudflare» فيُخفي عطلاً حقيقياً.

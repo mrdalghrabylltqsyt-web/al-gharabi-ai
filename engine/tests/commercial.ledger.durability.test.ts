@@ -201,6 +201,15 @@ async function run(): Promise<void> {
     const missingLead = await ownerApi('/api/commercial/sales', { method: 'POST', body: { leadId: 'lead-does-not-exist', productName: 'غسالة', amount: 100_000 } });
     check('lead غير موجود => 400 LEAD_NOT_FOUND', missingLead.status === 400 && missingLead.body.code === 'LEAD_NOT_FOUND');
 
+    group('3ب) البيع يُنتج درساً محفوظاً يراه العقل (LESSON→MEMORY)');
+    const loop = await ownerApi('/api/agent/brain/cognition/learning-loop');
+    const stages = loop.body.learningLoop?.stages || [];
+    const memoryStage = stages.find((s: any) => s.stage === 'MEMORY');
+    const lessonKeys = ((loop.body.learningLoop?.memory?.recent || []) as any[]).map((r) => String(r.key));
+    check('حلقة التعلّم متاحة للمالك', loop.status === 200 && Boolean(loop.body.learningLoop));
+    check('درس الصفقة محفوظ بمرجعها', lessonKeys.includes(`lesson:sale-outcome:${verified.body.sale.id}`), lessonKeys.join('|'));
+    check('عدّاد الذاكرة لم يبق صفراً', Number(memoryStage?.count || 0) >= 1, String(memoryStage?.count));
+
     group('4) المصروف: منع التكرار وidempotency');
     const firstExpense = await ownerApi('/api/owner/profit/expenses', { method: 'POST', body: { month: MONTH, amount: 200_000, note: 'إعلان فيسبوك', campaignId: 'camp-1', requestId: 'req-1' } });
     check('مصروف صحيح => 201', firstExpense.status === 201 && firstExpense.body.expense?.amount === 200_000, JSON.stringify(firstExpense.body));

@@ -67,7 +67,7 @@ export interface ProfitLine {
 }
 
 export interface ProfitMissingInput {
-  code: 'cost_missing' | 'return_unknown_sale' | 'no_sales' | 'invalid_return' | 'invalid_expense' | 'invalid_sale' | 'over_refund';
+  code: 'cost_missing' | 'expense_missing' | 'return_unknown_sale' | 'no_sales' | 'invalid_return' | 'invalid_expense' | 'invalid_sale' | 'over_refund';
   saleId?: string;
   detailAr: string;
 }
@@ -227,6 +227,7 @@ export function buildProfitStatement(input: {
     return true;
   });
   const returns = (Array.isArray(input.returns) ? input.returns : []);
+  const allSales = Array.isArray(input.sales) ? input.sales : [];
   const returnsBySale = new Map<string, number>();
   let voidedReturns = 0;
   for (const record of returns) {
@@ -234,8 +235,14 @@ export function buildProfitStatement(input: {
     const sale = monthSales.find((s) => s.id === record.saleId);
     // الملغى بقيد عكسي يبقى في السجل ولا يُخصم من الإيراد — يُعدّ فقط ضمن شهر البيع.
     if (record.voidedAt) { if (sale) voidedReturns += 1; continue; }
+    if (!sale) {
+      // مرتجع على بيعة مسجّلة في شهر آخر يخصّ شهرها: لا يشوّه حكم هذا الشهر.
+      if (!allSales.some((s) => s.id === record.saleId)) {
+        missing.push({ code: 'return_unknown_sale', saleId: record.saleId, detailAr: 'مرتجع مرتبط ببيعة غير مسجّلة إطلاقاً — لم يُحسب في الإيراد.' });
+      }
+      continue;
+    }
     if (!isPositiveSafeInt(record.amount)) { missing.push({ code: 'invalid_return', saleId: record.saleId, detailAr: 'مرتجع بمبلغ غير صالح — لم يُحسب.' }); continue; }
-    if (!sale) { missing.push({ code: 'return_unknown_sale', saleId: record.saleId, detailAr: 'مرتجع مرتبط ببيعة غير موجودة في هذا الشهر — لم يُحسب في الإيراد.' }); continue; }
     returnsBySale.set(record.saleId, (returnsBySale.get(record.saleId) || 0) + Number(record.amount));
   }
   // مرتجع يتجاوز قيمة البيع: يُكشف بدل إخفائه بالقصّ (القصّ يبقى حمايةً للجمع).
@@ -283,6 +290,10 @@ export function buildProfitStatement(input: {
   const expenses = validExpenses.reduce((sum, e) => sum + Number(e.amount), 0);
 
   const allCostsRecorded = lines.length > 0 && lines.every((l) => l.costStatus === 'recorded');
+  // غياب المصروف المسجّل يعني «غير مسجّل» لا «صفر إنفاق»: بلا قيد واحد لا يُعلن صافٍ.
+  if (lines.length > 0 && validExpenses.length === 0) {
+    missing.push({ code: 'expense_missing', detailAr: 'لا مصروف مسجّل لهذا الشهر — غيابه لا يُثبت صفر إنفاق، فلا يُعلن صافٍ.' });
+  }
   const status: ProfitStatement['status'] = allCostsRecorded && missing.length === 0 ? 'verified' : 'incomplete';
   const netProfit = status === 'verified' ? netRevenue - knownCosts - expenses : null;
 

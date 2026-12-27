@@ -118,7 +118,7 @@ export function buildJourneyEvidence(input: JourneyRecordsInput): JourneyEvidenc
     .find((r) => Boolean(r?.providerPostId || r?.externalVideoId)) || null;
   const providerPostId = publishRecord ? String(publishRecord.providerPostId || publishRecord.externalVideoId) : null;
   const inboundComment = providerPostId
-    ? comments.find((c) => c && String(c.postExternalId || '') === providerPostId && c.ownedByMe !== true) || null
+    ? comments.find((c) => c && String(c.postExternalId || '') === providerPostId && c.ownedByMe !== true && c.selfAuthored !== true) || null
     : null;
   const commentExternalId = inboundComment ? String(inboundComment.externalId || inboundComment.id || '') : null;
   const lead = commentExternalId

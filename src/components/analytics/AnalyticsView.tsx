@@ -68,13 +68,19 @@ export const AnalyticsView: React.FC = () => {
         </div>
 
         <div className="p-5 rounded-2xl glass space-y-2">
-          <span className="text-xs text-slate-400 block font-semibold">عقود التقسيط المكتملة</span>
+          <span className="text-xs text-slate-400 block font-semibold">صفقات مسجّلة هذا الشهر</span>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl sm:text-3xl font-black text-emerald-400">
-              {conversations?.resolved || 0}
+            <span className={`text-2xl sm:text-3xl font-black ${typeof data?.commercial?.salesRecorded === 'number' ? 'text-emerald-400' : 'text-slate-500'}`}>
+              {typeof data?.commercial?.salesRecorded === 'number' ? data.commercial.salesRecorded : '—'}
             </span>
           </div>
-          <p className="text-[11px] text-slate-500">محادثات أغلقت في مساحة العمل</p>
+          <p className="text-[11px] text-slate-500">
+            {typeof data?.commercial?.salesValue === 'number' ? `قيمة مسجّلة ${Number(data.commercial.salesValue).toLocaleString()} د.ع (ليست ربحاً)` : 'لا مبيعات مسجّلة بعد'}
+            {' • '}
+            {data?.commercial?.netProfitStatus === 'verified' && typeof data?.commercial?.netProfit === 'number'
+              ? `صافي متحقق ${Number(data.commercial.netProfit).toLocaleString()} د.ع`
+              : 'صافي الربح غير مؤكد (مدخلات ناقصة)'}
+          </p>
         </div>
       </div>
 

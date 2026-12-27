@@ -110,6 +110,7 @@ import { buildVerifiedLeadCohort } from "./engine/commercial/verifiedCohort";
 import { normalizeIqdAmount } from "./engine/commercial/money";
 import { resolveCampaignAttribution, buildCampaignFinance } from "./engine/commercial/campaignAttribution";
 import { buildProfitStatement, buildProfitExpense, buildProfitReturn, normalizeProfitExpense, normalizeProfitReturn, type ProfitExpense, type ProfitReturnRecord } from "./engine/commercial/profitAccounting";
+import { buildSaleOutcomeLesson } from "./engine/commercial/saleOutcomeLesson";
 import { auditLegacyFinanceSnapshot } from "./engine/commercial/legacyExclusions";
 import {
   type JobAutomationState,
@@ -146,6 +147,8 @@ import { collectTrustedSourceTree } from "./tools/dr/cloud-sync.mjs";
 import { brainDiagnostics } from "./engine/brain/state";
 import { emptyBrainMemory, upsertMemoryRecord, summarizeBrainMemory, toMemoryRecord, type BrainMemoryStoreState, type BrainMemoryRecord } from "./engine/brain/memory/store";
 import { buildRuntimeBrain, decisionHistoryToMemoryRecords, type RuntimeBrainInput, type RuntimeComment, type RuntimeReply, type RuntimePublish, type RuntimeWatcherEntry, type RuntimeConnection, type RuntimeVerifiedFact, type StrategyStateSummary, buildRuntimeDecisionContext } from "./engine/brain/runtime";
+import { learningEventToMemory } from "./engine/brain/learning/learningLoop";
+import { commentRowsToRuntime, publishRowsToRuntime, replyRowsToRuntime } from "./engine/brain/runtimeRecords";
 import {
   runBrainRuntimeCycle,
   buildBrainRuntimeStatus,
@@ -5214,47 +5217,19 @@ function brainConnections(): RuntimeConnection[] {
   });
 }
 
-/** تعليقات حقيقية من مخزن السوشيال (كل المنصات) للعقل. */
+/** أصوات الزبائن الحقيقية فقط من مخزن السوشيال (صوت المعرض مستبعد بمصدر العرض نفسه). */
 function brainRuntimeComments(): RuntimeComment[] {
-  const rows = ((workspace as any).socialComments || []) as any[];
-  return rows
-    .filter((c) => c && isSupportedPlatform(String(c.platform)) && typeof c.text === "string" && c.text.trim())
-    .slice(0, 1000)
-    .map((c) => ({ platform: String(c.platform) as PlatformId, externalId: String(c.externalId || c.id || ""), text: String(c.text), authorName: c.authorName ?? null, at: c.createdAt ?? null }));
+  return commentRowsToRuntime(customerComments(), 1000);
 }
 
 /** ردود حقيقية مُسجَّلة (نجاح/فشل) مع معرّف المزوّد إن وُجد. */
 function brainRuntimeReplies(): RuntimeReply[] {
-  const rows = ((workspace as any).socialReplies || []) as any[];
-  return rows
-    .filter((r) => r && isSupportedPlatform(String(r.platform)))
-    .slice(0, 1000)
-    .map((r) => ({
-      platform: String(r.platform) as PlatformId,
-      externalId: String(r.externalId || r.id || ""),
-      delivered: r.delivered === true,
-      providerReplyId: r.providerReplyId ?? r.externalReplyId ?? null,
-      reviewStatus: r.reviewStatus ?? null,
-      deliveryError: r.deliveryError ?? null,
-      repliedAt: r.repliedAt ?? null,
-      parentExternalId: r.replyTarget?.commentId ?? null,
-    }));
+  return replyRowsToRuntime(((workspace as any).socialReplies || []) as any[], 1000);
 }
 
-/** سجلات نشر حقيقية (نجاح/فشل/تحقق) مع معرّف المنشور من المزود. */
+/** سجلات نشر حقيقية (نجاح/فشل/تحقق) مع معرّف المنشور من المزوّد — أياً كان اسم الحقل. */
 function brainRuntimePublishes(): RuntimePublish[] {
-  const rows = ((workspace as any).publishRecords || []) as any[];
-  return rows
-    .filter((r) => r && isSupportedPlatform(String(r.platform)))
-    .slice(0, 1000)
-    .map((r) => ({
-      platform: String(r.platform) as PlatformId,
-      externalId: r.externalVideoId ?? r.receipt?.videoId ?? null,
-      state: r.state ?? r.reconciled ?? null,
-      verified: r.verified === true,
-      error: r.error ?? null,
-      createdAt: r.at ?? r.createdAt ?? null,
-    }));
+  return publishRowsToRuntime(((workspace as any).publishRecords || []) as any[], 1000);
 }
 
 /** سجل معالجة مراقب YouTube الحقيقي (نجاح/تخطٍّ/إحالة) — بلا اختراع. */
@@ -12327,6 +12302,18 @@ app.post("/api/commercial/leads/:id/proposal/confirm", authenticateToken, async 
 // --- B8: ربط البيع بالمحادثة (زر «تم البيع») + تقرير شهري حتمي ---
 // تسجيل صفقة حقيقية مرتبطة بالـlead/المحادثة مع المنصة المصدر والمبلغ والحملة.
 // لا جدول جديد (نفس مفتاح commercial). لا يُعلن البيع قبل حفظه ولا يُخترع سجل.
+/**
+ * نتيجة بيع حقيقية → درس في ذاكرة العقل (LESSON→MEMORY) بمرجعي البيع والحملة.
+ * لا يُعلن ربحاً بلا تكلفة مسجّلة: بلا تكلفة يُحفظ الدرس كملاحظة غير حقيقية (isFact=false).
+ */
+function persistCommercialSaleLesson(sale: CommercialSaleRecord): void {
+  try {
+    const event = buildSaleOutcomeLesson({ sale, sales: commercialSales, products: workspace.products, expenses: commercialExpenses, returns: commercialReturns });
+    const { entry } = learningEventToMemory(event, Date.now());
+    persistBrainMemory([toMemoryRecord(entry)]);
+  } catch { /* التعلّم لا يُسقط تسجيل البيع */ }
+}
+
 app.post("/api/commercial/sales", authenticateToken, async (req, res) => {
   const user = (req as any).user as ServerUser;
   if (!canConfirmCommercialProposal(user)) return res.status(403).json({ success: false, error: 'لا تملك صلاحية تسجيل البيع.' });
@@ -12414,6 +12401,8 @@ app.post("/api/commercial/sales", authenticateToken, async (req, res) => {
       const sale = (result.body as any).sale as CommercialSaleRecord;
       audit(user.id, 'commercial_sale_recorded', `${sale.id}:${sale.sourcePlatform}:${sale.amount}:${sale.campaignAttribution || 'unattributed'}`);
       if (confirmRepeatSale) audit(user.id, 'commercial_repeat_sale_confirmed', sale.id);
+      // إغلاق حلقة النتيجة الحقيقية: درس من البيع نفسه يُحفظ بمرجعي saleId/campaignId.
+      persistCommercialSaleLesson(sale);
     }
     return res.status(result.status).json(result.body);
   } catch (error) {
@@ -20521,12 +20510,36 @@ app.get("/api/analytics/overview", authenticateToken, (_req, res) => {
   const metrics = perfRows.reduce((a:any,r:any) => { const m=r.values || {}; a.views += Number(m.views)||0; a.likes += Number(m.likes)||0; a.comments += Number(m.comments)||0; a.shares += Number(m.shares)||0; a.reach += Number(m.reach)||0; return a; }, { views:0, likes:0, comments:0, shares:0, reach:0 });
   const followersKnown = Object.values(audience).filter((a) => typeof a?.followers === "number");
   const publishedPostIds = new Set(records.filter(okRecord).map((r) => String(r.postId || "")).filter(Boolean));
+  // الأرقام التجارية من سجل المبيعات المسجّلة نفسه — لا من عدد المحادثات المغلقة،
+  // وصافي الربح لا يُعلن إلا بحالة verified (تكلفة + مصروف مسجّلان).
+  const commercialMonth = monthKeyOf(new Date().toISOString()) || "";
+  const commercial = (() => {
+    try {
+      const report = buildCommercialSignals({
+        monthKey: commercialMonth, products: workspace.products as any[], sales: commercialSales,
+        expenses: commercialExpenses, returns: commercialReturns, campaigns: ((workspace as any).marketingCampaigns || []) as any[],
+      });
+      const net = report.signals.find((s) => s.id === "profit.net.month") || null;
+      return {
+        monthKey: commercialMonth,
+        salesRecorded: report.signals.find((s) => s.id === "sales.count.month")?.value ?? null,
+        salesValue: report.signals.find((s) => s.id === "sales.revenue.month")?.value ?? null,
+        netProfit: net?.verified ? net.value : null,
+        netProfitStatus: net?.verified ? "verified" as const : "incomplete" as const,
+        reasonAr: net?.reasonAr || "لا إشارة ربح متاحة.",
+        noteAr: "من سجل المبيعات المسجّلة، لا من عدد المحادثات المغلقة. قيمة المبيعات ليست ربحاً.",
+      };
+    } catch {
+      return { monthKey: commercialMonth, salesRecorded: null, salesValue: null, netProfit: null, netProfitStatus: "incomplete" as const, reasonAr: "تعذّر بناء الإشارة التجارية.", noteAr: "لا رقم بلا سجل." };
+    }
+  })();
   res.json({
     success:true, source:"local_workspace", externalMetricsAvailable: providerMetrics, generatedAt:new Date().toISOString(),
     posts:{ total:posts.length, drafts:statusCount("draft"), review:statusCount("review"), approved:statusCount("approved"), scheduled:statusCount("scheduled"), published:statusCount("published"), verifiedPublished: publishedPostIds.size, verifiedPublishes: records.filter(okRecord).length },
     conversations:{ total:conversations.length, new:conversations.filter((x:any)=>x.status==="new").length, open:conversations.filter((x:any)=>x.status!=="resolved").length, resolved:conversations.filter((x:any)=>x.status==="resolved").length },
     inbound: { total: inbound.length, comments: inbound.filter((c) => c.kind !== "message").length, messages: inbound.filter((c) => c.kind === "message").length },
     inquiries: { total: inbound.filter(isInquiry).length, customers: commercialLeads.length },
+    commercial,
     metrics: providerMetrics ? metrics : { views:null, likes:null, comments:null, shares:null, reach:null },
     followers: followersKnown.length ? followersKnown.reduce((n, a) => n + Number(a.followers || 0), 0) : null,
     metricsSync: { lastRunAt: metricsSyncState.lastRunAt, intervalHours: METRICS_SYNC_INTERVAL_MS / 3600000, measuredRecords: perfRows.length },
@@ -27003,28 +27016,38 @@ app.post("/api/agent/team/six-agent/execute", authenticateToken, requireOwner, a
 
 /**
  * حلقة التعلّم الكاملة (ACTION→RESULT→FOLLOW-UP→LESSON→MEMORY→FUTURE) من سجلات
- * حقيقية فقط — بلا اختراع: عدد كل مرحلة من سجلات فعلية، والذاكرة من مخزن العقل
- * القائم (مفاتيح الدروس `lesson:`)، وتفاعل المتابعة من مراقب YouTube.
+ * حقيقية فقط — بلا اختراع. كل منصة تُحسب (لا مراقب YouTube وحده): الردود
+ * المُسلَّمة في `socialReplies`، وتفاعل المتابعة من المراقب، والدروس المحفوظة.
  */
 function buildCognitionLearningLoop() {
+  const replies = ((workspace as any).socialReplies || []) as any[];
+  const delivered = replies.filter((r) => r && r.delivered === true);
+  const providerConfirmed = delivered.filter((r) => Boolean(r.providerReplyId || r.externalReplyId));
   const processed = watcherState.processed;
-  const actions = processed.filter((p) => p.stage === 'REPLIED' || p.stage === 'VERIFIED').length;
-  const results = processed.filter((p) => Boolean(p.externalReplyId)).length;
+  const watcherReplies = processed.filter((p) => p.stage === 'REPLIED' || p.stage === 'VERIFIED');
+  const deliveredKeys = new Set(delivered.map((r) => `${r.platform}:${String(r.externalId || r.id || '')}`));
+  const watcherOnly = watcherReplies.filter((p) => !deliveredKeys.has(`youtube:${String(p.commentId || '')}`));
+  const providerIds = new Set(providerConfirmed.map((r) => String(r.providerReplyId || r.externalReplyId)));
+  const watcherOnlyProvider = watcherOnly.filter((p) => p.externalReplyId && !providerIds.has(String(p.externalReplyId)));
+  const actions = delivered.length + watcherOnly.length;
+  const results = providerConfirmed.length + watcherOnlyProvider.length;
   const baselined = processed.filter((p) => Boolean(p.followUpBaseline)).length;
   const observed = processed.filter((p) => Boolean(p.followUpOutcome)).length;
   const engagementChanged = processed.filter((p) => p.followUpOutcome?.kind === 'engagement_changed').length;
   const noChange = processed.filter((p) => p.followUpOutcome?.kind === 'no_change').length;
-  const lessons = processed.filter((p) => p.followUpOutcome?.kind === 'engagement_changed').length;
   const lessonRecords = brainMemoryStore.records.filter((r) => r.id.startsWith('lesson:'));
+  // دروس مستخلَصة من نتيجة تجارية موثّقة (بيع/حملة) — بلا ادعاء بيع من تفاعل.
+  const commercialLessons = lessonRecords.filter((r) => r.id.startsWith('lesson:sale-outcome:') || r.id.startsWith('lesson:campaign-outcome:'));
+  const lessons = engagementChanged + commercialLessons.length;
   const stage = (name: string, count: number, note: string): { stage: string; labelAr: string; count: number; available: boolean; note: string } =>
     ({ stage: name, labelAr: '', count, available: true, note });
   return {
     stages: [
-      stage('ACTION', actions, 'ردود حقيقية مُرسَلة عبر المنفّذ المركزي.'),
+      stage('ACTION', actions, 'ردود حقيقية أُرسِلت عبر المنفّذ المركزي (كل المنصات، بلا تكرار مع المراقب).'),
       stage('RESULT', results, 'تسليم مُثبَت بمعرّف من المزوّد.'),
-      stage('FOLLOW_UP', observed, 'تفاعل متابعة ملاحَظ على الردود المُسلَّمة.'),
-      stage('LESSON', lessons, 'دروس مستخلَصة من تغيّر تفاعل حقيقي (بلا ادعاء بيع).'),
-      stage('MEMORY', lessonRecords.length, 'دروس محفوظة في الذاكرة طويلة المدى.'),
+      stage('FOLLOW_UP', observed, 'تفاعل متابعة ملاحَظ على الردود المُسلَّمة (مراقب YouTube).'),
+      stage('LESSON', lessons, 'دروس من تغيّر تفاعل حقيقي + دروس نتيجة بيع/حملة محفوظة (بلا ادعاء بيع من تفاعل).'),
+      stage('MEMORY', lessonRecords.length, 'دروس محفوظة في الذاكرة طويلة المدى بمفتاح lesson:.'),
       stage('FUTURE_DECISION', cognitiveReports.length, 'دورات إدراكية ستؤثر في القرارات التالية.'),
     ],
     followUp: { baselined, observed, engagementChanged, noChange, lastChanged: processed.find((p) => p.followUpOutcome?.kind === 'engagement_changed')?.followUpOutcome || null },
@@ -27064,7 +27087,7 @@ function commercialBrainReadInputs() {
   const campaigns = ((workspace as any).marketingCampaigns || []) as any[];
   const posts = ((workspace as any).posts || []) as any[];
   const publishRecords = ((workspace as any).publishRecords || []) as any[];
-  const comments = ((workspace as any).socialComments || []) as any[];
+  const comments = customerComments() as any[];
   const performanceRecords = ((workspace as any).performanceRecords || []) as any[];
   const lessons = ((brainMemoryStore as any)?.records || [])
     .filter((r: any) => typeof r?.id === 'string' && r.id.startsWith('lesson:'))
