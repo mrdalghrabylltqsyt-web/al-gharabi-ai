@@ -600,7 +600,7 @@ MEMORY = كل `lesson:`.
 **لوحة التحليلات** لم تعد تسمّي عدد المحادثات المغلقة «عقود تقسيط مكتملة»: بند `commercial` في `/api/analytics/overview`
 يقرأ `buildCommercialSignals` (صفقات الشهر/قيمتها/صافي الربح بحالته) ويعرض النقص صراحةً.
 
-**الترابط:** `test:commercial-outcome-learning` (39 فحصاً على بيانات اصطناعية معزولة `SYNTH_*` — لا تُقرأ كنتيجة
+**الترابط:** `test:commercial-outcome-learning` (40 فحصاً على بيانات اصطناعية معزولة `SYNTH_*` — لا تُقرأ كنتيجة
 تجارية حقيقية) + 5 فحوص final-audit (`brain-learning-reads-provider-post-id`، `brain-learning-from-real-inbound`،
 `sale-outcome-lesson-wired`، `profit-verified-requires-recorded-expense`، `analytics-commercial-kpi-real`).
 **عند إضافة إشارة «تعلّم» أو «ربح»: مرّرها عبر هذه المسارات ولا تعِد حسابها في شاشة.**

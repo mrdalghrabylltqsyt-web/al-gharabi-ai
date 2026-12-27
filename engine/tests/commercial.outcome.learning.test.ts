@@ -135,6 +135,12 @@ const journeyBase = {
   const refs = entry.refs as Record<string, unknown>;
   check('الذاكرة تحفظ saleId/campaignId', refs.saleId === 'SYNTH_SALE_1' && refs.campaignId === null, JSON.stringify(refs));
 
+  // صفقتان متطابقتان (منتج/مبلغ/شهر) لا تندمجان في درس واحد: الموضوع يحمل معرّف البيع.
+  const secondSale = sale({ id: 'SYNTH_SALE_2' });
+  const secondLesson = buildSaleOutcomeLesson({ sale: secondSale, sales: [sale(), secondSale], products: [productWithCost], expenses: [expense] });
+  const secondEntry = learningEventToMemory(secondLesson, NOW).entry;
+  check('درسان لصفقتين متطابقتين يبقيان منفصلين', secondEntry.id !== entry.id && secondEntry.summary !== entry.summary);
+
   const journey = buildJourneyEvidence({ ...journeyBase, lessons: [{ id: lesson.id, saleId: String(refs.saleId || ''), campaignId: null }] });
   const stageOf = (name: string) => journey.stages.find((s) => s.stage === name)!;
   check('مرحلة البيع متحققة بالمعرّف', stageOf('sale').sourceId === 'SYNTH_SALE_1' && stageOf('sale').verdict === 'ready');

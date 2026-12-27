@@ -33,10 +33,11 @@ export function buildSaleOutcomeLesson(input: {
   return {
     id: `lesson:sale-outcome:${sale.id}`,
     kind: 'OUTCOME',
-    subject: `صفقة ${sale.productName || sale.productId || sale.id}`,
+    // معرّف البيع داخل الموضوع يمنع دمج درسين مختلفين لصفقتين متطابقتين (نفس المنتج والمبلغ).
+    subject: `صفقة ${sale.productName || sale.productId || sale.id} — ${sale.id}`,
     detail: verified && line
-      ? `بيع ${sale.amount} د.ع على ${sale.sourcePlatform} بربح إجمالي موثّق ${line.grossProfit} د.ع (تكلفة الجهاز مسجّلة).`
-      : `بيع ${sale.amount} د.ع على ${sale.sourcePlatform} بلا تكلفة شراء مسجّلة — ربح غير مؤكد ولا ادعاء صافٍ.`,
+      ? `بيع ${sale.amount} د.ع على ${sale.sourcePlatform} بربح إجمالي موثّق ${line.grossProfit} د.ع (تكلفة الجهاز مسجّلة) — سجل ${sale.id}.`
+      : `بيع ${sale.amount} د.ع على ${sale.sourcePlatform} بلا تكلفة شراء مسجّلة — ربح غير مؤكد ولا ادعاء صافٍ (سجل ${sale.id}).`,
     source: 'commercialSales',
     sourceRef: `sale:${sale.id}`,
     sampleSize: 1,
