@@ -725,6 +725,8 @@ export interface CommercialSummary {
   followUpsScheduled: number;
   /** مستحقة زمنياً لكن خارج نافذة Meta (24 ساعة من آخر رسالة للعميل) — لا إرسال. */
   followUpsBlockedWindow: number;
+  /** مستحقة زمنياً لكنها ليست رسالة خاصة (تعليق عام) — لا متابعة عليها إطلاقاً. */
+  followUpsNotActionable: number;
 }
 
 /** ملخص حتمي من العملاء الحقيقيين (بلا تقدير). */
@@ -732,19 +734,25 @@ export function summarizeCommercialLeads(leads: readonly CommercialLead[], nowIs
   const byStage = {
     NEW: 0, ENGAGED: 0, QUALIFIED: 0, NEGOTIATING: 0, PROPOSAL_PENDING: 0, WON: 0, LOST: 0, ESCALATED: 0,
   } as Record<CommercialLeadStage, number>;
-  let pendingProposals = 0, escalated = 0, followUpsDue = 0, followUpsScheduled = 0, followUpsBlockedWindow = 0;
+  let pendingProposals = 0, escalated = 0, followUpsDue = 0, followUpsScheduled = 0, followUpsBlockedWindow = 0, followUpsNotActionable = 0;
   for (const l of leads) {
     byStage[l.stage] = (byStage[l.stage] || 0) + 1;
     if (l.pendingProposal && l.pendingProposal.status === 'pending') pendingProposals += 1;
     if (l.stage === 'ESCALATED') escalated += 1;
     const f = isFollowUpDue(l, nowIso);
-    // «مستحقة» لا تعني «قابلة للإرسال»: نافذة Meta 24 ساعة من آخر رسالة للعميل.
-    // تُفصل الحالتان صراحةً فلا يظهر عدد متابعات قابل للتنفيذ وهو ليس كذلك.
-    if (f.due && (l.platform === 'whatsapp' || isWithinMetaMessageWindow(l.lastCustomerInteractionAt, nowIso))) followUpsDue += 1;
-    else if (f.due && l.kind === 'message' && l.platform !== 'whatsapp') followUpsBlockedWindow += 1;
+    // «مستحقة» لا تعني «قابلة للإرسال»: نافذة Meta 24 ساعة من آخر رسالة للعميل،
+    // والتعليقات العامة لا متابعة عليها إطلاقاً. كل حالة تُعدّ في خانتها.
+    if (l.kind !== 'message') {
+      if (f.due) followUpsNotActionable += 1;
+      continue;
+    }
+    if (f.state === 'STOPPED' || f.state === 'SKIPPED') continue;
+    const windowOpen = l.platform === 'whatsapp' || isWithinMetaMessageWindow(l.lastCustomerInteractionAt, nowIso);
+    if (!windowOpen) followUpsBlockedWindow += 1;
+    else if (f.due) followUpsDue += 1;
     else if (f.state === 'SCHEDULED') followUpsScheduled += 1;
   }
-  return { total: leads.length, byStage, pendingProposals, escalated, followUpsDue, followUpsScheduled, followUpsBlockedWindow };
+  return { total: leads.length, byStage, pendingProposals, escalated, followUpsDue, followUpsScheduled, followUpsBlockedWindow, followUpsNotActionable };
 }
 
 /** كتلة عامة (لـ/api/health) — أرقام فقط بلا أي بيانات عميل. */
@@ -757,6 +765,7 @@ export function commercialPublicBlock(leads: readonly CommercialLead[], nowIso: 
     followUpsDue: s.followUpsDue,
     followUpsScheduled: s.followUpsScheduled,
     followUpsBlockedWindow: s.followUpsBlockedWindow,
+    followUpsNotActionable: s.followUpsNotActionable,
     executesExternalActions: false,
     closesDealWithoutHuman: false,
     note: 'أرقام تشغيلية فقط؛ بيانات العملاء (الأسماء/النصوص/الاقتراحات) في المسارات المحمية للمالك.',

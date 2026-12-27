@@ -35,6 +35,7 @@ check('القيمة الابتدائية false (مطوي)', /useState\(false\)/.
 check('يُفتح بالضغط فقط (toggle)', ui.includes('setFollowUpsOpen((v) => !v)'));
 check('عنوان قسم المتابعات يقول «قابلة للإرسال» لا 24/72', ui.includes('متابعات قابلة للإرسال') && !ui.includes('متابعات (24/72)'));
 check('يعرض المحجوب بنافذة Meta من ملخص الخادم', ui.includes('followUpsBlockedWindow') && ui.includes('محجوبة بنافذة Meta 24 ساعة'));
+check('يعرض التعليقات العامة غير القابلة للمتابعة', ui.includes('followUpsNotActionable') && ui.includes('تعليقات عامة (لا متابعة)'));
 check('بطاقة الزبون تعرض سبب منع المتابعة', ui.includes('OUTSIDE_META_WINDOW') && ui.includes('متابعة محجوبة'));
 
 group('3) زر «رفض الكل في هذا القسم» مع تأكيد');

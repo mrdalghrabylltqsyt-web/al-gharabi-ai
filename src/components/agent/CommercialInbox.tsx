@@ -526,6 +526,9 @@ export function CommercialInbox() {
             {Number(data?.summary?.followUpsBlockedWindow || 0) > 0 ? (
               <span className="text-[10px] font-normal text-slate-400">• محجوبة بنافذة Meta 24 ساعة: {Number(data.summary.followUpsBlockedWindow)}</span>
             ) : null}
+            {Number(data?.summary?.followUpsNotActionable || 0) > 0 ? (
+              <span className="text-[10px] font-normal text-slate-400">• تعليقات عامة (لا متابعة): {Number(data.summary.followUpsNotActionable)}</span>
+            ) : null}
           </button>
           {followUpsOpen && followUpDrafts.length > 0 ? (
             <button type="button" disabled={busyId === 'bulk'} onClick={() => void rejectAllInSection(followUpDrafts, 'متابعات')} className="px-2.5 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-[11px] font-bold disabled:opacity-50 flex items-center gap-1">

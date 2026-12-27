@@ -411,8 +411,10 @@ Advanced Access) · التحقق من `YOUTUBE_ONLY_OPERATIONAL` · خطة Rende
 (كان Facebook وحده يرشّح الصدى).
 **نافذة Meta:** `evaluateFollowUpEligibility` و`executeMetaMessageReply` يشترطان 24 ساعة من
 **آخر رسالة للعميل** لا من ردّنا؛ المتابعة بعد 48 ساعة من ردّنا تقع خارجها دائماً. لذلك
-`followUpsDue` صار «قابل للتنفيذ» فقط، و`followUpsBlockedWindow` يعلن المحجوب، وصندوق
-المالك يحمل `followUp.code/reason` لكل عميل. لا مسودة متابعة منتهية ولا إرسال بلا نافذة.
+`followUpsDue` صار «قابل للتنفيذ» فقط، و`followUpsBlockedWindow` يعلن المحجوب، و
+`followUpsNotActionable` يعلن المستحق على تعليق عام (لا متابعة عليه إطلاقاً) فلا يختفي
+عدد قديم بلا تفسير، وصندوق المالك يحمل `followUp.code/reason` لكل عميل. لا مسودة متابعة
+منتهية ولا إرسال بلا نافذة.
 **Telegram:** `telegramPolling.status` صار `degraded` حين `platformConnection=disconnected`
 بدل `healthy` مع ملاحظة تفسيرية؛ دورة المعالجة قد تعمل على سجل محفوظ، لكن لا إرسال/استقبال
 فعلي. الاختبار: `test:customer-journey` (27 فحصاً طرفياً معزولاً) + 4 فحوص final-audit
