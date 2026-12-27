@@ -97,7 +97,8 @@ async function login(): Promise<Record<string, string>> {
 /**
  * يزرع 5 عملاء يغطّون القواعد كاملة + اتصال Facebook موثق + مفتاح مفعّل.
  *  - lead_pub: تعليق عام، رد المعرض قبل 3 ساعات ⇒ **لا** متابعة (تعليق عام).
- *  - lead_ok: رسالة خاصة، رد المعرض قبل 49 ساعة، الزبون ساكت ⇒ متابعة واحدة.
+ *  - lead_ok: رسالة خاصة، رد المعرض قبل 49 ساعة، لكن آخر رسالة للعميل قبل 50 ساعة
+ *    ⇒ **خارج نافذة Meta 24 ساعة** فلا متابعة آلية (ولا مسودة منتهية).
  *  - lead_live: رسالة خاصة، رد المعرض قبل 49 ساعة، الزبون ردّ قبل ساعتين ⇒ لا متابعة.
  *  - lead_old: رسالة خاصة، رد المعرض قبل 80 ساعة ⇒ خارج النافذة ⇒ لا متابعة.
  *  - lead_done: رسالة خاصة، متابعة واحدة أُرسلت بالفعل (followUpsSent=1) ⇒ لا ثانية.
@@ -203,28 +204,29 @@ async function main(): Promise<void> {
     group('3) القاعدة 1: لا متابعة على التعليق العام');
     check('لا مسودة متابعة لصاحب التعليق العام', !byLead('lead_pub'), JSON.stringify(followDrafts.map((d: any) => d.leadId)));
 
-    group('4) القاعدة 2: رسالة خاصة + رد معرض قبل 49س + الزبون ساكت ⇒ مسودة واحدة');
+    group('4) القاعدة 2: «مستحقة زمنياً» ليست «قابلة للإرسال» — نافذة Meta 24 ساعة');
     const ok = byLead('lead_ok');
-    check('مسودة متابعة واحدة للرسالة المؤهّلة', Boolean(ok) && ok.kind === 'message', JSON.stringify(ok));
-    check('المتابعة رسالة خاصة (لا تعليق)', ok?.kind === 'message', JSON.stringify(ok?.kind));
+    check('لا مسودة متابعة خارج نافذة Meta (ردّنا لا يفتحها)', !ok, JSON.stringify(ok));
+    check('الدورة أعلنت حجب النافذة صراحةً', Number(run.result?.windowBlocked || 0) >= 1, JSON.stringify(run.result));
+    check('لا مسودة متابعة منتهية الصلاحية أُنشئت', !followDrafts.some((d: any) => d.status === 'expired'), JSON.stringify(followDrafts.map((d: any) => d.status)));
 
     group('5) القاعدة 3: المحادثة حيّة ⇒ لا متابعة');
     check('لا مسودة لمن ردّ بعد رد المعرض', !byLead('lead_live'), JSON.stringify(followDrafts.map((d: any) => d.leadId)));
 
-    group('6) القاعدة 4: خارج نافذة المتابعة ⇒ لا متابعة');
+    group('6) القاعدة 4: خارج النافذة (80س) ⇒ لا متابعة');
     check('لا مسودة خارج النافذة (80س)', !byLead('lead_old'), JSON.stringify(followDrafts.map((d: any) => d.leadId)));
 
     group('7) القاعدة 5: متابعة واحدة لكل استفسار');
     check('لا مسودة ثانية لمن أُرسلت له متابعة', !byLead('lead_done'), JSON.stringify(followDrafts.map((d: any) => d.leadId)));
-    check('إجمالي مسودات المتابعة = 1', followDrafts.length === 1, String(followDrafts.length));
+    check('إجمالي مسودات المتابعة = 0 (كلها خارج نافذة Meta)', followDrafts.length === 0, String(followDrafts.length));
     void callsBefore;
 
     group('8) الثبات: إعادة تشغيل الدورة لا تُنشئ متابعة ثانية');
     await (await fetch(`${BASE}/api/agent/commercial/run`, { method: 'POST', headers: auth, body: '{}' })).json();
     const inbox2 = await (await fetch(`${BASE}/api/commercial/inbox`, { headers: auth })).json();
     const follow2 = (inbox2.drafts || []).filter((d: any) => d.purpose === 'follow_up');
-    check('لا متابعة مكرّرة بعد دورة ثانية', follow2.length === 1, String(follow2.length));
-    check('المسودات القائمة لم تُحذف', (readCommercial().drafts || []).length >= 1, JSON.stringify(readCommercial().drafts?.length));
+    check('لا متابعة مكرّرة بعد دورة ثانية', follow2.length === 0, String(follow2.length));
+    check('لا مسودة منتهية أُنشئت ثم حُذفت', (readCommercial().drafts || []).length === 0, JSON.stringify(readCommercial().drafts?.length));
   } finally {
     if (proc) { proc.kill('SIGTERM'); await new Promise((r) => setTimeout(r, 1200)); if (!proc.killed) proc.kill('SIGKILL'); }
     if (metaMock) await metaMock.stop();

@@ -22,6 +22,7 @@ import {
   isRealCommercialQuestion,
   isCustomerRepliedAfterBusiness,
   isWithinFollowUpWindow,
+  isWithinMetaMessageWindow,
   COMMERCIAL_MAX_FOLLOWUPS,
   type CommercialLead,
   type LeadQuestionSignals,
@@ -153,6 +154,14 @@ export function evaluateFollowUpEligibility(input: {
   if (!lead.lastBusinessReplyAt) return { eligible: false, code: 'NO_BUSINESS_REPLY', reason: 'لا رد سابق من المعرض — لا أساس لمتابعة.' };
   if (isCustomerRepliedAfterBusiness(lead)) {
     return { eligible: false, code: 'CONVERSATION_LIVE', reason: 'ردّ الزبون بعد آخر رد للمعرض — المحادثة حيّة، لا متابعة.' };
+  }
+  // نافذة Meta الرسمية 24 ساعة تُقاس من **آخر رسالة للعميل** لا من ردّنا؛ ردّنا
+  // لا يفتحها. متابعة بعد 48 ساعة من ردّنا تقع خارجها دائماً، فلا تُنشأ مسودة
+  // منتهية ولا يُرسل شيء يخالف السياسة. (المصدر الواحد: isWithinMetaMessageWindow.)
+  // WhatsApp له مسار قالب معتمد خارج النافذة (executeWhatsAppMessageReply)؛
+  // الحجب هنا لفيسبوك/إنستغرام حيث لا قالب، فلا يُمنع WhatsApp من مساره المشروع.
+  if (lead.platform !== 'whatsapp' && !isWithinMetaMessageWindow(lead.lastCustomerInteractionAt, nowIso)) {
+    return { eligible: false, code: 'OUTSIDE_META_WINDOW', reason: 'نافذة مراسلة Meta (24 ساعة من آخر رسالة للعميل) انتهت — لا متابعة آلية.' };
   }
   if (!isWithinFollowUpWindow(lead.lastBusinessReplyAt, nowIso)) {
     return { eligible: false, code: 'OUTSIDE_META_WINDOW', reason: 'خارج نافذة المراسلة المسموحة بعد ردّنا — لا متابعة.' };

@@ -6831,9 +6831,10 @@ add('watcher-advisory-not-authority',
   add('telegram-polling-connection-separated',
     /function telegramPollingPublicStatus\(\)[\s\S]{0,900}?sendReady/.test(server) &&
     /telegramPolling[\s\S]{0,400}?platformConnection/.test(server) &&
+    server.includes('status: connected ? block.status : "degraded"') &&
     read('engine/tests/telegram.watcher.test.ts').includes("'sendReady'") &&
     read('engine/tests/telegram.watcher.test.ts').includes("'platformConnection'"),
-    'دورة معالجة Telegram تُعلن منفصلة عن الاتصال: sendReady=false وplatformConnection=disconnected بلا ادّعاء healthy');
+    'دورة معالجة Telegram تُعلن منفصلة عن الاتصال: status=degraded وsendReady=false وplatformConnection=disconnected بلا ادّعاء healthy');
   add('ingestion-threads-channel-declared',
     read('engine/social/ingestionEngine.ts').includes("threads: 'polling'") &&
     read('engine/tests/ingestion.engine.test.ts').includes("'threads'") &&
@@ -6845,6 +6846,28 @@ add('watcher-advisory-not-authority',
     read('package.json').includes('npm run test:platform-status-truth') &&
     read('package.json').includes('npm run test:platform-status-truth-server'),
     'اختبارات انحدار (وحدة + خادم حقيقي) تمنع رجوع خلط المعاني وإعلان اتصال بلا تحقق');
+  // ── رحلة الزبون: صوت المعرض + نافذة Meta + صدى إنستغرام ──────────────
+  add('customer-journey-own-voice-filter',
+    server.includes('function isEligibleCommercialInteraction(input: InboundInteraction, own: OwnIdentity = ownIdentityNow())') &&
+    server.includes('if (isOwnVoice({') &&
+    server.includes('const own = ownIdentityNow();') &&
+    read('engine/commercial/commercialBrain.ts').includes('authorId?: string | null;'),
+    'العقل التجاري يستبعد صوت المعرض بكل أدلته (وسم/معرّف/اسم متصل/نص رد فعلي) لا باسم العرض وحده');
+  add('instagram-outbound-echo-ignored',
+    read('engine/social/instagram.ts').includes("if (m?.message?.is_echo === true)") &&
+    read('engine/social/instagram.ts').includes("reason: 'outbound_echo'") &&
+    read('engine/tests/instagram.connector.test.ts').includes("'صدى رسالتنا الصادرة (is_echo) لا يُنتج حدثاً وارداً'"),
+    'صدى رسائل إنستغرام الصادرة لا يُستقبل كرسالة زبون (كان Facebook وحده يرشّحه)');
+  add('followup-meta-window-customer-based',
+    read('engine/commercial/leadQualification.ts').includes('isWithinMetaMessageWindow(lead.lastCustomerInteractionAt, nowIso)') &&
+    server.includes('if (!isWithinMetaMessageWindow(comment?.createdAt ? String(comment.createdAt) : null, new Date().toISOString()))') &&
+    read('engine/commercial/commercialBrain.ts').includes('followUpsBlockedWindow') &&
+    read('engine/tests/customer.journey.e2e.test.ts').includes("'الرسالة القديمة خارج نافذة Meta بسبب صريح'"),
+    'المتابعة تُقاس من آخر رسالة للعميل (24 ساعة) لا من ردّنا؛ تُفصل «مستحقة» عن «قابلة للإرسال» ويُحجب الإرسال بلا نداء مزوّد');
+  add('customer-journey-regression-tests',
+    pkg.scripts['test:customer-journey'] === 'tsx engine/tests/customer.journey.e2e.test.ts' &&
+    read('package.json').includes('npm run test:customer-journey'),
+    'اختبار طرفي معزول يمنع عودة العملاء الوهميين/التكرار/إخفاء حجب نافذة Meta');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

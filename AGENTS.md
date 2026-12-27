@@ -400,6 +400,26 @@ Advanced Access) · التحقق من `YOUTUBE_ONLY_OPERATIONAL` · خطة Rende
 لا تغيير لرمز `/api/health` · لا ERP/CRM/مالية · لا أسرار · تغيير المخطط يحتاج موافقة ونسخة
 احتياطية · الدمج: اختبارات كاملة ← دمج ← Live ← smoke ← rollback عند الفشل.
 
+## رحلة الزبون: صوت المعرض ليس زبوناً + نافذة Meta الحقيقية (2026-12-27)
+
+**العطل المُثبت:** دورة العقل التجاري كانت تقرأ `workspace.socialComments` مباشرة وتستبعد
+صوت المعرض بمطابقة **اسم العرض** فقط. فتعليق إنستغرام باسم المستخدم (`algharabi_store`)
+وردّ الصفحة بلا اسم (معرّف فقط) ونص مطابق لرد أرسلناه كانوا يُنشئون Leads ومسودات وتنبيهات
+وهمية. الإصلاح: `isEligibleCommercialInteraction` يمرّر الوسم/المعرّف/الاسم/النص إلى
+`isOwnVoice` (مصدر العرض نفسه)، و`InboundInteraction` يحمل `authorId/selfAuthored/ownedByMe`.
+**إنستغرام:** `parseInstagramWebhook` صار يرشّح `message.is_echo` ومرسل الحدث = حساب المعرض
+(كان Facebook وحده يرشّح الصدى).
+**نافذة Meta:** `evaluateFollowUpEligibility` و`executeMetaMessageReply` يشترطان 24 ساعة من
+**آخر رسالة للعميل** لا من ردّنا؛ المتابعة بعد 48 ساعة من ردّنا تقع خارجها دائماً. لذلك
+`followUpsDue` صار «قابل للتنفيذ» فقط، و`followUpsBlockedWindow` يعلن المحجوب، وصندوق
+المالك يحمل `followUp.code/reason` لكل عميل. لا مسودة متابعة منتهية ولا إرسال بلا نافذة.
+**Telegram:** `telegramPolling.status` صار `degraded` حين `platformConnection=disconnected`
+بدل `healthy` مع ملاحظة تفسيرية؛ دورة المعالجة قد تعمل على سجل محفوظ، لكن لا إرسال/استقبال
+فعلي. الاختبار: `test:customer-journey` (27 فحصاً طرفياً معزولاً) + 4 فحوص final-audit
+(`customer-journey-own-voice-filter`، `instagram-outbound-echo-ignored`،
+`followup-meta-window-customer-based`، `customer-journey-regression-tests`) وتحديث فحص
+`telegram-polling-connection-separated`.
+
 ## الهوية والنطاق
 - المشروع: `al-gharabi-ai` — مساعد ذكي مركزي متعدد المنصات لمعرض الغرابي للتقسيط.
 - **النطاق الرسمي الحالي: سوشيال + AI + تسويق.** هذا هو المعيار الوحيد لقبول أي ميزة.
@@ -444,7 +464,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2063 فحصاً)
+npm run final-audit    # node final-audit.mjs (2067 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

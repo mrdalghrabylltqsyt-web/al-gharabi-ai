@@ -146,27 +146,27 @@ function writeSeededState(): void {
     const cbRes = await fetch(`${BASE}/api/platforms/facebook/oauth/callback?state=${encodeURIComponent(state)}&code=TESTCODE`);
     check('ربط Facebook ينجح', cbRes.status === 200, `status=${cbRes.status}`);
 
-    group('2) دورة العقل التجاري تُسلّم المتابعة المستحقة فعلاً (إصلاح العطل)');
+    group('2) دورة العقل التجاري لا ترسل خارج نافذة Meta (24 ساعة من رسالة العميل)');
     const before = mockState.sentMessages.length;
     const run1 = await (await fetch(`${BASE}/api/agent/commercial/run`, { method: 'POST', headers: auth, body: '{}' })).json();
     check('الدورة تعمل', run1.success === true, JSON.stringify(run1));
-    check('الدورة تُعلن إرسال متابعة واحدة (followUpsSent=1)', run1.result?.followUpsSent === 1, JSON.stringify(run1.result));
+    check('لا إرسال خارج النافذة (followUpsSent=0)', run1.result?.followUpsSent === 0, JSON.stringify(run1.result));
+    check('الحجب مُعلن بعدّاد windowBlocked', Number(run1.result?.windowBlocked || 0) >= 1, JSON.stringify(run1.result));
     const sent = mockState.sentMessages.slice(before);
-    check('وصلت متابعة حقيقية كرسالة خاصة للمستلم الصحيح', sent.length === 1 && sent[0].recipientId === 'PSID_FU', JSON.stringify(sent));
-    check('معرّف رسالة المتابعة حقيقي من Meta', sent.length === 1 && /^mid\./.test(sent[0].messageId || ''), JSON.stringify(sent));
+    check('لم تصل أي متابعة لمزوّد Meta', sent.length === 0, JSON.stringify(sent));
     check('لم تُرسل متابعة كتعليق عام إطلاقاً', mockState.commentReplies.length === 0, JSON.stringify(mockState.commentReplies));
 
-    group('3) حماية منع التكرار تبقى سليمة (لا إرسال ثانٍ لنفس المفتاح)');
+    group('3) إعادة الدورة لا ترسل شيئاً (لا محاولة عبثية متكررة)');
     const msgsAfterFirst = mockState.sentMessages.length;
     const run2 = await (await fetch(`${BASE}/api/agent/commercial/run`, { method: 'POST', headers: auth, body: '{}' })).json();
     check('الدورة الثانية لا ترسل شيئاً (followUpsSent=0)', run2.result?.followUpsSent === 0, JSON.stringify(run2.result));
     check('لا رسالة إضافية وصلت إلى Meta', mockState.sentMessages.length === msgsAfterFirst, `delta=${mockState.sentMessages.length - msgsAfterFirst}`);
 
-    group('4) الحالة بعد الإصلاح: followUpsSent ارتفع والمتابعة القادمة أُعيدت جدولتها');
+    group('4) الحالة بعد الدورة: لا عدّاد متابعة كاذب');
     const leads1 = await (await fetch(`${BASE}/api/commercial/leads`, { headers: auth })).json();
     const lead1 = (leads1.leads || []).find((l: any) => l.id === 'lead_fu');
-    check('العميل يعرض followUpsSent=1', lead1?.followUpsSent === 1, JSON.stringify(lead1));
-    check('لا متابعة جديدة بعد ردّنا (لا إلحاح — nextFollowUpAt=null)', lead1?.nextFollowUpAt === null, JSON.stringify(lead1));
+    check('العميل يعرض followUpsSent=0 (لم يُرسل)', lead1?.followUpsSent === 0, JSON.stringify(lead1));
+    check('العميل ما زال محفوظاً للمالك (لا حذف)', Boolean(lead1), JSON.stringify(lead1));
 
     group('5) مفتاح الإيقاف الطارئ (Kill Switch) — إيقاف فوري شامل');
     const ksGet = await (await fetch(`${BASE}/api/agent/commercial/kill-switch`, { headers: auth })).json();
@@ -198,7 +198,7 @@ function writeSeededState(): void {
     check('حالة المفتاح تصمد بعد restart (مفعَّل)', ksAfter.killSwitch?.enabled === true, JSON.stringify(ksAfter.killSwitch));
     const leadsAfter = await (await fetch(`${BASE}/api/commercial/leads`, { headers: auth })).json();
     const leadAfter = (leadsAfter.leads || []).find((l: any) => l.id === 'lead_fu');
-    check('عدّاد المتابعة يصمد بعد restart (followUpsSent=1)', leadAfter?.followUpsSent === 1, JSON.stringify(leadAfter));
+    check('عدّاد المتابعة يصمد بعد restart (followUpsSent=0)', leadAfter?.followUpsSent === 0, JSON.stringify(leadAfter));
   } catch (err) {
     failures.push(`fatal: ${err instanceof Error ? err.message : String(err)}`);
   } finally {

@@ -204,6 +204,16 @@ async function integration(): Promise<void> {
       providerTokens: {
         facebook: encryptCredForTest({ pageId: 'PAGE_MW', pageAccessToken: FB_PAGE_TOKEN, userAccessToken: 'FB_USER_TOKEN', connectedAt }),
       },
+      // رسالة حديثة (داخل نافذة 24 ساعة) لإثبات أن الحارس لا يحجب الرد المشروع.
+      socialComments: [{
+        id: 'msg_recent', platform: 'facebook', externalId: 'MSG_RECENT', kind: 'message',
+        text: 'هل يوجد توصيل؟', authorName: 'زبون حديث', authorId: 'PSID_RECENT',
+        createdAt: new Date(nowMs - 60_000).toISOString(), replyTarget: { recipientId: 'PSID_RECENT' },
+      }, {
+        id: 'msg_old', platform: 'facebook', externalId: 'MSG_OLD', kind: 'message',
+        text: 'هل يوجد توصيل؟', authorName: 'زبون قديم', authorId: 'PSID_OLD',
+        createdAt: new Date(nowMs - 50 * 3600_000).toISOString(), replyTarget: { recipientId: 'PSID_OLD' },
+      }],
     },
   };
   writeFileSync(join(stateDir, '.gharabi-state.json'), JSON.stringify(stateSnapshot));
@@ -214,21 +224,35 @@ async function integration(): Promise<void> {
   if (!(await waitForHealth())) { console.log(log.slice(-2000)); throw new Error('الخادم لم يعد الإقلاع'); }
   const auth2 = await login();
 
-  group('5) دورة يدوية: الخارجي محجوب (نافذة 24h)، الداخلي يُرسَل');
+  group('5) دورة يدوية: كل متابعة بعد 24 ساعة من رسالة العميل محجوبة');
   const sentBefore = metaState.sentMessages.length;
   const run = await (await fetch(`${BASE}/api/agent/commercial/run`, { method: 'POST', headers: auth2, body: JSON.stringify({}) })).json();
   const r = run.result || {};
   check('الدورة نجحت', run.success === true, JSON.stringify(run).slice(0, 200));
-  check('متابعة واحدة أُرسلت (الداخلي فقط)', r.followUpsSent === 1, JSON.stringify(r));
-  check('حاجز النافذة سجّل رسالة واحدة محجوبة فقط (لا التعليق العام)', r.windowBlocked === 1, JSON.stringify(r));
-  check('نداء إرسال واحد فعلاً لمزوّد Meta', metaState.sentMessages.length === sentBefore + 1, `sent=${metaState.sentMessages.length}`);
-  check('المستلم هو الزبون داخل النافذة فقط (PSID_IN)', metaState.sentMessages[metaState.sentMessages.length - 1]?.recipientId === 'PSID_IN', JSON.stringify(metaState.sentMessages));
+  check('لا متابعة أُرسلت (العميل خارج نافذة 24 ساعة)', r.followUpsSent === 0, JSON.stringify(r));
+  check('حاجز النافذة سجّل المحجوبين فقط (لا التعليق العام)', r.windowBlocked === 2, JSON.stringify(r));
+  check('لا نداء إرسال لمزوّد Meta', metaState.sentMessages.length === sentBefore, `sent=${metaState.sentMessages.length}`);
   check('لم يُرسَل شيء للزبون خارج النافذة (PSID_OUT)', !metaState.sentMessages.some((m) => m.recipientId === 'PSID_OUT'), JSON.stringify(metaState.sentMessages));
+
+  group('5ب) الحارس لا يحجب رداً مشروعاً داخل نافذة 24 ساعة');
+  const recentReply = await fetch(`${BASE}/api/platforms/facebook/message-reply`, {
+    method: 'POST', headers: auth2,
+    body: JSON.stringify({ externalId: 'MSG_RECENT', recipientId: 'PSID_RECENT', text: 'أهلاً بيك، راسلنا ونوضحلك التفاصيل.' }),
+  });
+  check('رد داخل النافذة يُقبل', recentReply.status === 200, String(recentReply.status));
+  check('وصل لمزوّد Meta للزبون الحديث فقط', metaState.sentMessages.length === sentBefore + 1 && metaState.sentMessages[sentBefore]?.recipientId === 'PSID_RECENT', JSON.stringify(metaState.sentMessages));
+  const oldReply = await fetch(`${BASE}/api/platforms/facebook/message-reply`, {
+    method: 'POST', headers: auth2,
+    body: JSON.stringify({ externalId: 'MSG_OLD', recipientId: 'PSID_OLD', text: 'أهلاً بيك، راسلنا ونوضحلك التفاصيل.' }),
+  });
+  const oldBody = await oldReply.json();
+  check('رد خارج النافذة يُحجب 409 OUTSIDE_META_WINDOW', oldReply.status === 409 && oldBody?.code === 'OUTSIDE_META_WINDOW', JSON.stringify({ status: oldReply.status, body: oldBody }));
+  check('لا نداء مزوّد للزبون القديم (حارس الإرسال)', !metaState.sentMessages.some((m) => m.recipientId === 'PSID_OLD'), JSON.stringify(metaState.sentMessages));
 
   group('6) آخر دورة معلنة تُظهر العدّاد (شفافية للمالك)');
   const ks = await (await fetch(`${BASE}/api/agent/commercial/kill-switch`, { headers: auth2 })).json();
-  check('lastRun يحمل windowBlocked', ks.lastRun?.windowBlocked === 1, JSON.stringify(ks.lastRun));
-  check('lastRun يحمل followUpsSent=1', ks.lastRun?.followUpsSent === 1, JSON.stringify(ks.lastRun));
+  check('lastRun يحمل windowBlocked=2', ks.lastRun?.windowBlocked === 2, JSON.stringify(ks.lastRun));
+  check('lastRun يحمل followUpsSent=0', ks.lastRun?.followUpsSent === 0, JSON.stringify(ks.lastRun));
 }
 
 async function main(): Promise<void> {

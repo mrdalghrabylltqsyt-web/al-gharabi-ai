@@ -56,6 +56,8 @@ interface LeadRow {
   archived?: boolean;
   backfill?: boolean;
   context?: CustomerContext | null;
+  /** سبب أهلية المتابعة/منعها — يمنع عرض «مستحقة» غير قابلة للإرسال. */
+  followUp?: { eligible: boolean; code: string; reason: string } | null;
 }
 
 interface DraftRow {
@@ -515,12 +517,15 @@ export function CommercialInbox() {
         )}
       </section>
 
-      {/* PR-S5: قسم مطوي «متابعات» (24/72) — لا يُفتح افتراضياً. */}
+      {/* PR-S5: قسم مطوي «متابعات» — «قابلة للإرسال» فقط، والمحجوب بنافذة Meta يظهر عدده. */}
       <section className="glass rounded-2xl p-5">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <button type="button" onClick={() => setFollowUpsOpen((v) => !v)} className="flex items-center gap-2 text-slate-200 text-sm font-bold">
             {followUpsOpen ? <ChevronUp className="w-4 h-4 text-amber-300" /> : <ChevronDown className="w-4 h-4 text-amber-300" />}
-            متابعات (24/72): <span className="text-amber-300">{followUpDrafts.length}</span>
+            متابعات قابلة للإرسال: <span className="text-amber-300">{followUpDrafts.length}</span>
+            {Number(data?.summary?.followUpsBlockedWindow || 0) > 0 ? (
+              <span className="text-[10px] font-normal text-slate-400">• محجوبة بنافذة Meta 24 ساعة: {Number(data.summary.followUpsBlockedWindow)}</span>
+            ) : null}
           </button>
           {followUpsOpen && followUpDrafts.length > 0 ? (
             <button type="button" disabled={busyId === 'bulk'} onClick={() => void rejectAllInSection(followUpDrafts, 'متابعات')} className="px-2.5 py-1 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-[11px] font-bold disabled:opacity-50 flex items-center gap-1">
@@ -588,6 +593,9 @@ export function CommercialInbox() {
                 <div className="text-[10px] text-slate-500 mt-1 flex items-center gap-2 flex-wrap">
                   <span>آخر تفاعل: {l.lastInteractionAt ? new Date(l.lastInteractionAt).toLocaleString('ar-IQ') : '—'}</span>
                   <span>• {l.followUpLabelAr}</span>
+                  {l.followUp && !l.followUp.eligible && l.followUp.code === 'OUTSIDE_META_WINDOW' ? (
+                    <span className="text-amber-300" title={l.followUp.reason}>• متابعة محجوبة: انتهت نافذة Meta (24 ساعة)</span>
+                  ) : null}
                   {l.hasPendingProposal ? <span className="text-amber-300">• عرض بانتظار التأكيد</span> : null}
                   {l.escalationReason ? <span className="text-rose-300 flex items-center gap-1"><AlertTriangle className="w-3 h-3" /> {l.escalationReason}</span> : null}
                 </div>
