@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
 import { fmtDateTime } from '../../utils/displayTime';
 import { useApp } from '../../context/AppContext';
 import { ScheduleTimestamp } from '../common/ScheduleTimestamp';
@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { SocialPlatformId, SocialCommentRecord, SocialApprovalRecord, SocialReplyRecord } from '../../types';
 import { apiService } from '../../services/api';
+// اللوحة تُحمَّل عند فتح «الحسابات» فقط؛ إدخالها في الحزمة الأولية يدفعها فوق حدّ 800KB.
+const PlatformTruthPanel = React.lazy(() => import('./PlatformTruthPanel').then((m) => ({ default: m.PlatformTruthPanel })));
 
 const INTENT_LABELS: Record<string, string> = {
   business_inquiry: 'استفسار تجاري',
@@ -389,6 +391,11 @@ export const SocialHubView: React.FC = () => {
           </button>
         ))}
       </div>
+
+      {/* حقيقة حالة المنصات: مصدر واحد يشرح كل اختلاف بين المؤشرات (للمالك). */}
+      {activeSubTab === 'accounts' && isOwner && (
+        <Suspense fallback={null}><PlatformTruthPanel /></Suspense>
+      )}
 
       {/* Sub-Tab 1: Platform Accounts Cards */}
       {activeSubTab === 'accounts' && (

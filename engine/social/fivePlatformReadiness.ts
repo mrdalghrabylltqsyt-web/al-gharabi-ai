@@ -24,7 +24,13 @@ export interface FivePlatformInput {
   /** ردود جاهزة بانتظار نقرتك لهذه المنصة. */
   approvals: { pending: number; oldestPendingAt: string | null; sent24h: number };
   /** آخر نشر حقيقي على المنصة (من سجل النشر). */
-  lastPublish: { at: string | null; ok: boolean | null; code: string | null };
+  lastPublish: {
+    at: string | null;
+    ok: boolean | null;
+    code: string | null;
+    /** المحاولة سبقت الربط الحالي: تاريخ لا حالة راهنة. */
+    staleForCurrentConnection?: boolean;
+  };
   /** القياس بعد النشر (مزامنة الأرقام). */
   metrics: { posts: number; withMetrics: number; issue: string | null } | null;
 }
@@ -118,9 +124,11 @@ export function buildFivePlatformReadiness(inputs: readonly FivePlatformInput[],
     if (!has('publish')) {
       lines.push({ key: 'publish', label: 'النشر الموحّد', state: 'unavailable', detail: 'لا نشر عبر واجهة هذه المنصة.', fix: null });
     } else {
-      const failedLast = p.lastPublish.ok === false;
+      // فشل سبق الربط الحالي لا يُعرض عطلاً راهناً: التاريخ يُذكر ولا يُحجب.
+      const stale = p.lastPublish.ok === false && p.lastPublish.staleForCurrentConnection === true;
+      const failedLast = p.lastPublish.ok === false && !stale;
       lines.push({ key: 'publish', label: 'النشر الموحّد', state: !p.connected ? 'blocked' : failedLast ? 'partial' : 'ready',
-        detail: `${MEDIA_RULE_AR[p.platform]}${p.lastPublish.at ? ` آخر نشر: ${p.lastPublish.ok ? 'نجح' : `فشل (${p.lastPublish.code || 'خطأ'})`} ${agoAr(p.lastPublish.at, ctx.nowMs)}.` : ' لم يُنشر بعد من النظام.'}`,
+        detail: `${MEDIA_RULE_AR[p.platform]}${p.lastPublish.at ? ` آخر محاولة: ${p.lastPublish.ok ? 'نجحت' : `فشلت (${p.lastPublish.code || 'خطأ'})`} ${agoAr(p.lastPublish.at, ctx.nowMs)}${stale ? ' — قبل الربط الحالي، ليست حالة راهنة' : ''}.` : ' لم يُنشر بعد من النظام.'}`,
         fix: failedLast ? 'راجع سبب آخر فشل في تشخيص النشر ثم أعد النشر.' : null });
     }
 

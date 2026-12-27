@@ -358,8 +358,9 @@ export function registerSocialManagerRoutes(app: express.Express, deps: SocialRo
 
   const adapters = () => buildAdapters((platform) => connectionFor(platform));
   const findAdapter = (platform: string) => adapters().find((a) => a.platform === platform) || null;
+  // الحالة الفعلية نفسها التي تعرضها الشاشات (لا الحالة الخام) — C2.
   const isVerifiedConnected = (platform: string) => {
-    const conn = platformConnections.get(platform);
+    const conn = connectionFor(platform);
     return Boolean(conn && conn.status === 'connected' && conn.providerVerified);
   };
 
@@ -916,8 +917,8 @@ export function registerSocialManagerRoutes(app: express.Express, deps: SocialRo
       hasContent:
         Boolean(post && String(post.content || '').trim().length > 0) ||
         (typeof req.body?.content === 'string' && req.body.content.trim().length > 0),
-      connected: platformConnections.get(platform)?.status === 'connected',
-      providerVerified: Boolean(platformConnections.get(platform)?.providerVerified),
+      connected: connectionFor(platform)?.status === 'connected',
+      providerVerified: Boolean(connectionFor(platform)?.providerVerified),
       supportsPublish: Boolean(adapter?.supports('publish')),
     });
     res.json({ success: result.ready, ready: result.ready, platform, postId: postId || null, checks: result.checks, reasons: result.reasons });
@@ -940,8 +941,8 @@ export function registerSocialManagerRoutes(app: express.Express, deps: SocialRo
       platform,
       approved: post.status === 'approved',
       hasContent: String(post.content || '').trim().length > 0,
-      connected: platformConnections.get(platform)?.status === 'connected',
-      providerVerified: Boolean(platformConnections.get(platform)?.providerVerified),
+      connected: connectionFor(platform)?.status === 'connected',
+      providerVerified: Boolean(connectionFor(platform)?.providerVerified),
       supportsPublish: Boolean(adapter?.supports('publish')),
     });
     if (!preflight.ready) {
@@ -1020,7 +1021,7 @@ export function registerSocialManagerRoutes(app: express.Express, deps: SocialRo
       success: true,
       platform,
       displayName: adapter.displayName,
-      connection: platformConnections.get(platform)?.status || 'disconnected',
+      connection: connectionFor(platform)?.status || 'disconnected',
       metrics: availability.map((m) => ({ ...m, value: m.available && m.metric in aggregated ? aggregated[m.metric] : null })),
       engagementRate: engagementRate(aggregated),
       sampleSize: records.length,

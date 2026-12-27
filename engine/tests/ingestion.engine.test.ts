@@ -79,7 +79,8 @@ group('2) مصفوفة المنصات: عشر صفوف مشتقة من السج�
   check('whatsapp channel=webhook (W1)', byP.whatsapp.channel === 'webhook');
   check('tiktok cannot ingest (no ingest channel)', byP.tiktok.canIngest === false);
   const ingestible = ingestiblePlatforms();
-  check('ingestible = telegram/facebook/instagram/youtube/whatsapp', ['telegram', 'facebook', 'instagram', 'youtube', 'whatsapp'].every((p) => ingestible.includes(p as any)) && ingestible.length === 5);
+  // Threads يُقرأ دورياً عبر /replies، فهو قناة استقبال منفّذة لا «مصدر غير متوقع».
+  check('ingestible = telegram/facebook/instagram/youtube/whatsapp/threads', ['telegram', 'facebook', 'instagram', 'youtube', 'whatsapp', 'threads'].every((p) => ingestible.includes(p as any)) && ingestible.length === 6);
   check('non-ingestible platform not claimed', !ingestible.includes('snapchat' as any));
 }
 
@@ -159,8 +160,8 @@ group('6) الصحة: حقول تقنية فقط (لا اسم/نص/رد)');
   check('health has channels map', typeof h.channels === 'object' && h.channels.youtube === 'polling');
   check('health exposes NO author name', !flat.includes('CANARY_AUTHOR'));
   check('health exposes NO comment text', !flat.includes('CANARY_COMMENT_TEXT'));
-  check('health lists ingestible platforms', h.ingestiblePlatforms.length === 5);
-  check('health lists channels missing (honest)', h.channelsMissing.length === 5);
+  check('health lists ingestible platforms', h.ingestiblePlatforms.length === 6);
+  check('health lists channels missing (honest)', h.channelsMissing.length === 4);
 
   // انحراف: حدث من منصة بلا قناة إدخال => degraded + unexpected.
   const bad = buildIngestionHealth(summarizeIngestion({ events: [mkEvent({ platform: 'snapchat', text: 'x', externalId: 's1', createdAt: new Date().toISOString() })] }));

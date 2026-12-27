@@ -4407,7 +4407,7 @@ add('watcher-advisory-not-authority',
     telegramModule.includes('providerCode?: number | null'),
     'Telegram يُمرّر error_code الحقيقي (403/400) والكود المصنَّف بدل رسالة عامة');
   add('publish-no-connector-external-setup',
-    /if \(!hasRealConnector\(platform\)\) \{[\s\S]{0,200}?EXTERNAL_SETUP_REQUIRED[\s\S]{0,200}?const conn: any = platformConnections\.get\(platform\)/.test(server),
+    /if \(!hasRealConnector\(platform\)\) \{[\s\S]{0,200}?EXTERNAL_SETUP_REQUIRED[\s\S]{0,200}?const conn: any = (?:platformConnections\.get\(platform\)|effectivePlatformConnection\(platform\))/.test(server),
     'النشر يعلن EXTERNAL_SETUP_REQUIRED لمنصة بلا موصل منفّذ قبل فحص الاتصال (لا NOT_CONNECTED المضلِّل)');
   add('publish-all-platforms-tests',
     read('engine/tests/platform.integration.test.ts').includes("code === 'CAPABILITY_NOT_SUPPORTED'") &&
@@ -5855,7 +5855,8 @@ add('watcher-advisory-not-authority',
 
     add('prc-telegram-connection-single-source',
       /function effectivePlatformConnection\(/.test(server) &&
-      /platform === "telegram"[\s\S]{0,200}telegramConnectorConfigured\(\)/.test(server) &&
+      /platform === "telegram"[\s\S]{0,200}telegramSendConfigured\(\)/.test(server) &&
+      /function telegramReceiveConfigured\(\)/.test(server) &&
       /deps\.effectiveConnection \? deps\.effectiveConnection\(platform\)/.test(routesSrc) &&
       (server.match(/effectivePlatformConnection\(p\)/g) || []).length >= 5,
       'حالة اتصال Telegram من مصدر واحد: لا «متصل» بلا اعتماد موصل فعّال، وتقرأه كل الشاشات');
@@ -6802,6 +6803,48 @@ add('watcher-advisory-not-authority',
     read('engine/ops/centerProbe.ts').includes('ownerChannelReachable') &&
     server.includes('probeCenterHealth({ url, ownerChannelReachable })'),
     '503 من أصل Render لا يُقرأ «حجب Cloudflare» فيُخفي انقطاع المركز، وغياب قناة تنبيه المركز ليس عطلاً إن كان التطبيق الرئيسي يُنبّه المالك فعلاً');
+  // ── حقيقة حالة المنصة: مصدر واحد يفصل سبعة معانٍ ──────────────────────
+  add('platform-truth-single-source',
+    fs.existsSync(path.join(root, 'engine/social/platformStatusTruth.ts')) &&
+    read('engine/social/platformStatusTruth.ts').includes('export function buildPlatformTruth(') &&
+    server.includes('function platformStatusTruthReport()') &&
+    /app\.get\("\/api\/platforms\/status-truth",\s*requireOwner/.test(server) &&
+    server.includes('const conn: any = effectivePlatformConnection(id);'),
+    'تقرير واحد لكل منصة يفصل الكود/الإعداد/التفويض/الاتصال/القراءة/النشر/الاستقبال، ومصدر الاتصال هو effectivePlatformConnection');
+  add('platform-truth-no-raw-connected',
+    /function connectedPlatformIds\(\)[\s\S]{0,500}?c\?\.status === "connected" && c\?\.providerVerified === true/.test(server) &&
+    server.includes('connected: c?.status === "connected" && c?.providerVerified === true, verified: c?.providerVerified === true') &&
+    /resolveReauthNotificationsForConnected[\s\S]{0,500}?c\?\.status === "connected" && c\?\.providerVerified === true/.test(server) &&
+    read('src/context/AppContext.tsx').includes("connection.status === 'connected' && connection.providerVerified === true"),
+    'لا عدّاد ولا شاشة تعدّ المنصة «متصلة» بلا providerVerified — الحالة المحفوظة وحدها لا تكفي');
+  add('platform-truth-publish-not-stale-confused',
+    read('engine/social/platformStatusTruth.ts').includes('export function publishAttemptStaleForCurrentConnection(') &&
+    read('engine/social/platformStatusTruth.ts').includes("state: 'failed_stale'") &&
+    read('engine/social/platformStatusTruth.ts').includes('staleForCurrentConnection: true') &&
+    server.includes('connectedAt: conn?.connectedAt || null'),
+    'فشل النشر قبل الربط الحالي تاريخ (failed_stale) لا حالة راهنة — يفسّر NOT_CONNECTED على منصة متصلة الآن');
+  add('publish-counts-provider-receipt',
+    server.includes('const postHasProviderReceipt = (post: any): boolean =>') &&
+    /post\?\.status === "published" && !postHasProviderReceipt\(post\)/.test(server) &&
+    /publishRecords[\s\S]{0,300}?state === "published" \|\| r\.state === "scheduled"/.test(server),
+    'منشور «منشور» بإيصال مزوّد حقيقي يصمد بعد إعادة الإقلاع، والادعاء بلا إيصال يُخفَّض — فلا رقمان لنفس المنشور');
+  add('telegram-polling-connection-separated',
+    /function telegramPollingPublicStatus\(\)[\s\S]{0,900}?sendReady/.test(server) &&
+    /telegramPolling[\s\S]{0,400}?platformConnection/.test(server) &&
+    read('engine/tests/telegram.watcher.test.ts').includes("'sendReady'") &&
+    read('engine/tests/telegram.watcher.test.ts').includes("'platformConnection'"),
+    'دورة معالجة Telegram تُعلن منفصلة عن الاتصال: sendReady=false وplatformConnection=disconnected بلا ادّعاء healthy');
+  add('ingestion-threads-channel-declared',
+    read('engine/social/ingestionEngine.ts').includes("threads: 'polling'") &&
+    read('engine/tests/ingestion.engine.test.ts').includes("'threads'") &&
+    server.includes('snap?.summary?.perPlatformLastAt || snap?.health?.lastIngestionPerPlatform'),
+    'Threads قناة استقبال معلنة فلا تُعدّ «مصدراً غير متوقع»، وآخر استقبال يُقرأ من الملخّص لا من كتلة الصحة');
+  add('platform-truth-regression-tests',
+    pkg.scripts['test:platform-status-truth'] === 'tsx engine/tests/platform.status.truth.test.ts' &&
+    pkg.scripts['test:platform-status-truth-server'] === 'tsx engine/tests/platform.status.truth.server.test.ts' &&
+    read('package.json').includes('npm run test:platform-status-truth') &&
+    read('package.json').includes('npm run test:platform-status-truth-server'),
+    'اختبارات انحدار (وحدة + خادم حقيقي) تمنع رجوع خلط المعاني وإعلان اتصال بلا تحقق');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

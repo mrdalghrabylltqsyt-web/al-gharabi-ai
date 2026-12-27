@@ -102,6 +102,9 @@ const INGESTION_CHANNEL_BY_PLATFORM: Record<string, IngestionChannel> = Object.f
   // W1: استقبال WhatsApp Cloud API عبر webhook موقّع (X-Hub-Signature-256 على الجسم الخام).
   whatsapp: 'webhook',
   youtube: 'polling',
+  // Threads يُقرأ دورياً عبر /{media-id}/replies (threadsReadStatus في server.ts).
+  // غيابه هنا كان يجعل كل استقبال Threads «مصدراً غير متوقع» — تشخيص كاذب.
+  threads: 'polling',
 });
 
 /** يبني مصفوفة الاستقبال من سجل الموصلات مباشرةً (لا قائمة موازية). */

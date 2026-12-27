@@ -1917,6 +1917,13 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
     if (!res.ok || !data.success) throw new Error(data.error || 'تعذر تحميل جاهزية المنصات');
     return data;
   },
+  /** حقيقة حالة كل منصة: سبعة معانٍ منفصلة + نطاق كل عدّاد (للمالك). */
+  async getPlatformStatusTruth(): Promise<any> {
+    const res = await fetch('/api/platforms/status-truth', { headers: getAuthHeaders(), cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر تحميل حقيقة حالة المنصات');
+    return data;
+  },
   /** تبديل وضع إرسال العقل التجاري (approval | auto) — مستقل عن Kill Switch. */
   async setCommercialSendMode(mode: 'approval' | 'auto'): Promise<any> {
     const res = await fetch('/api/agent/commercial/send-mode', { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ mode }) });

@@ -220,7 +220,7 @@ export const DashboardView: React.FC = () => {
             </span>
           </div>
           <p className="mt-1 text-[11px] text-slate-500">
-            {pendingPosts.length} قيد المراجعة والاعتماد
+            {pendingPosts.length} قيد المراجعة والاعتماد · من أصل {posts.length} منشوراً مسجلاً (يشمل المسودات، لا محاولات النشر)
           </p>
         </button>
       </div>
