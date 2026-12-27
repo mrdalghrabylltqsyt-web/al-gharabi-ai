@@ -192,6 +192,7 @@ export function classifyCampaignOutcomes(input: CampaignOutcomeInput): CampaignO
       at: new Date(nowMs).toISOString(),
       providerId: o.evidenceRefs[1] || null,
       sourceRef: `campaign:${o.campaignId}`,
+      refs: { campaignId: o.campaignId },
     });
   }
 

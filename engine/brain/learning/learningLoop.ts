@@ -60,6 +60,11 @@ export interface LearningEvent {
   providerId?: string | null;
   /** مرجع المصدر (سجل/واجهة) للتدقيق. */
   sourceRef?: string | null;
+  /**
+   * معرّفات السجلات التي يربطها الدرس (بيع/حملة/منتج) — تُحفظ في الذاكرة كي
+   * تُطابقها رحلة الأدلة بدل البحث بالنص. لا تُخترع.
+   */
+  refs?: Record<string, string | null>;
 }
 
 /** يحوّل حدث تعلّم إلى عنصر ذاكرة (بأصل صحيح، بلا ترقية AI إلى حقيقة). */
@@ -80,7 +85,7 @@ export function learningEventToMemory(event: LearningEvent, now: number): { stor
     now,
     sampleSize: event.sampleSize,
     confidence: event.confidence,
-    refs: { subject: event.subject, providerId: event.providerId ?? null },
+    refs: { subject: event.subject, providerId: event.providerId ?? null, ...(event.refs || {}) },
     platform: event.platform ?? null,
     sourceRefs: event.sourceRef ? [event.source, event.sourceRef] : [event.source],
     summary: `${LEARNING_EVENT_LABELS_AR[event.kind]}: ${event.detail}`.slice(0, 300),

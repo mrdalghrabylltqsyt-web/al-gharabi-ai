@@ -54,7 +54,7 @@ const sale = (id: string, productId: string | null = 'p1', amount = 1_000_000, r
   assert.equal(statement.totals.netRevenue, 500_000);
 }
 
-// 4) مرتجع لبيعة غير موجودة أو لشهر آخر ⇒ يُعلن ولا يُحسب (لا تخمين).
+// 4) مرتجع لبيعة غير مسجّلة إطلاقاً ⇒ يُعلن؛ ومرتجع لشهر آخر لا يشوّه حكم هذا الشهر.
 {
   const statement = buildProfitStatement({
     monthKey: '2026-12',
@@ -66,6 +66,18 @@ const sale = (id: string, productId: string | null = 'p1', amount = 1_000_000, r
   assert.equal(statement.totals.netProfit, null);
   assert.equal(statement.totals.returns, 0);
   assert.equal(statement.missingInputs.some((m) => m.code === 'return_unknown_sale'), true);
+
+  // مرتجع على بيعة الشهر الماضي: يخصّ شهره ولا يمنع تحقق هذا الشهر.
+  const otherMonth = buildProfitStatement({
+    monthKey: '2026-12',
+    sales: [sale('s-nov', 'p1', 500_000, '2026-11-10T10:00:00Z'), sale('s1', 'p1', 1_000_000)],
+    products: [{ id: 'p1', purchaseCost: 700_000 }],
+    expenses: [{ id: 'e1', month: '2026-12', amount: 50_000, note: 'إعلان', recordedBy: 'owner', recordedAt: '2026-12-01T00:00:00Z' }],
+    returns: [{ id: 'r-nov', saleId: 's-nov', amount: 50_000, reason: 'إرجاع', recordedBy: 'owner', recordedAt: '2026-12-02T00:00:00Z' }],
+  });
+  assert.equal(otherMonth.status, 'verified', JSON.stringify(otherMonth.missingInputs));
+  assert.equal(otherMonth.totals.netProfit, 250_000);
+  assert.equal(otherMonth.missingInputs.length, 0);
 }
 
 // 5) صفقات خارج الشهر لا تدخل القائمة.
@@ -126,18 +138,26 @@ console.log('PASS honest profit statement (gross sales are never reported as net
   assert.equal(withoutCost.status, 'incomplete');
   assert.equal(withoutCost.totals.netProfit, null);
 
-  // بعد تسجيل تكلفة الجهاز: الربح يُحسب من بيانات حقيقية.
-  const priced = buildProfitStatement({ monthKey: '2026-12', sales: [saleRecord!], products: [{ id: 'p1', name: 'ثلاجة', cashPrice: 1_000_000, purchaseCost: 780_000 }] });
-  assert.equal(priced.status, 'verified');
-  assert.equal(priced.totals.netProfit, confirmed.proposal!.finalPrice - 780_000);
+  // بعد تسجيل تكلفة الجهاز والمصروف: الربح يُحسب من بيانات حقيقية.
+  const expense = { id: 'e-9', month: '2026-12', amount: 20_000, note: 'إعلان', recordedBy: 'owner', recordedAt: '2026-12-03T11:00:00Z' };
+  const priced = buildProfitStatement({ monthKey: '2026-12', sales: [saleRecord!], products: [{ id: 'p1', name: 'ثلاجة', cashPrice: 1_000_000, purchaseCost: 780_000 }], expenses: [expense] });
+  assert.equal(priced.status, 'verified', JSON.stringify(priced.missingInputs));
+  assert.equal(priced.totals.netProfit, confirmed.proposal!.finalPrice - 780_000 - 20_000);
+
+  // تكلفة مسجّلة بلا مصروف مسجّل ⇒ لا صافي مؤكد (غياب المصروف ليس صفر إنفاق).
+  const noExpense = buildProfitStatement({ monthKey: '2026-12', sales: [saleRecord!], products: [{ id: 'p1', purchaseCost: 780_000 }] });
+  assert.equal(noExpense.status, 'incomplete');
+  assert.equal(noExpense.totals.netProfit, null);
+  assert.equal(noExpense.missingInputs.some((m) => m.code === 'expense_missing'), true);
 
   // مرتجع مسجّل على الصفقة نفسها يخفض ربحها بالقدر المسجّل فقط.
   const withReturn = buildProfitStatement({
     monthKey: '2026-12', sales: [saleRecord!],
     products: [{ id: 'p1', name: 'ثلاجة', purchaseCost: 780_000 }],
+    expenses: [expense],
     returns: [{ id: 'ret-9', saleId: 'csale-9', amount: 100_000, reason: 'إرجاع جزئي', recordedBy: 'owner', recordedAt: '2026-12-20T10:00:00Z' }],
   });
-  assert.equal(withReturn.totals.netProfit, confirmed.proposal!.finalPrice - 780_000 - 100_000);
+  assert.equal(withReturn.totals.netProfit, confirmed.proposal!.finalPrice - 780_000 - 20_000 - 100_000);
 }
 
 console.log('PASS full sales cycle: inquiry → qualification → proposal → owner confirmation → sale → verified profit');

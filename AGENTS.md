@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 261 أمر تشغيل في السلسلة (منها 5 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2063 فحصاً.
+**الأعداد الحالية:** `npm test` = 262 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2072 فحصاً.
 
 **حقيقة حالة المنصة — سبعة معانٍ منفصلة ومصدر واحد (2026-12-27، `engine/social/platformStatusTruth.ts`):**
 كانت الشاشات تخلط جاهزية الكود بالإعداد بالتفويض بالاتصال بالقراءة بالنشر بالاستقبال، فتُعلن منصة «متصلة»
@@ -466,7 +466,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2067 فحصاً)
+npm run final-audit    # node final-audit.mjs (2072 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
@@ -564,6 +564,46 @@ src/components/agent/BrainCommandView.tsx     لوحة العقل المفكر
 `POST /api/owner/profit/expenses`، `POST /api/owner/profit/returns`، `GET /api/owner/profit/statement` (للمالك)، وقسم
 `profit` في `/api/commercial/monthly-report`. المصروفات/المرتجعات في مفتاح الحالة التجاري نفسه (بلا جدول جديد).
 **لا تعرض إجمالي المبيعات كربح ولا ربحاً تقديرياً كأنه مؤكد.**
+
+### تصحيح 2026-12-27: `verified` لم يكن يشترط مصروفاً، ومرتجع شهر آخر كان يشوّه الشهر
+
+`buildProfitStatement` كان يُعلن `status='verified'` و`netProfit` بمجرد وجود تكلفة لكل صفقة، فيُخصم «صفر مصروف»
+ويعرض الربح كأنه مؤكد — يخالف القاعدة أعلاه نفسها. ويُسقط أي مرتجع لبيعة **في شهر آخر** بندَ `return_unknown_sale`
+فيصير الشهر «ناقصاً» بلا سبب. الآن: لا `verified` بلا مصروف مسجّل (`expense_missing`)، والمرتجع يُعلَن فقط إن كانت
+بيعته غير مسجّلة إطلاقاً (`if (!allSales.some(...))`)؛ مرتجع شهر آخر يخصّ شهره. الاختبارات في
+`test:profit-accounting` (ومنها حالة المرتجع العابر للشهر).
+
+## حلقة النتيجة التجارية: النشر ← التفاعل ← البيع ← الربح ← الدرس (2026-12-27)
+
+ثلاثة انقطاعات مُثبتة أُصلحت بلا إعادة بناء أي نظام:
+
+1. **النشر الناجح كان يُتعلَّم فشلاً.** `RuntimePublish.state` يُقارن بـ`PUBLISHED` (حروف كبيرة) بينما سجلات
+   Facebook/Instagram/Threads/Telegram تُكتب `state:'published'` بلا `verified`، و`brainRuntimePublishes` كان يقرأ
+   المعرّف من `externalVideoId` وحده (Meta تحفظه في `providerPostId`) فيصل `null`. الآن
+   `engine/brain/runtimeRecords.ts` (تحويل صافٍ: `providerPostIdOf`/`publishRowsToRuntime`/`commentRowsToRuntime`/
+   `replyRowsToRuntime`) و`publishSucceeded()` في `runtime.ts` يقارنان الحالة بلا حساسية لحالة الأحرف، **ولا يُعلن
+   نجاح بلا معرّف مزوّد**؛ الفشل المؤكد وحده (`error` أو `failed`) يُسجَّل `FAILURE`.
+2. **الوارد الحقيقي لم يُعلّم شيئاً.** `buildLearningEvents` لم يكن يقرأ التعليقات، فتبقى مؤشرات التعلّم صفراً مع تفاعل
+   مسجّل. الآن يُنتج حدث `AUDIENCE_RESPONSE` **مجمّعاً ليوم/منصة** بعيّنة `sampleSize` وثقة من حجمها، وصوت المعرض
+   (`selfAuthored`/`ownedByMe`) مستبعد، والمصدر `customerComments()` (مصدر العرض الواحد).
+3. **البيع لم يُنتج درساً.** `engine/commercial/saleOutcomeLesson.ts` يبني درساً من سجل البيع نفسه بمرجعي
+   `refs.saleId`/`refs.campaignId`، ويُحفظ عند `POST /api/commercial/sales` عبر `learningEventToMemory` +
+   `persistBrainMemory`. `LearningEvent.refs` تُدمج في `MemoryRecord.refs`، فرحلة الأدلة تُطابق الدرس بالبيع لا بالنص
+   (`engine/brain/journeyEvidence.ts` صار يستبعد `selfAuthored` أيضاً لا `ownedByMe` وحده).
+   الدرس `isFact=false` بلا تكلفة شراء مسجّلة — لا تعلّم من نتيجة غير موثّقة.
+
+**حلقة التعلّم الإدراكية** (`buildCognitionLearningLoop` في `server.ts`) كانت تعدّ مراقب YouTube وحده وتقيس MEMORY
+بمفاتيح `lesson:` التي لا يكتبها أحد، فتُظهر أصفاراً رغم ردود وصفقات. صارت: ACTION/RESULT من `socialReplies` لكل
+المنصات (بلا تكرار مع المراقب)، FOLLOW_UP من المراقب معلَناً كذلك، LESSON = تغيّر تفاعل + دروس نتيجة بيع/حملة،
+MEMORY = كل `lesson:`.
+
+**لوحة التحليلات** لم تعد تسمّي عدد المحادثات المغلقة «عقود تقسيط مكتملة»: بند `commercial` في `/api/analytics/overview`
+يقرأ `buildCommercialSignals` (صفقات الشهر/قيمتها/صافي الربح بحالته) ويعرض النقص صراحةً.
+
+**الترابط:** `test:commercial-outcome-learning` (39 فحصاً على بيانات اصطناعية معزولة `SYNTH_*` — لا تُقرأ كنتيجة
+تجارية حقيقية) + 5 فحوص final-audit (`brain-learning-reads-provider-post-id`، `brain-learning-from-real-inbound`،
+`sale-outcome-lesson-wired`، `profit-verified-requires-recorded-expense`، `analytics-commercial-kpi-real`).
+**عند إضافة إشارة «تعلّم» أو «ربح»: مرّرها عبر هذه المسارات ولا تعِد حسابها في شاشة.**
 
 ## القيود المالية: حفظ قبل الرد + دينار صحيح + إسناد ثلاث حالات (2026-12-25)
 

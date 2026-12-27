@@ -134,13 +134,16 @@ export function buildRuntimeDecisionContext(input: RuntimeBrainInput): RuntimeDe
   };
 }
 
-/** تعليق حقيقي وارد من التطبيق (اجتماعي/مراقب YouTube). */
+/** سجل تعليق/رسالة حقيقية واردة (الوارد بعد استبعاد صوت المعرض). */
 export interface RuntimeComment {
   platform: PlatformId;
   externalId: string;
   text: string;
   authorName?: string | null;
   at?: string | null;
+  /** وسم من المنصة نفسها بأنه صادر عن حساب المعرض (لا يُحسب تعلّماً جماهيرياً). */
+  selfAuthored?: boolean;
+  ownedByMe?: boolean;
 }
 
 /** رد حقيقي مُسجَّل (سجل socialReplies). */
@@ -248,6 +251,16 @@ export interface RuntimeBrainOutput {
 
 const PUBLISH_OK_STATES = new Set(['PUBLISHED', 'VERIFIED']);
 
+/**
+ * نجاح النشر يُقرأ من وسم المزوّد أو من حالة السجل **بلا حساسية لحالة الأحرف**
+ * (سجلات Facebook/Instagram/Threads/Telegram تُكتب `state:'published'` بحروف صغيرة
+ * وبلا `verified`)، ولا يُعلن نجاحاً بلا معرّف منشور حقيقي.
+ */
+export function publishSucceeded(p: RuntimePublish): boolean {
+  if (p.error) return false;
+  return p.verified === true || PUBLISH_OK_STATES.has(String(p.state ?? '').trim().toUpperCase());
+}
+
 /** يحوّل سجلات الأداء الحقيقية إلى ملاحظات توقيت (المشاهدات كمؤشر أداء). */
 export function timingObservationsFromRecords(records: PlatformMetricRecord[], platform?: PlatformId): TimingObservation[] {
   const out: TimingObservation[] = [];
@@ -312,13 +325,17 @@ export function buildLearningEvents(input: {
   }
 
   for (const p of input.publishes) {
-    const ok = Boolean(p.verified) || PUBLISH_OK_STATES.has(String(p.state || ''));
+    const providerId = p.externalId || null;
+    // لا يُعلن نجاح بلا معرّف منشور من المزوّد؛ والفشل المؤكد وحده يُسجَّل فشلاً.
+    const ok = Boolean(providerId) && publishSucceeded(p);
+    const failed = Boolean(p.error) || String(p.state || "").trim().toLowerCase() === "failed";
+    if (!ok && !failed) continue;
     events.push({
-      id: `publish:${p.platform}:${p.externalId || 'unknown'}`,
+      id: `publish:${p.platform}:${providerId || 'unknown'}`,
       kind: ok ? 'OUTCOME' : 'FAILURE',
       subject: `${p.platform}:publish`,
       detail: ok
-        ? `نشر ${p.externalId || ''} وصل حالة ${p.state || 'PUBLISHED'}.`
+        ? `نشر ${providerId} وصل حالة ${p.state || 'PUBLISHED'}.`
         : `نشر فشل/غير مُتحقَّق: ${p.error || p.state || 'غير معروف'}.`,
       source: `${p.platform} — سجل النشر`,
       sourceRef: 'publishRecords',
@@ -327,14 +344,14 @@ export function buildLearningEvents(input: {
       isFact: true,
       at: p.createdAt || new Date(input.now).toISOString(),
       platform: p.platform,
-      providerId: p.externalId || null,
+      providerId,
     });
     if (ok) {
       events.push({
-        id: `verify:${p.platform}:${p.externalId || 'unknown'}`,
+        id: `verify:${p.platform}:${providerId}`,
         kind: 'VERIFICATION',
         subject: `${p.platform}:publish_verified`,
-        detail: `تحقق نشر بمعرّف ${p.externalId || 'غير معروف'}.`,
+        detail: `تحقق نشر بمعرّف ${providerId}.`,
         source: `${p.platform} — تحقق نشر`,
         sourceRef: 'publishRecords',
         sampleSize: 1,
@@ -342,7 +359,7 @@ export function buildLearningEvents(input: {
         isFact: true,
         at: p.createdAt || new Date(input.now).toISOString(),
         platform: p.platform,
-        providerId: p.externalId || null,
+        providerId,
       });
     }
   }
@@ -379,6 +396,37 @@ export function buildLearningEvents(input: {
         providerId: w.commentId,
       });
     }
+  }
+
+  // تفاعل الزبون الحقيقي: يُجمَّع ليوم/منصة واحدة بدل حدث لكل تعليق (يحدّ التضخّم ويحمل
+  // عيّنة صادقة)، وصوت المعرض مستبعد. لا يُدّعى بيع ولا ربح من تعليق.
+  const audience = new Map<string, { platform: PlatformId; day: string; count: number; lastAt: string; sample: string }>();
+  for (const c of input.comments || []) {
+    if (!c || !c.platform || !String(c.text || '').trim()) continue;
+    if (c.selfAuthored === true || c.ownedByMe === true) continue;
+    const at = String(c.at || '') || new Date(input.now).toISOString();
+    const day = /^\d{4}-\d{2}-\d{2}/.test(at) ? at.slice(0, 10) : new Date(input.now).toISOString().slice(0, 10);
+    const key = `${c.platform}:${day}`;
+    const row = audience.get(key) || { platform: c.platform, day, count: 0, lastAt: at, sample: '' };
+    row.count += 1;
+    if (at >= row.lastAt) { row.lastAt = at; row.sample = String(c.text).replace(/\s+/g, ' ').trim().slice(0, 80); }
+    audience.set(key, row);
+  }
+  for (const row of audience.values()) {
+    events.push({
+      id: `audience:${row.platform}:${row.day}`,
+      kind: 'AUDIENCE_RESPONSE',
+      subject: `${row.platform}:audience_response:${row.day}`,
+      detail: `${row.count} تعليق/رسالة زبون واردة في ${row.day} (أحدثها: «${row.sample}»).`,
+      source: `${row.platform} — الوارد الحقيقي`,
+      sourceRef: 'socialComments',
+      sampleSize: row.count,
+      confidence: row.count >= 3 ? 'high' : row.count >= 2 ? 'medium' : 'low',
+      isFact: true,
+      at: row.lastAt,
+      platform: row.platform,
+      providerId: null,
+    });
   }
 
   return dedupeLearningEvents(events);
