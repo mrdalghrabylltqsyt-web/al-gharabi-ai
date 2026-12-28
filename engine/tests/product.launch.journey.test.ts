@@ -204,6 +204,13 @@ async function run(): Promise<void> {
     check('المنشورات تحمل نوع الوسيط image (إصلاح MEDIA_REQUIRED)', launchedPosts.every((p: any) => p.mediaType === 'image' && /^https:\/\//.test(String(p.mediaUrl || ''))), JSON.stringify(launchedPosts.map((p: any) => [p.mediaType, p.mediaUrl])));
     check('المنشورات تحمل موعد نشر مخططاً', launchedPosts.every((p: any) => typeof p.plannedPublishAt === 'string' && p.plannedPublishAt.length === 16));
 
+    // نقرتان متتاليتان تُنشئان منشورين متنافسين لنفس المنتج ⇒ يحجبها الحارس.
+    const dupLaunch = await ownerApi('/api/owner/products/p1/launch', { method: 'POST', body: {} });
+    check('إطلاق ثانٍ لنفس المنتج محجوب 409', dupLaunch.status === 409 && dupLaunch.body.code === 'LAUNCH_ALREADY_OPEN', JSON.stringify(dupLaunch.body).slice(0, 200));
+    check('الحجب يذكر الحملة المفتوحة', String(dupLaunch.body.campaignId || '') === String(campaignId));
+    const postsAfterDup = (await ownerApi('/api/workspace/content')).body.posts || [];
+    check('الحجب لم يُنشئ منشورات مكررة', postsAfterDup.length === postsAfterLaunch.length);
+
     group('4) الاعتماد يُجدول تلقائياً');
     const approve = await ownerApi(`/api/ai/marketing-campaigns/${campaignId}/drafts/bulk`, { method: 'POST', body: { taskIds: tasks.map((t: any) => t.id), action: 'approve' } });
     check('اعتماد جماعي ناجح', approve.status === 200 && approve.body.appliedCount === tasks.length, JSON.stringify(approve.body).slice(0, 200));

@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2082 فحصاً.
+**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2083 فحصاً.
 
 **إطلاق المنتج بنقرة واحدة: خطة بأدلة ← محتوى ← اعتماد ← نشر مجدول ← زبون جاد ← المالك (2026-12-28):**
 أربعة انقطاعات مُثبتة في مسار «اختر منتجاً ← انشر ← بِع» أُصلحت بلا بناء نظام جديد:
@@ -48,8 +48,8 @@
 `default_unverified`، والجمهور `insufficient_sample` بلا أسئلة حقيقية، والنطاق الجغرافي
 `organic_only` غير قابل للاستهداف (لا اختراع جمهور). المسارات: `GET /api/owner/products/:id/launch-plan`
 و`POST /api/owner/products/:id/launch` (للمالك، مسودات `review` بلا نشر). الواجهة: زر «إطلاق» في
-قاعدة بيانات المعرض يعرض الخطة ثم ينشئ المسودات؛ الاعتماد الجماعي يجدولها على مواعيدها.
-الاختبارات: `test:product-launch-plan` (37) و`test:product-launch-journey` (41 على خادم حقيقي:
+قاعدة بيانات المعرض يعرض الخطة ثم ينشئ المسودات؛ الاعتماد الجماعي يجدولها على مواعيدها. **منع التكرار:** إطلاق ثانٍ لنفس المنتج يُرد 409 `LAUNCH_ALREADY_OPEN` ما دام له منشور `draft|review|approved|scheduled` (إلا `force:true`)، واستثناء منشور واحد داخل دورة النشر المجدول يُسجَّل ويُنبَّه ولا يوقف بقية الدورة ولا يمنع الحفظ.
+الاختبارات: `test:product-launch-plan` (37) و`test:product-launch-journey` (46 على خادم حقيقي:
 خطة/مسودات/اعتماد/جدولة/محاولة نشر بفشل مزوّد لا حجب/منع النشر بلا وسم أو بلا اتصال/lead/تنبيه) و8 فحوص
 `product-launch-*`/`publish-claim-facts-from-product`/`campaign-media-type-propagated`/
 `scheduled-publish-*`/`serious-buyer-owner-handoff` في final-audit.
@@ -495,7 +495,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2082 فحصاً)
+npm run final-audit    # node final-audit.mjs (2083 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

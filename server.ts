@@ -16417,6 +16417,7 @@ async function runScheduledPublishCycle(trigger: string): Promise<{ published: n
 
   let published = 0; let failed = 0; let skipped = 0;
   for (const post of due) {
+    try {
     const atIso = new Date().toISOString();
     const requested = Array.isArray(post.targetPlatforms)
       ? post.targetPlatforms.filter((x: any) => SUPPORTED_PLATFORMS.some((p: any) => p.id === x))
@@ -16487,6 +16488,19 @@ async function runScheduledPublishCycle(trigger: string): Promise<{ published: n
         at: atIso,
       });
       failed += 1;
+    }
+    } catch (error: any) {
+      // استثناء منشور واحد (شبكة/مزود) لا يوقف بقية الدورة ولا يمنع حفظ ما تم.
+      failed += 1;
+      post.scheduledPublishLastError = String(error?.code || error?.message || "CYCLE_ERROR").slice(0, 80);
+      recordOwnerAlert({
+        key: ownerAlertKey("social_escalation", null, `scheduled_error:${post.id}:${post.scheduledPublishLastError}`),
+        kind: "social_escalation",
+        platform: null,
+        title: "خطأ غير متوقع في النشر المجدول",
+        snippet: truncateAlertSnippet(`${post.title || post.id}: ${String(error?.message || "خطأ")}`),
+        at: new Date().toISOString(),
+      });
     }
   }
 
@@ -26736,6 +26750,32 @@ app.post("/api/owner/products/:id/launch", requireOwner, (req, res) => {
   if (!rateLimitAI(user.id)) return res.status(429).json({ success: false, error: "تم تفعيل حماية الطلبات: انتظر دقيقة قبل إرسال طلبات إضافية.", generatedBy: "local-guard" });
   const product = workspace.products.find((p: any) => String(p.id) === String(req.params.id));
   if (!product) return res.status(404).json({ success: false, error: "المنتج غير موجود في قاعدة بيانات المعرض." });
+
+  // نقرة مزدوجة أو إعادة إطلاق قبل إنهاء الأول تُنشئ منشورات مكرّرة لنفس المنتج،
+  // وتُضاعف الوصول نفسه بلا فائدة. حملة إطلاق مفتوحة (مسودات/معتمدة/مجدولة) تحجب
+  // إطلاقاً ثانياً إلا بطلب صريح `force`.
+  if (req.body?.force !== true) {
+    const openLaunch = (((workspace as any).marketingCampaigns || []) as any[]).find((c: any) => {
+      if (String(c?.launch?.productId || "") !== String(product.id)) return false;
+      const postIds: string[] = (Array.isArray(c?.briefs) ? c.briefs : [])
+        .flatMap((b: any) => (Array.isArray(b?.drafts) ? b.drafts : []))
+        .map((d: any) => String(d?.postId || ""))
+        .filter(Boolean);
+      return postIds.some((id) => {
+        const post = workspace.posts.find((x: any) => String(x.id) === id);
+        return post && ["draft", "review", "approved", "scheduled"].includes(String(post.status));
+      });
+    });
+    if (openLaunch) {
+      return res.status(409).json({
+        success: false,
+        code: "LAUNCH_ALREADY_OPEN",
+        error: "يوجد إطلاق مفتوح لهذا المنتج (مسودات أو منشورات بانتظار النشر). أكمل اعتماده أو أرسل force=true لإطلاق جديد.",
+        campaignId: openLaunch.id,
+        note: "منع التكرار يحمي الوصول الحقيقي من منشورات متنافسة لنفس المنتج.",
+      });
+    }
+  }
 
   const plan = buildLaunchPlanForProduct(product);
   if (plan.status === "blocked") {

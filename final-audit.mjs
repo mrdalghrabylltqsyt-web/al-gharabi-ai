@@ -6950,6 +6950,11 @@ add('watcher-advisory-not-authority',
     server.includes('tiktokCapabilitySupported("content_posting_draft")') &&
     read('engine/tests/product.launch.plan.test.ts').includes('مسودة داخل التطبيق'),
     'منصة ترفع كمسودة فقط لا تُعدّ وصولاً عضوياً ولا تُقدَّم على منصة نشر عام (الدليل من مصفوفة قدرات الموصل)');
+  add('launch-duplicate-guard',
+    server.includes('LAUNCH_ALREADY_OPEN') &&
+    server.includes('scheduled_error:${post.id}') &&
+    read('engine/tests/product.launch.journey.test.ts').includes('LAUNCH_ALREADY_OPEN'),
+    'نقرتان لا تُنشئان منشورين متنافسين لنفس المنتج، واستثناء منشور واحد لا يوقف دورة النشر المجدول');
   add('late-approval-schedule-shift',
     server.includes('nextFutureWallClock(') &&
     read('engine/social/scheduleShift.ts').includes('export function nextFutureWallClock(') &&
