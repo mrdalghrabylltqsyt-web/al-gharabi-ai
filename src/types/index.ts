@@ -334,6 +334,60 @@ export interface MarketingCampaignProduct {
 }
 
 /** مهمة داخل الحملة — حالتها مستمدة مباشرة من مسودة مسار المراجعة. */
+/**
+ * خطة إطلاق منتج كما يعيدها الخادم (`engine/social/productLaunchPlan.ts`).
+ * كل حقل قرار يحمل سببه؛ وما لا دليل عليه يُعلن نقص العيّنة بدل التخمين.
+ */
+export interface ProductLaunchPlanPlatform {
+  platform: string;
+  displayName: string;
+  selected: boolean;
+  reasonAr: string;
+  selectionBasis: 'verified_profit' | 'recorded_sales' | 'recorded_inquiries' | 'connected_only' | null;
+  evidenceAr: string;
+  mediaRequirementAr: string;
+  timing: {
+    status: 'supported' | 'insufficient_sample';
+    basis: 'learned' | 'default_unverified';
+    window: string | null;
+    hour: number;
+    plannedAtWall: string;
+    plannedAtIso: string;
+    reasonAr: string;
+    sampleSize: number;
+  };
+}
+
+export interface ProductLaunchPlan {
+  status: 'ready' | 'blocked';
+  blockers: Array<{ code: string; reasonAr: string; fixAr: string }>;
+  product: {
+    id: string | null;
+    name: string | null;
+    category: string | null;
+    inStock: boolean | null;
+    stockQuantity: number | null;
+    imageUrl: string | null;
+    cashPrice: number | null;
+    installmentMonths: number | null;
+    priceCode: string | null;
+    priceReasonAr: string;
+    specs: string[];
+  };
+  goal: 'offer' | 'product_intro' | 'installment_terms' | 'trust_builder' | 'follow_up';
+  goalReasonAr: string;
+  task: string;
+  tone: string;
+  notes: string;
+  platforms: ProductLaunchPlanPlatform[];
+  selectedPlatforms: string[];
+  audience: { status: 'supported' | 'insufficient_sample'; topics: Array<{ topic: string; count: number }>; sampleSize: number; noteAr: string };
+  geo: { mode: 'organic_only'; targetable: boolean; showroomCity: string | null; noteAr: string };
+  learning: { usedProfitEvidence: boolean; noteAr: string };
+  nextActionsAr: string[];
+  noteAr: string;
+}
+
 export interface MarketingCampaignTask {
   id: string;
   title: string;

@@ -263,6 +263,7 @@ import {
   clientKeyFingerprint,
   tiktokCapabilityStatus,
   tiktokCapabilityNeedsAudit,
+  tiktokCapabilitySupported,
   TIKTOK_OPEN_API_BASE,
   TIKTOK_TOKEN_PATH,
   TIKTOK_REVOKE_PATH,
@@ -325,7 +326,9 @@ import {
 } from "./engine/social/oauth";
 import { readinessFor, readinessSummary } from "./engine/social/readiness";
 import { buildReadinessDetails, computeAllPlatformStatuses, computePlatformStatus, controlSummary, type LiveConnection } from "./engine/social/operations";
-import { buildPublishReadinessRow, summarizePublishReadiness, type PublishReadinessRow } from "./engine/social/publishReadiness";
+import { buildPublishReadinessRow, summarizePublishReadiness, mediaRequirementFor, type PublishReadinessRow } from "./engine/social/publishReadiness";
+import { nextFutureWallClock } from "./engine/social/scheduleShift";
+import { buildProductLaunchPlan, type LaunchPlatformFact, type ProductLaunchPlan } from "./engine/social/productLaunchPlan";
 import { inspectPlatformCredentials } from "./engine/social/credentials";
 import { decodeTokenKey, inspectTokenKeyFromEnv } from "./engine/social/tokenKey";
 import { resolvePublicUrl, isLocalHost } from "./engine/social/publicUrl";
@@ -760,6 +763,7 @@ import { isScheduleInFuture, normalizeScheduleInput, wallClockToEpoch } from "./
 import { cleanText, workspaceId, formatIqd, buildMarketingQuote } from "./engine/workspace/format";
 import { productInstallmentFields, computeInstallmentPrice, type InstallmentInput } from "./src/utils/installmentPrice";
 import { priceProvenance, priceProvenanceLabelAr, quotablePriceText, quotableMonthlyInstallmentText } from "./engine/social/priceProvenance";
+import { assessSeriousBuyer } from "./engine/commercial/seriousBuyer";
 
 dotenv.config();
 
@@ -11168,6 +11172,22 @@ async function runCommercialBrainCycle(trigger: string): Promise<{ ok: boolean; 
       if (!isEligibleCommercialInteraction(interaction, own)) continue;
       processed += 1;
       const lead = await recordCommercialInteraction(interaction);
+      // زبون جاد ⇒ تسليم فوري للمالك (لا انتظار دفعة الـ30 دقيقة). الحكم من إشارات
+      // مسجّلة في الـlead (نص العميل/مرحلته/تكرار تفاعله/اقتراح الصفقة)، وبصمة ثابتة
+      // تمنع تكرار التنبيه بلا تغيّر. لا يُعلن بيع ولا يُغلق صفقة.
+      if (lead) {
+        const verdict = assessSeriousBuyer(lead as any);
+        if (verdict.serious) {
+          recordOwnerAlert({
+            key: ownerAlertKey('serious_buyer', lead.platform, verdict.fingerprint),
+            kind: 'serious_buyer',
+            platform: lead.platform,
+            title: `زبون جاد: ${lead.customerName || lead.interestedProductName || 'استفسار شراء'}`,
+            snippet: truncateAlertSnippet(`${verdict.reasonsAr.join(' ')} ${verdict.handoffAr || ''}`),
+            at: nowIso,
+          });
+        }
+      }
       // تفاوض صريح ⇒ احسمه (اقتراح/تصعيد) بلا إغلاق.
       if (lead && requestsNegotiation(interaction.text)) {
         const r = await resolveCommercialNegotiation(lead, interaction.text);
@@ -13380,7 +13400,7 @@ async function executeYouTubePublishInner(input: {
   }
 
   if (!approved) return { status: 409, body: { success: false, code: "APPROVAL_REQUIRED", error: "الرفع يحتاج موافقة صريحة (approved=true)." } };
-  const safety = analyzeBusinessClaims(`${title}\n${description}`, buildFactsForProduct(null, 0, 0));
+  const safety = analyzeBusinessClaims(`${title}\n${description}`, factsForRecordedProduct(input.productId));
   if (!safety.safe) {
     return { status: 422, body: { success: false, code: "CONTENT_SAFETY_BLOCKED", error: "المحتوى يحمل عرضاً تجارياً غير مسجّل، وتم إيقافه قبل الرفع.", contentSafety: { violations: safety.blocked.map((v) => v.detail), codes: safety.blocked.map((v) => v.code) } } };
   }
@@ -13757,7 +13777,7 @@ app.post("/api/platforms/youtube/content/drafts", express.json({ limit: CONTENT_
     publishAtIso = new Date(epoch).toISOString();
   }
 
-  const safety = analyzeBusinessClaims(`${title}\n${description}`, buildFactsForProduct(null, 0, 0));
+  const safety = analyzeBusinessClaims(`${title}\n${description}`, factsForRecordedProduct(productId));
   const decision = classifyContentForReview({
     hasMedia,
     title,
@@ -14557,7 +14577,8 @@ async function executePlatformPublishInner(platform: string, body: any, actor: s
     return { status: 422, body: { success: false, error: "النشر غير مدعوم لهذه المنصة بعد (لا موصل نشر منفّذ).", code: "CAPABILITY_NOT_SUPPORTED", platform } };
   }
   // محتوى خارجي يمر عبر حارس السلامة قبل أي إرسال.
-  const safety = analyzeBusinessClaims(content, buildFactsForProduct(null, 0, 0));
+  // حقائق المنتج المسجّل على الطلب نفسه: بلا معرّف صالح تبقى فارغة (لا سعر يمرّ).
+  const safety = analyzeBusinessClaims(content, factsForRecordedProduct(body?.productId));
   if (!safety.safe) {
     return { status: 422, body: { success: false, error: "المحتوى يحمل عرضاً تجارياً غير مسجّل، وتم إيقافه قبل الإرسال.", code: "CONTENT_SAFETY_BLOCKED", contentSafety: { violations: safety.blocked.map((v) => v.detail), codes: safety.blocked.map((v) => v.code) } } };
   }
@@ -16364,6 +16385,136 @@ const jobAutoExecuteTimer = setInterval(safeTimerCallback(() => { if (!periodicW
 (jobAutoExecuteTimer as any).unref?.();
 
 /**
+ * مُشغّل النشر المجدول (2026-12-28): كان `scheduledFor` يُحفظ ويُعرض ولا ينفّذه أحد،
+ * فتُعلن «جدولة» بلا نشر أبداً. الآن كل منشور اعتمده المالك من خطة إطلاق
+ * (`scheduledPublishApproved === true`) يُنشر في موعده عبر **نفس** بوابات النشر
+ * اليدوي (`publishWorkspacePostToPlatforms` ⇒ `executePlatformPublish`): إذن مالك
+ * صريح + اتصال موثّق + حارس ادعاءات + حجز idempotency دائم. لا نشر أعمى، ولا
+ * إعلان نجاح بلا معرّف مزوّد، والفشل يُعاد إلى «معتمد» مع سبب وتنبيه للمالك.
+ *
+ * الحصص: المسح في الذاكرة فقط (بلا قاعدة)، ونشر ≤2 لكل دورة، ومفتاح بيئة
+ * `GHARABI_SCHEDULED_PUBLISH=off` يوقفه كاملاً (fail-closed).
+ */
+const SCHEDULED_PUBLISH_MAX_PER_CYCLE = 2;
+const SCHEDULED_PUBLISH_MAX_LATE_MS = 24 * 3600_000;
+function scheduledPublishEnabled(): boolean {
+  return String(process.env.GHARABI_SCHEDULED_PUBLISH || "").toLowerCase() !== "off";
+}
+function scheduledPublishIntervalMs(): number {
+  const raw = Number(process.env.GHARABI_SCHEDULED_PUBLISH_INTERVAL_MS);
+  return Number.isFinite(raw) && raw >= 5000 ? raw : 60 * 1000;
+}
+
+async function runScheduledPublishCycle(trigger: string): Promise<{ published: number; failed: number; skipped: number; reason?: string }> {
+  if (!scheduledPublishEnabled()) return { published: 0, failed: 0, skipped: 0, reason: "disabled" };
+  const now = Date.now();
+  const due = workspace.posts.filter((post: any) => {
+    if (post?.status !== "scheduled" || post?.scheduledPublishApproved !== true) return false;
+    const epoch = wallClockToEpoch(post?.scheduledFor);
+    return Number.isFinite(epoch) && epoch <= now;
+  }).slice(0, SCHEDULED_PUBLISH_MAX_PER_CYCLE);
+  if (!due.length) return { published: 0, failed: 0, skipped: 0, reason: "none_due" };
+
+  let published = 0; let failed = 0; let skipped = 0;
+  for (const post of due) {
+    try {
+    const atIso = new Date().toISOString();
+    const requested = Array.isArray(post.targetPlatforms)
+      ? post.targetPlatforms.filter((x: any) => SUPPORTED_PLATFORMS.some((p: any) => p.id === x))
+      : [];
+    // لا نداء مزود بلا اتصال موثّق؛ المنشور يبقى مجدولاً بسببه (لا يُحذف ولا يُعلن فشلاً نهائياً).
+    const ready = requested.filter((pf: string) => {
+      const conn: any = effectivePlatformConnection(pf);
+      return conn?.status === "connected" && conn.providerVerified === true;
+    });
+    post.scheduledPublishLastAttemptAt = atIso;
+    if (!ready.length) {
+      post.scheduledPublishLastError = "NO_VERIFIED_CONNECTION";
+      skipped += 1;
+      continue;
+    }
+    const late = now - wallClockToEpoch(post.scheduledFor);
+    if (late > SCHEDULED_PUBLISH_MAX_LATE_MS) {
+      post.status = "approved";
+      post.scheduledPublishLastError = "MISSED_WINDOW";
+      recordOwnerAlert({
+        key: ownerAlertKey("social_escalation", ready[0] || null, `scheduled_missed:${post.id}`),
+        kind: "social_escalation",
+        platform: ready[0] || null,
+        title: "فات موعد نشر مجدول",
+        snippet: truncateAlertSnippet(`المنشور «${post.title || post.id}» تجاوز موعده 24 ساعة ولم يُنشر. أعِد الجدولة أو انشره يدوياً.`),
+        at: atIso,
+      });
+      failed += 1;
+      continue;
+    }
+
+    const outcome = await publishWorkspacePostToPlatforms(post, "system", {}, "automatic");
+    if (outcome.ok === false) {
+      post.scheduledPublishLastError = String(outcome.body?.code || "PUBLISH_BLOCKED");
+      recordOwnerAlert({
+        key: ownerAlertKey("social_escalation", ready[0] || null, `scheduled_blocked:${post.id}:${post.scheduledPublishLastError}`),
+        kind: "social_escalation",
+        platform: ready[0] || null,
+        title: "نشر مجدول محجوب",
+        snippet: truncateAlertSnippet(String(outcome.body?.error || "تعذّر بدء النشر المجدول.")),
+        at: atIso,
+      });
+      failed += 1;
+      continue;
+    }
+
+    const failedPlatforms = Object.entries(outcome.results)
+      .filter(([, r]: [string, any]) => r.state === "failed" || r.state === "publishing")
+      .map(([pf]) => pf);
+    if (outcome.anyDelivered) {
+      post.status = "published";
+      post.publishedAt = atIso;
+      post.scheduledPublishedAt = atIso;
+      post.scheduledPublishLastError = failedPlatforms.length ? `PARTIAL:${failedPlatforms.join(",")}` : null;
+      published += 1;
+    } else {
+      // فشل كامل ⇒ يعود «معتمد» ليعيد المالك المحاولة أو يصلح السبب (لا نشر تلقائي أعمى ثانٍ).
+      post.status = "approved";
+      post.scheduledPublishLastError = String(
+        (Object.values(outcome.results)[0] as any)?.code || "PUBLISH_FAILED",
+      );
+      recordOwnerAlert({
+        key: ownerAlertKey("social_escalation", ready[0] || null, `scheduled_failed:${post.id}:${post.scheduledPublishLastError}`),
+        kind: "social_escalation",
+        platform: ready[0] || null,
+        title: "فشل نشر مجدول معتمد",
+        snippet: truncateAlertSnippet(`${post.title || post.id}: ${(Object.values(outcome.results)[0] as any)?.error || "فشل المزود"}`),
+        at: atIso,
+      });
+      failed += 1;
+    }
+    } catch (error: any) {
+      // استثناء منشور واحد (شبكة/مزود) لا يوقف بقية الدورة ولا يمنع حفظ ما تم.
+      failed += 1;
+      post.scheduledPublishLastError = String(error?.code || error?.message || "CYCLE_ERROR").slice(0, 80);
+      recordOwnerAlert({
+        key: ownerAlertKey("social_escalation", null, `scheduled_error:${post.id}:${post.scheduledPublishLastError}`),
+        kind: "social_escalation",
+        platform: null,
+        title: "خطأ غير متوقع في النشر المجدول",
+        snippet: truncateAlertSnippet(`${post.title || post.id}: ${String(error?.message || "خطأ")}`),
+        at: new Date().toISOString(),
+      });
+    }
+  }
+
+  try { await persistStateNowStrict(); } catch { /* الحالة الدائمة للمحاولة تحمي من النشر المزدوج */ }
+  if (published || failed) audit("system", "scheduled_publish_cycle", `${trigger}:published=${published}:failed=${failed}:skipped=${skipped}`);
+  return { published, failed, skipped };
+}
+const scheduledPublishTimer = setInterval(
+  safeTimerCallback(() => { if (!periodicWorkAllowed()) return; void runScheduledPublishCycle("tick"); }, "scheduled-publish"),
+  scheduledPublishIntervalMs(),
+);
+(scheduledPublishTimer as any).unref?.();
+
+/**
  * مصالحة دورية لحالة نشر TikTok (status/fetch) — تسدّ فجوة أن التسليم كان
  * يُحسم يدوياً فقط. تعمل داخل عملية Render الدائمة، بلا AI، ولا تكتب حالة بلا
  * تأكيد من المزود. الفترة 60 ثانية كافية ولا تستهلك حصة TikTok بلا داعٍ لأن
@@ -16429,7 +16580,7 @@ async function executeApprovedJob(job: any, userId: string): Promise<{ status: n
     if (platform === "telegram") {
       // ثغرة حارس (فحص 2026-10-25): مسار Telegram للمهام كان يُرسل بلا حارس سلامة
       // المحتوى (كل المنصات الأخرى تمرّ عبر executePlatformPublish الذي يفحصه).
-      const tgSafety = analyzeBusinessClaims(content, buildFactsForProduct(null, 0, 0));
+      const tgSafety = analyzeBusinessClaims(content, factsForRecordedProduct(job.payload?.productId));
       if (!tgSafety.safe) {
         job.status = "failed"; job.lastError = "المحتوى يحمل عرضاً تجارياً غير مسجّل، وتم إيقافه قبل الإرسال."; persistState(); audit(userId, "job_execution_blocked_safety", `${job.id}:telegram`);
         idemOutcome = "failed";
@@ -19707,15 +19858,16 @@ app.get("/api/public/video/:ref", (req, res) => {
  *  - المنشور يجب أن يكون status==="approved" عبر المسار الرسمي.
  *  - لا يُعلن "published" بلا معرّف نشر حقيقي من مزود المنصة.
  */
-app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) => {
-  const user = (req as any).user as { id: string };
-  const post = workspace.posts.find((p: any) => p.id === req.params.id);
-  if (!post) return res.status(404).json({ success: false, error: "المنشور غير موجود." });
-  if (post.status !== "approved") {
-    return res.status(409).json({ success: false, error: "لا نشر إلا لمنشور معتمد (approved) عبر المسار الرسمي.", code: "APPROVAL_REQUIRED", status: post.status });
-  }
+
+/**
+ * ينشر منشوراً واحداً على منصاته الهدف عبر المنفّذ الموحّد. مستخرج من مسار النشر
+ * اليدوي نفسه كي يستخدمه المُشغّل المجدول بالضبط — لا مسار نشر ثانٍ ولا بوابات مكررة.
+ */
+async function publishWorkspacePostToPlatforms(
+  post: any, actorId: string, extraBody: any, mode: ExternalOperationMode,
+): Promise<{ ok: true; results: Record<string, any>; anyDelivered: boolean; pendingPlatforms: string[] } | { ok: false; status: number; body: any }> {
   const requested = Array.isArray(post.targetPlatforms) ? post.targetPlatforms.filter((x: any) => SUPPORTED_PLATFORMS.some((p: any) => p.id === x)) : [];
-  if (!requested.length) return res.status(400).json({ success: false, error: "لا توجد منصات هدف صالحة على المنشور.", code: "NO_TARGET_PLATFORMS" });
+  if (!requested.length) return { ok: false as const, status: 400, body: { success: false, error: "لا توجد منصات هدف صالحة على المنشور.", code: "NO_TARGET_PLATFORMS" } };
 
   // توزيع متوازٍ: كل منصة مستقلة تماماً عن الأخريات (نجاح/فشل/سبب منفصل).
   //
@@ -19739,19 +19891,19 @@ app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) =>
       if (post.mediaType === "video") mediaFields.videoUrl = mediaUrl;
       else if (post.mediaType === "image") mediaFields.imageUrl = mediaUrl;
     }
-    const result = await executePlatformPublish(platform, { ...req.body, ...mediaFields, content: perPlatformContent,
+    const result = await executePlatformPublish(platform, { ...extraBody, ...mediaFields, content: perPlatformContent,
       // تلميحات موحّدة لكل منصة في نقرة واحدة (لا تُغيّر النص):
       //  - YouTube: عنوان من عنوان المنشور (أو مشتق من المحتوى) ولا نشر بلا فيديو.
       //  - قرار مالك مباشر ⇒ public افتراضاً (إلا إن اختار المالك غير ذلك).
       title: typeof post.title === "string" ? post.title : undefined,
       description: typeof post.content === "string" ? post.content : undefined,
-      privacyStatus: typeof req.body?.privacyStatus === "string" ? req.body.privacyStatus : "public",
+      privacyStatus: typeof extraBody?.privacyStatus === "string" ? extraBody.privacyStatus : "public",
       approved: true,
       postId: post.id,
       // ROOT-7: معرّف المنتج المسجّل على المنشور يُمرَّر للنشر ليُحفظ على سجل النشر،
       // فيُربط المنشور الخارجي بمنتجه وتُستخدم حقائق السعر/القسط في الردود بدل التصعيد.
       productId: typeof post.productId === "string" && post.productId ? post.productId : undefined,
-    }, user.id, "owner_manual");
+    }, actorId, mode);
     return { platform, result };
   }));
 
@@ -19791,6 +19943,19 @@ app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) =>
   const anyDelivered = Object.values(results).some((r: any) => r.state === "published");
   // معلّق على الحصة: نجح بعضها ويوتيوب معلّق ⇒ نُعلنها صراحةً للمالك بلا إيهام فشل.
   const pendingPlatforms = Object.entries(results).filter(([, r]: [string, any]) => r.state === "pending_retry").map(([pf]) => pf);
+  return { ok: true as const, results, anyDelivered, pendingPlatforms };
+}
+
+app.post("/api/workspace/content/:id/publish", requireOwner, async (req, res) => {
+  const user = (req as any).user as { id: string };
+  const post = workspace.posts.find((p: any) => p.id === req.params.id);
+  if (!post) return res.status(404).json({ success: false, error: "المنشور غير موجود." });
+  if (post.status !== "approved") {
+    return res.status(409).json({ success: false, error: "لا نشر إلا لمنشور معتمد (approved) عبر المسار الرسمي.", code: "APPROVAL_REQUIRED", status: post.status });
+  }
+  const outcome = await publishWorkspacePostToPlatforms(post, user.id, req.body, "owner_manual");
+  if (outcome.ok === false) return res.status(outcome.status).json(outcome.body);
+  const { results, anyDelivered, pendingPlatforms } = outcome;
   if (anyDelivered) post.status = "published";
   // الإجراء اليدوي لا يُعلن نجاحاً قبل تثبيت نتيجته على القرص. إن فشل الحفظ
   // بعد نجاح المزود، نُعلن الحالة صراحةً ونمنع اعتبارها مكتملة بلا دليل.
@@ -20130,10 +20295,13 @@ app.post("/api/workspace/content/:id/schedule", requireOwner, (req,res) => {
   const user=(req as any).user as ServerUser; const post=workspace.posts.find((x:any)=>x.id===req.params.id); const raw=cleanText(req.body?.scheduledFor,80);
   const when=normalizeScheduleInput(raw);
   if(!post) return res.status(404).json({success:false,error:"المنشور غير موجود."});
-  if(post.status!=="approved") return res.status(409).json({success:false,error:"لا يمكن الجدولة قبل موافقة المالك."});
+  // الجدولة نفسها قرار مالك صريح: تُقبل بعد الاعتماد، وتُعاد للضبط على منشور مجدول.
+  if(!["approved","scheduled"].includes(String(post.status||""))) return res.status(409).json({success:false,error:"لا يمكن الجدولة قبل موافقة المالك."});
   // الجدار الزمني المحلي (Asia/Baghdad) هو المعنى المخزَّن؛ نقارنه باللحظة الحالية بتحويل صحيح.
   if(!when || !isScheduleInFuture(when)) return res.status(400).json({success:false,error:"موعد الجدولة غير صالح أو في الماضي."});
-  post.status="scheduled"; post.scheduledFor=when; post.history=Array.isArray(post.history)?post.history:[]; post.history.push({id:workspaceId("approval"),byUser:user.name,userRole:user.role,action:"schedule",timestamp:new Date().toISOString(),note:when});
+  // `scheduledPublishApproved` وسم صريح لمنشور وافق المالك على نشره في موعده؛
+  // المُشغّل لا ينشر منشوراً مجدولاً بلا هذا الوسم (لا نشر أعمى).
+  post.status="scheduled"; post.scheduledFor=when; post.scheduledPublishApproved=true; post.history=Array.isArray(post.history)?post.history:[]; post.history.push({id:workspaceId("approval"),byUser:user.name,userRole:user.role,action:"schedule",timestamp:new Date().toISOString(),note:when});
   persistState(); audit(user.id,"content_scheduled",`${post.id}:${when}`); res.json({success:true,post});
 });
 
@@ -25539,6 +25707,23 @@ function buildFactsForProduct(product: any | null, downPaymentPercent: number, d
   });
 }
 
+/**
+ * حقائق منتج مسجّل من معرّفه — تُغذّي حارس الادعاءات في **مسارات النشر**.
+ *
+ * الجذر الذي أُصلح: حارس النشر كان يبني الحقائق دائماً من `null`، فكل نص يحمل
+ * سعراً مسجّلاً في المعرض (وهو جوهر إعلانات التقسيط) كان يُحجب
+ * `CONTENT_SAFETY_BLOCKED` قبل أي نداء مزود. الآن تُقرأ حقائق المنتج نفسه:
+ * سعره، ودفعته، ومدته، وصورته، وعباراته المسجّلة. غياب معرّف صالح أو منتج غير
+ * موجود يُبقي الحقائق فارغة ⇒ لا يمرّ أي رقم بلا سند (لا توسيع للحارس).
+ */
+function factsForRecordedProduct(productId: unknown): BusinessFacts {
+  const id = typeof productId === "string" ? productId.trim() : "";
+  const product = id ? workspace.products.find((p: any) => String(p.id) === id) || null : null;
+  const down = Number(product?.downPaymentPercent || 0);
+  const months = resolveStoredInstallmentMonths(product) ?? 0;
+  return buildFactsForProduct(product, down, months);
+}
+
 /** ملخص عربي مختصر للانتهاكات يُعرض للمستخدم بلا كشف أي تفاصيل داخلية. */
 function describeViolations(violations: BusinessClaimViolation[]): string[] {
   return [...new Set(violations.map((v) => v.detail))];
@@ -26261,6 +26446,132 @@ function campaignSummary(c: any) {
   };
 }
 
+
+/**
+ * يبني سجلات الحملة (briefs + مسودات) من منتجات مسجّلة. مشترك بين المسار اليدوي
+ * ومسار «الإطلاق بنقرة واحدة» كي يكون المحتوى وحارسه وربط المنتج/الحملة واحداً.
+ * يعيد خطأً صريحاً بلا كتابة جزئية عند فشل أي حارس.
+ */
+type CampaignBuildResult = { ok: true; campaign: any } | { ok: false; status: number; body: any };
+function buildCampaignFromProducts(input: {
+  user: ServerUser; name: string; goal: string; task: string; tone: string; notes: string;
+  platforms: string[]; products: any[]; overrideDown: number | null; overrideMonths: number | null;
+  createDrafts: boolean; draftStatus: "draft" | "review";
+  /** مواعيد النشر المخططة لكل منصة (جدار بغدادي) — تُحفظ على المنشور لتُجدول عند الاعتماد. */
+  plannedPublishAt: Record<string, string> | null;
+  /** بيانات خطة الإطلاق (للتفسير في الواجهة) — تُحفظ كما هي بلا أسرار. */
+  launch: any | null;
+}): CampaignBuildResult {
+  const { user, name, goal, task, tone, notes, platforms, products, overrideDown, overrideMonths, createDrafts } = input;
+  const campaignId = workspaceId("camp");
+  const createdAt = new Date().toISOString();
+  const briefs: any[] = [];
+  let allWarnings: string[] = [];
+
+  for (const product of products) {
+    const downPaymentPercent = overrideDown !== null ? overrideDown : Number(product?.downPaymentPercent || 0);
+    const durationMonths = overrideMonths !== null ? overrideMonths : (resolveStoredInstallmentMonths(product) ?? 0);
+
+    const productRequestFacts = buildFactsForProduct(product, downPaymentPercent, durationMonths);
+    const productRequestCheck = analyzeRequestClaims(`${task}\n${notes}`, productRequestFacts);
+    if (!productRequestCheck.safe) {
+      return {
+        ok: false, status: 422, body: {
+          success: false,
+          error: `مهمة الحملة تتضمّن عرضاً تجارياً غير مسجّل في بيانات المعرض للمنتج: ${product.name}.`,
+          violations: describeViolations(productRequestCheck.blocked),
+          code: productRequestCheck.blocked[0]?.code || "business_claim_not_recorded",
+        },
+      };
+    }
+
+    const { content, quote, warnings } = generateBriefContent({
+      task, goal, tone, notes, platforms, product, productName: product.name,
+      downPaymentPercent, durationMonths,
+    });
+
+    const offending = content.find((c: any) => FORBIDDEN_CONTENT_PATTERN.test(c.text) || LEGACY_COUNTER_PATTERN.test(c.text));
+    if (offending) return { ok: false, status: 422, body: { success: false, error: "المحتوى المولد خالف قواعد مشروع الغرابي وتم إيقافه." } };
+
+    const productFacts = buildFactsForProduct(product, downPaymentPercent, durationMonths);
+    const productIssues: { platform: string; violations: string[]; codes: string[] }[] = [];
+    for (const piece of content) {
+      const claimCheck = analyzeBusinessClaims(piece.text, productFacts);
+      if (!claimCheck.safe) {
+        productIssues.push({ platform: piece.platform, violations: describeViolations(claimCheck.blocked), codes: claimCheck.blocked.map((v) => v.code) });
+      }
+    }
+    if (productIssues.length) {
+      return {
+        ok: false, status: 422, body: {
+          success: false,
+          error: `المحتوى المولد للمنتج ${product.name} تضمّن عرضاً تجارياً غير مسجّل في بيانات المعرض.`,
+          contentSafety: { safe: false, issues: productIssues },
+        },
+      };
+    }
+
+    const briefId = workspaceId("brief");
+    const drafts: any[] = [];
+    // صورة المنتج رابط عام فقط؛ وسم النوع ضروري كي يصل الوسيط للمنصات التي تشترطه
+    // (إنستغرام/تيك توك). تركه غير محدد كان يجعل النشر يفشل MEDIA_REQUIRED مع وجود صورة.
+    const productImage = cleanText(product?.image, 500);
+    const hasPublicImage = /^https?:\/\//i.test(productImage);
+
+    if (createDrafts) {
+      for (const piece of content) {
+        const taskId = workspaceId("task");
+        const plannedAt = input.plannedPublishAt?.[piece.platform] || undefined;
+        const post = {
+          id: workspaceId("post"), title: piece.headline || `عرض ${product.name}`,
+          content: piece.text, platformVersions: { [piece.platform]: piece.text },
+          targetPlatforms: [piece.platform],
+          mediaUrl: hasPublicImage ? productImage : undefined,
+          mediaType: hasPublicImage ? "image" as const : undefined,
+          status: input.draftStatus, createdAt,
+          authorId: user.id, authorName: user.name, authorRole: user.role,
+          history: [{ id: workspaceId("act"), byUser: user.name, userRole: user.role, action: "create", timestamp: createdAt, note: `أُنشئ ضمن حملة: ${name}` }],
+          tags: ["تقسيط_منتجات", "معرض_الغرابي", piece.platform], campaignName: name,
+          campaignLink: { campaignId, campaignName: name, draftId: taskId, productId: product.id, productName: product.name, platform: piece.platform, linkedAt: createdAt },
+          productId: product?.id ? String(product.id) : undefined,
+          productLinkSource: product?.id ? "campaign" : undefined,
+          ...(plannedAt ? { plannedPublishAt: plannedAt } : {}),
+        };
+        workspace.posts.unshift(post);
+        drafts.push({ taskId, title: post.title, platform: piece.platform, postId: post.id, createdAt, decision: null, decidedAt: null, decidedBy: null, decisionNote: null, plannedPublishAt: plannedAt || null });
+      }
+    }
+
+    const briefRecord = {
+      id: briefId, task, goal, tone, platforms, productName: product.name, productId: product.id,
+      content: content.map((c: any) => ({ platform: c.platform, text: c.text, charCount: c.charCount, withinLimit: c.withinLimit })),
+      quote, warnings, savedPostIds: drafts.map((d) => d.postId), campaignId, campaignName: name,
+      createdBy: user.id, createdAt,
+    };
+    (workspace as any).marketingBriefs.unshift(briefRecord);
+    briefs.push({ productId: product.id, productName: product.name, briefId, quote, warnings, drafts });
+    allWarnings = allWarnings.concat(warnings.map((w) => `${product.name}: ${w}`));
+  }
+
+  (workspace as any).marketingBriefs = (workspace as any).marketingBriefs.slice(0, 2000);
+
+  const campaign = {
+    id: campaignId, name, goal, task, tone, notes, platforms, status: "draft",
+    products: products.map((p: any) => ({ id: p.id, name: p.name, category: p.category, cashPrice: Number(p.cashPrice) || null, inStock: p.inStock !== false, image: p.image || "" })),
+    briefs,
+    warnings: [...new Set(allWarnings)],
+    platformResources: campaignPlatformResources(platforms),
+    ...(input.launch ? { launch: input.launch } : {}),
+    createdBy: user.id, createdAt, updatedAt: createdAt,
+    history: [{ action: "created", byUser: user.name, userRole: user.role, timestamp: createdAt, note: `أُنشئت الحملة ب${products.length} منتج و${platforms.length} منصة` }],
+  };
+  (workspace as any).marketingCampaigns.unshift(campaign);
+  (workspace as any).marketingCampaigns = (workspace as any).marketingCampaigns.slice(0, 1000);
+  persistState();
+  audit(user.id, input.launch ? "marketing_campaign_launched" : "marketing_campaign_created", `${campaignId}:${products.length}x${platforms.length}`);
+  return { ok: true, campaign };
+}
+
 // Creates a real campaign from real showroom products. Deterministic; no Gemini.
 app.post("/api/ai/marketing-campaigns", authenticateToken, (req, res) => {
   const user = (req as any).user as ServerUser;
@@ -26302,109 +26613,237 @@ app.post("/api/ai/marketing-campaigns", authenticateToken, (req, res) => {
   const overrideMonths = Number.isInteger(Number(b.durationMonths)) ? Math.max(1, Math.min(60, Number(b.durationMonths))) : null;
   const createDrafts = b.createDrafts !== false;
 
-  const campaignId = workspaceId("camp");
-  const createdAt = new Date().toISOString();
-  const briefs: any[] = [];
-  let allWarnings: string[] = [];
+  const built = buildCampaignFromProducts({
+    user, name, goal, task, tone, notes, platforms, products,
+    overrideDown, overrideMonths, createDrafts,
+    draftStatus: "draft", plannedPublishAt: null, launch: null,
+  });
+  if (built.ok === false) return res.status(built.status).json(built.body);
+  res.status(201).json({
+    success: true,
+    campaign: { ...campaignSummary(built.campaign), tasks: campaignTasksFor(built.campaign.briefs || []), platformResources: built.campaign.platformResources, warnings: built.campaign.warnings },
+    note: "حملة حتمية مبنية على بيانات المعرض الحقيقية، دون استهلاك Gemini ودون أي نشر خارجي.",
+  });
+});
 
-  // Each product is generated independently so prices and figures never mix.
-  for (const product of products) {
-    const downPaymentPercent = overrideDown !== null ? overrideDown : Number(product?.downPaymentPercent || 0);
-    // نفس مدة الكتالوج: installmentMonths ثم durationMonths (مصدر واحد مع الرد والتعديل).
-    const durationMonths = overrideMonths !== null ? overrideMonths : (resolveStoredInstallmentMonths(product) ?? 0);
+// -----------------------------------------------------------------------------
+// الإطلاق بنقرة واحدة (2026-12-28): منتج واحد ⇒ خطة مبنية على الأدلة ⇒ مسودات للمراجعة.
+//
+// لماذا: بناء الحملة كان يطلب من المالك كتابة الاسم والمهمة واختيار المنصات، ويسمح
+// بمنصات لا تنشر الصورة أصلاً، ولا يقرأ تعلّم الأداء. الآن القرار يُشتق من:
+// حقائق المنتج (سعر/مخزون/صورة) + حالة الاتصال الموثقة + قدرات الوسائط + أسئلة
+// الزبائن الحقيقية + الربح/البيع المسجّل لكل منصة + عيّنة التوقيت. كل حقل في الخطة
+// يحمل سببه، والمحجوب يُعلن بصراحة بلا اختراع جمهور أو وقت.
+// -----------------------------------------------------------------------------
 
-    // حارس المدخلات لكل منتج على حدة: لا عرض غير مسجّل في بيانات هذا المنتج.
-    const productRequestFacts = buildFactsForProduct(product, downPaymentPercent, durationMonths);
-    const productRequestCheck = analyzeRequestClaims(`${task}\n${notes}`, productRequestFacts);
-    if (!productRequestCheck.safe) {
-      return res.status(422).json({
-        success: false,
-        error: `مهمة الحملة تتضمّن عرضاً تجارياً غير مسجّل في بيانات المعرض للمنتج: ${product.name}.`,
-        violations: describeViolations(productRequestCheck.blocked),
-        code: productRequestCheck.blocked[0]?.code || "business_claim_not_recorded",
-      });
+/** حقائق المنصات كما هي الآن: اتصال موثّق + قدرة نشر + متطلبات وسائط. */
+/** هل تنشر المنصة كمسودة فقط (لا تصل الجمهور تلقائياً)؟ الدليل من مصفوفة قدرات الموصل. */
+function platformPublishesAsDraft(platformId: string): boolean {
+  if (platformId === "tiktok") return tiktokCapabilitySupported("content_posting_draft");
+  return false;
+}
+
+function launchPlatformFacts(): LaunchPlatformFact[] {
+  return SUPPORTED_PLATFORMS.map((p: any) => {
+    const conn: any = effectivePlatformConnection(p.id);
+    const readiness: any = publicProviderReadiness(p.id);
+    const media = mediaRequirementFor(p.id);
+    return {
+      platform: p.id,
+      displayName: p.name || p.id,
+      connected: conn?.status === "connected",
+      providerVerified: conn?.providerVerified === true,
+      supportsPublish: hasCapability(p.id, "publish"),
+      requiresVideo: media.requiresVideo,
+      requiresMedia: media.requiresMedia,
+      acceptsTextOnly: media.acceptsTextOnly,
+      // «رفع كمسودة» تُقرأ من مصفوفة قدرات الموصل نفسه ⇒ ليست نشراً عاماً تلقائياً،
+      // فلا تُقدَّم على منصة نشر عام ولا تُعدّ وصولاً عضوياً بمجرد نجاح الرفع.
+      autoPublic: !platformPublishesAsDraft(p.id),
+      setupActionAr: readiness?.next || `أكمل ربط ${p.name || p.id} من مركز ربط المنصات.`,
+    } as LaunchPlatformFact;
+  });
+}
+
+/** ملاحظات توقيت حقيقية من سجلات الأداء المقاسة (لا قيم مُختلقة). */
+function launchTimingObservations(): Array<{ platform: string; at: string; performance: number }> {
+  return (((workspace as any).performanceRecords || []) as any[])
+    .map((r) => {
+      const v = r?.values || {};
+      const interactions = Number(v.likes || 0) + Number(v.comments || 0) + Number(v.shares || 0);
+      const performance = interactions > 0 ? interactions : Number(v.views || 0);
+      return { platform: String(r?.platform || ""), at: String(r?.at || r?.publishedAt || ""), performance };
+    })
+    .filter((o) => o.platform && Number.isFinite(Date.parse(o.at)) && o.performance > 0);
+}
+
+/** جودة المنصات من النتائج المالية/الاستفسارات المسجّلة (نفس مُصنّف نتائج الحملات). */
+function launchPlatformQuality() {
+  const report = classifyCampaignOutcomes({
+    campaigns: ((workspace as any).marketingCampaigns || []) as any[],
+    posts: workspace.posts as any[],
+    publishRecords: ((workspace as any).publishRecords || []) as any[],
+    comments: ((workspace as any).socialComments || []) as any[],
+    performanceRecords: ((workspace as any).performanceRecords || []) as any[],
+    leads: commercialLeads as any[],
+    sales: commercialSales,
+    expenses: commercialExpenses,
+    returns: commercialReturns,
+    products: workspace.products as any[],
+  });
+  return report.platformQuality.map((q) => ({ platform: q.platform, inquiries: q.inquiries, sales: q.sales, grossProfit: q.grossProfit }));
+}
+
+/** أسئلة الزبائن الحقيقية على منشورات هذا المنتج فقط (بلا سمات شخصية). */
+function productAudienceEvidence(productId: string): { topics: Array<{ topic: string; count: number }>; sampleSize: number } {
+  const providerIds = new Set(
+    (((workspace as any).publishRecords || []) as any[])
+      .filter((r) => String(r?.productId || "") === productId)
+      .map((r) => String(r?.providerPostId || r?.externalVideoId || ""))
+      .filter(Boolean),
+  );
+  if (!providerIds.size) return { topics: [], sampleSize: 0 };
+  const comments = customerComments().filter((c: any) => providerIds.has(String(c?.postExternalId || "")));
+  const counts = new Map<string, number>();
+  for (const c of comments) {
+    const cls: any = c?.classification || classifyComment(String(c?.text || ""));
+    if (cls?.topic && cls.topic !== "general" && (cls.isQuestion === true || cls.isBusinessInquiry === true)) {
+      counts.set(cls.topic, (counts.get(cls.topic) || 0) + 1);
     }
+  }
+  return {
+    topics: [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([topic, count]) => ({ topic, count })),
+    sampleSize: comments.length,
+  };
+}
 
-    const { content, quote, warnings } = generateBriefContent({
-      task, goal, tone, notes, platforms, product, productName: product.name,
-      downPaymentPercent, durationMonths,
+function buildLaunchPlanForProduct(product: any): ProductLaunchPlan {
+  const audience = productAudienceEvidence(String(product?.id || ""));
+  return buildProductLaunchPlan({
+    product,
+    platforms: launchPlatformFacts(),
+    showroom: workspace.showroom || {},
+    timingObservations: launchTimingObservations(),
+    platformQuality: launchPlatformQuality(),
+    audienceTopics: audience.topics,
+    audienceSampleSize: audience.sampleSize,
+    nowMs: Date.now(),
+    maxPlatforms: 3,
+  });
+}
+
+// معاينة الخطة (قراءة فقط): ما سيفعله النظام بالضبط قبل أي كتابة.
+app.get("/api/owner/products/:id/launch-plan", requireOwner, (req, res) => {
+  const product = workspace.products.find((p: any) => String(p.id) === String(req.params.id));
+  if (!product) return res.status(404).json({ success: false, error: "المنتج غير موجود في قاعدة بيانات المعرض." });
+  res.json({
+    success: true,
+    plan: buildLaunchPlanForProduct(product),
+    note: "خطة قراءة فقط: لا مسودات ولا نشر. كل قرار يحمل دليله أو يعلن نقص العيّنة.",
+  });
+});
+
+// الإطلاق: ينشئ الحملة ومسوداتها في حالة «مراجعة» بمواعيد نشر مخططة.
+// الاعتماد من المالك يُجدولها تلقائياً، ثم ينشرها المُشغّل في موعدها عبر نفس بوابات النشر.
+app.post("/api/owner/products/:id/launch", requireOwner, (req, res) => {
+  const user = (req as any).user as ServerUser;
+  if (!rateLimitAI(user.id)) return res.status(429).json({ success: false, error: "تم تفعيل حماية الطلبات: انتظر دقيقة قبل إرسال طلبات إضافية.", generatedBy: "local-guard" });
+  const product = workspace.products.find((p: any) => String(p.id) === String(req.params.id));
+  if (!product) return res.status(404).json({ success: false, error: "المنتج غير موجود في قاعدة بيانات المعرض." });
+
+  // نقرة مزدوجة أو إعادة إطلاق قبل إنهاء الأول تُنشئ منشورات مكرّرة لنفس المنتج،
+  // وتُضاعف الوصول نفسه بلا فائدة. حملة إطلاق مفتوحة (مسودات/معتمدة/مجدولة) تحجب
+  // إطلاقاً ثانياً إلا بطلب صريح `force`.
+  if (req.body?.force !== true) {
+    const openLaunch = (((workspace as any).marketingCampaigns || []) as any[]).find((c: any) => {
+      if (String(c?.launch?.productId || "") !== String(product.id)) return false;
+      const postIds: string[] = (Array.isArray(c?.briefs) ? c.briefs : [])
+        .flatMap((b: any) => (Array.isArray(b?.drafts) ? b.drafts : []))
+        .map((d: any) => String(d?.postId || ""))
+        .filter(Boolean);
+      return postIds.some((id) => {
+        const post = workspace.posts.find((x: any) => String(x.id) === id);
+        return post && ["draft", "review", "approved", "scheduled"].includes(String(post.status));
+      });
     });
-
-    const offending = content.find((c: any) => FORBIDDEN_CONTENT_PATTERN.test(c.text) || LEGACY_COUNTER_PATTERN.test(c.text));
-    if (offending) return res.status(422).json({ success: false, error: "المحتوى المولد خالف قواعد مشروع الغرابي وتم إيقافه." });
-
-    // حارس المخارج لكل نص مولّد مقابل بيانات هذا المنتج تحديداً.
-    const productFacts = buildFactsForProduct(product, downPaymentPercent, durationMonths);
-    const productIssues: { platform: string; violations: string[]; codes: string[] }[] = [];
-    for (const piece of content) {
-      const claimCheck = analyzeBusinessClaims(piece.text, productFacts);
-      if (!claimCheck.safe) {
-        productIssues.push({ platform: piece.platform, violations: describeViolations(claimCheck.blocked), codes: claimCheck.blocked.map((v) => v.code) });
-      }
-    }
-    if (productIssues.length) {
-      return res.status(422).json({
+    if (openLaunch) {
+      return res.status(409).json({
         success: false,
-        error: `المحتوى المولد للمنتج ${product.name} تضمّن عرضاً تجارياً غير مسجّل في بيانات المعرض.`,
-        contentSafety: { safe: false, issues: productIssues },
+        code: "LAUNCH_ALREADY_OPEN",
+        error: "يوجد إطلاق مفتوح لهذا المنتج (مسودات أو منشورات بانتظار النشر). أكمل اعتماده أو أرسل force=true لإطلاق جديد.",
+        campaignId: openLaunch.id,
+        note: "منع التكرار يحمي الوصول الحقيقي من منشورات متنافسة لنفس المنتج.",
       });
     }
-
-    const briefId = workspaceId("brief");
-    const drafts: any[] = [];
-
-    if (createDrafts) {
-      for (const piece of content) {
-        const taskId = workspaceId("task");
-        const post = {
-          id: workspaceId("post"), title: piece.headline || `عرض ${product.name}`,
-          content: piece.text, platformVersions: { [piece.platform]: piece.text },
-          targetPlatforms: [piece.platform], mediaUrl: cleanText(product?.image, 500) || undefined,
-          mediaType: undefined, status: "draft", createdAt,
-          authorId: user.id, authorName: user.name, authorRole: user.role,
-          history: [{ id: workspaceId("act"), byUser: user.name, userRole: user.role, action: "create", timestamp: createdAt, note: `أُنشئ ضمن حملة: ${name}` }],
-          tags: ["تقسيط_منتجات", "معرض_الغرابي", piece.platform], campaignName: name,
-          // Durable, single-source link between the post and its campaign draft.
-          campaignLink: { campaignId, campaignName: name, draftId: taskId, productId: product.id, productName: product.name, platform: piece.platform, linkedAt: createdAt },
-          productId: product?.id ? String(product.id) : undefined,
-          productLinkSource: product?.id ? "campaign" : undefined,
-        };
-        workspace.posts.unshift(post);
-        drafts.push({ taskId, title: post.title, platform: piece.platform, postId: post.id, createdAt, decision: null, decidedAt: null, decidedBy: null, decisionNote: null });
-      }
-    }
-
-    const briefRecord = {
-      id: briefId, task, goal, tone, platforms, productName: product.name, productId: product.id,
-      content: content.map((c: any) => ({ platform: c.platform, text: c.text, charCount: c.charCount, withinLimit: c.withinLimit })),
-      quote, warnings, savedPostIds: drafts.map((d) => d.postId), campaignId, campaignName: name,
-      createdBy: user.id, createdAt,
-    };
-    (workspace as any).marketingBriefs.unshift(briefRecord);
-    briefs.push({ productId: product.id, productName: product.name, briefId, quote, warnings, drafts });
-    allWarnings = allWarnings.concat(warnings.map((w) => `${product.name}: ${w}`));
   }
 
-  (workspace as any).marketingBriefs = (workspace as any).marketingBriefs.slice(0, 2000);
+  const plan = buildLaunchPlanForProduct(product);
+  if (plan.status === "blocked") {
+    return res.status(409).json({
+      success: false,
+      error: plan.blockers[0]?.reasonAr || "الخطة محجوبة بلا سبب معلن.",
+      blockers: plan.blockers,
+      plan,
+      note: "لا تُنشأ مسودات على منتج غير مكتمل البيانات — أصلح السبب ثم أعد المحاولة.",
+    });
+  }
 
-  const campaign = {
-    id: campaignId, name, goal, task, tone, notes, platforms, status: "draft",
-    products: products.map((p: any) => ({ id: p.id, name: p.name, category: p.category, cashPrice: Number(p.cashPrice) || null, inStock: p.inStock !== false, image: p.image || "" })),
-    briefs,
-    warnings: [...new Set(allWarnings)],
-    platformResources: campaignPlatformResources(platforms),
-    createdBy: user.id, createdAt, updatedAt: createdAt,
-    history: [{ action: "created", byUser: user.name, userRole: user.role, timestamp: createdAt, note: `أُنشئت الحملة ب${products.length} منتج و${platforms.length} منصة` }],
-  };
-  (workspace as any).marketingCampaigns.unshift(campaign);
-  (workspace as any).marketingCampaigns = (workspace as any).marketingCampaigns.slice(0, 1000);
-  persistState();
-  audit(user.id, "marketing_campaign_created", `${campaignId}:${products.length}x${platforms.length}`);
+  const requested = Array.isArray(req.body?.platforms)
+    ? req.body.platforms.filter((x: any) => typeof x === "string")
+    : plan.selectedPlatforms;
+  const platforms = plan.selectedPlatforms.filter((p) => requested.includes(p));
+  if (!platforms.length) {
+    return res.status(409).json({
+      success: false,
+      error: "لا منصة من اختيارك جاهزة لنشر هذا المنتج الآن.",
+      readyPlatforms: plan.selectedPlatforms,
+      platformReasons: plan.platforms.filter((p) => requested.includes(p.platform)).map((p) => ({ platform: p.platform, reason: p.reasonAr })),
+      plan,
+    });
+  }
+
+  const plannedPublishAt: Record<string, string> = {};
+  for (const p of plan.platforms) if (platforms.includes(p.platform)) plannedPublishAt[p.platform] = p.timing.plannedAtWall;
+
+  const built = buildCampaignFromProducts({
+    user,
+    name: `إطلاق ${String(product.name || "").slice(0, 120)}`.slice(0, 160),
+    goal: plan.goal,
+    task: plan.task,
+    tone: plan.tone,
+    notes: plan.notes,
+    platforms,
+    products: [product],
+    overrideDown: null,
+    overrideMonths: null,
+    createDrafts: req.body?.createDrafts !== false,
+    draftStatus: "review",
+    plannedPublishAt,
+    launch: {
+      productId: plan.product.id,
+      goal: plan.goal,
+      goalReasonAr: plan.goalReasonAr,
+      selectedPlatforms: platforms,
+      plannedPublishAt,
+      audience: plan.audience,
+      geo: plan.geo,
+      learning: plan.learning,
+      platformDecisions: plan.platforms.filter((p) => platforms.includes(p.platform)),
+      createdAt: new Date().toISOString(),
+    },
+  });
+  if (built.ok === false) return res.status(built.status).json(built.body);
 
   res.status(201).json({
     success: true,
-    campaign: { ...campaignSummary(campaign), tasks: campaignTasksFor(briefs), platformResources: campaign.platformResources, warnings: campaign.warnings },
-    note: "حملة حتمية مبنية على بيانات المعرض الحقيقية، دون استهلاك Gemini ودون أي نشر خارجي.",
+    plan,
+    campaign: {
+      ...campaignSummary(built.campaign),
+      tasks: campaignTasksFor(built.campaign.briefs || []),
+      platformResources: built.campaign.platformResources,
+      warnings: built.campaign.warnings,
+    },
+    note: "مسودات جاهزة للمراجعة بمواعيد نشر مخططة. اعتماد المالك يُجدولها؛ لا نشر قبل الاعتماد واتصال موثق.",
   });
 });
 
@@ -26505,7 +26944,25 @@ function applyDraftAction(campaign: any, user: ServerUser, taskId: string, actio
   }
 
   const timestamp = new Date().toISOString();
-  post.status = spec.to;
+  // مسودة من خطة إطلاق: اعتماد المالك هو قرار النشر، والموعد المخطط يُجدولها فوراً.
+  // الوسم `scheduledPublishApproved` صريح لكل منشور، فلا يُنشر منشور قديم مجدول
+  // قبل هذه الميزة بلا موافقة جديدة، ويبقى المُشغّل مقصوراً على ما اعتمده المالك.
+  let finalStatus: string = spec.to;
+  if (action === "approve" && post.plannedPublishAt) {
+    // الموعد المخطط قد يكون مضى (اعتماد متأخر) — يُنقل إلى نفس الساعة في يوم لاحق
+    // بدل إسقاط الجدولة أو النشر فوراً في ساعة غير مخططة.
+    const shifted = nextFutureWallClock(normalizeScheduleInput(post.plannedPublishAt) || "", Date.now());
+    const wall = shifted.wall;
+    const shiftedDays = shifted.shiftedDays;
+    if (wall && isScheduleInFuture(wall)) {
+      finalStatus = "scheduled";
+      post.scheduledFor = wall;
+      post.scheduledPublishApproved = true;
+      post.history = Array.isArray(post.history) ? post.history : [];
+      post.history.push({ id: workspaceId("approval"), byUser: user.name, userRole: user.role, action: "schedule", timestamp, note: `جدولة تلقائية من خطة الإطلاق: ${wall}${shiftedDays ? ` (تأجّلت ${shiftedDays} يوماً لأن الموعد المخطط مضى)` : ""}` });
+    }
+  }
+  post.status = finalStatus;
   post.history = Array.isArray(post.history) ? post.history : [];
   post.history.push({ id: workspaceId("approval"), byUser: user.name, userRole: user.role, action: spec.historyAction, timestamp, note: note || spec.label });
   post.history = post.history.slice(-50);
@@ -26522,7 +26979,7 @@ function applyDraftAction(campaign: any, user: ServerUser, taskId: string, actio
     timestamp,
   );
   audit(user.id, `marketing_campaign_draft_${action}`, `${campaign.id}:${taskId}`);
-  return { ok: true, taskId, from: currentStatus, to: spec.to, postId: post.id, timestamp };
+  return { ok: true, taskId, from: currentStatus, to: finalStatus, postId: post.id, timestamp };
 }
 
 // Single draft review / approve / reject.

@@ -3,6 +3,9 @@ import { useApp } from '../../context/AppContext';
 import {
   Database,
   Package,
+  Rocket,
+  Loader2,
+  AlertTriangle,
   BadgePercent,
   FileCheck,
   HelpCircle,
@@ -15,7 +18,8 @@ import {
   Clock,
   Search,
 } from 'lucide-react';
-import { ShowroomProduct } from '../../types';
+import { ShowroomProduct, ProductLaunchPlan } from '../../types';
+import { apiService } from '../../services/api';
 import { realProductPhrases, modelLabel } from '../../utils/productPhrases';
 import {
   computeInstallmentPrice,
@@ -33,6 +37,7 @@ export const ShowroomDatabaseView: React.FC = () => {
     showToast,
     currentUser,
     updateShowroomInfo,
+    setActiveTab: setAppTab,
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<'products' | 'plans' | 'policies' | 'faqs'>('products');
@@ -41,6 +46,11 @@ export const ShowroomDatabaseView: React.FC = () => {
   const [newDocument, setNewDocument] = useState<string>('');
   // تأكيد الحذف: لا يُحذف أي منتج إلا بعد ضغط «نعم» صراحةً (المنتج المعلّق للحذف).
   const [productPendingDelete, setProductPendingDelete] = useState<ShowroomProduct | null>(null);
+  // الإطلاق بنقرة واحدة: معاينة الخطة ثم إنشاء مسودات «مراجعة» بمواعيد مخططة.
+  const [launchTarget, setLaunchTarget] = useState<ShowroomProduct | null>(null);
+  const [launchPlan, setLaunchPlan] = useState<ProductLaunchPlan | null>(null);
+  const [launchError, setLaunchError] = useState<string | null>(null);
+  const [launchBusy, setLaunchBusy] = useState<boolean>(false);
   const [isDeletingProduct, setIsDeletingProduct] = useState<boolean>(false);
 
   // New Product State
@@ -200,6 +210,40 @@ export const ShowroomDatabaseView: React.FC = () => {
     deleteProduct(productPendingDelete.id);
     setProductPendingDelete(null);
     setIsDeletingProduct(false);
+  };
+
+  // معاينة خطة الإطلاق: تُعرض الأدلة والسبب قبل أي كتابة.
+  const openLaunchPreview = async (product: ShowroomProduct) => {
+    setLaunchTarget(product);
+    setLaunchPlan(null);
+    setLaunchError(null);
+    setLaunchBusy(true);
+    try {
+      setLaunchPlan(await apiService.previewProductLaunch(product.id));
+    } catch (err: any) {
+      setLaunchError(err?.message || 'تعذر بناء خطة الإطلاق');
+    } finally {
+      setLaunchBusy(false);
+    }
+  };
+
+  // التأكيد ينشئ الحملة والمسودات في «مراجعة» فقط — لا نشر قبل اعتماد المالك.
+  const confirmLaunch = async () => {
+    if (!launchTarget || launchBusy) return;
+    setLaunchBusy(true);
+    setLaunchError(null);
+    try {
+      const result = await apiService.launchProduct(launchTarget.id);
+      setLaunchTarget(null);
+      setLaunchPlan(null);
+      showToast(`تم إنشاء حملة إطلاق «${launchTarget.name}» ب${result.campaign.tasks?.length || 0} مسودة للمراجعة. اعتمدها لجدولتها ونشرها.`);
+      setAppTab('marketing_agent');
+    } catch (err: any) {
+      setLaunchError(err?.message || 'تعذر إطلاق المنتج');
+      if (err?.plan) setLaunchPlan(err.plan as ProductLaunchPlan);
+    } finally {
+      setLaunchBusy(false);
+    }
   };
 
   return (
@@ -413,14 +457,25 @@ export const ShowroomDatabaseView: React.FC = () => {
                   {(currentUser.role === 'owner' || currentUser.role === 'manager') && (
                     <div className="p-3 bg-slate-950/60 border-t border-slate-800 flex items-center justify-between">
                       <span className="text-[10px] text-slate-500">ID: {prod.id}</span>
-                      <button
-                        onClick={() => setProductPendingDelete(prod)}
-                        className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-slate-800 transition cursor-pointer"
-                        title="حذف المنتج"
-                        aria-label={`حذف المنتج ${prod.name}`}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1">
+                        <button
+                          onClick={() => void openLaunchPreview(prod)}
+                          className="flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold text-emerald-300 bg-emerald-950/60 border border-emerald-500/30 hover:bg-emerald-900/60 transition cursor-pointer"
+                          title="أنشئ حملة إطلاق لهذا المنتج بنقرة"
+                          aria-label={`إطلاق حملة للمنتج ${prod.name}`}
+                        >
+                          <Rocket className="w-3.5 h-3.5" />
+                          إطلاق
+                        </button>
+                        <button
+                          onClick={() => setProductPendingDelete(prod)}
+                          className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-slate-800 transition cursor-pointer"
+                          title="حذف المنتج"
+                          aria-label={`حذف المنتج ${prod.name}`}
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -623,6 +678,104 @@ export const ShowroomDatabaseView: React.FC = () => {
       )}
 
       {/* Modal: Add New Product */}
+      {launchTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl glass rounded-3xl p-6 shadow-2xl space-y-4 animate-in fade-in max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <h3 className="font-bold text-base text-white flex items-center gap-2">
+                <Rocket className="w-5 h-5 text-emerald-400" />
+                خطة إطلاق: {launchTarget.name}
+              </h3>
+              <button onClick={() => { setLaunchTarget(null); setLaunchPlan(null); setLaunchError(null); }} className="text-slate-400 hover:text-white">✕</button>
+            </div>
+
+            {launchBusy && !launchPlan && (
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <Loader2 className="w-4 h-4 animate-spin text-emerald-400" /> يبني الخطة من بيانات المعرض وحالة الاتصال الحقيقية…
+              </div>
+            )}
+
+            {launchError && (
+              <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" />
+                <span>{launchError}</span>
+              </div>
+            )}
+
+            {launchPlan && (
+              <div className="space-y-4 text-xs">
+                <div className={`p-3 rounded-xl border ${launchPlan.status === 'ready' ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-200' : 'bg-amber-950/40 border-amber-500/30 text-amber-200'}`}>
+                  <p className="font-bold">{launchPlan.status === 'ready' ? 'الخطة جاهزة' : 'الخطة محجوبة'}: {launchPlan.goalReasonAr}</p>
+                  {launchPlan.blockers.map((b) => (
+                    <p key={b.code} className="mt-1 text-[11px]">• {b.reasonAr} — <span className="font-bold">{b.fixAr}</span></p>
+                  ))}
+                </div>
+
+                <div>
+                  <p className="font-bold text-white mb-1">المنصات والتوقيت</p>
+                  <div className="space-y-1">
+                    {launchPlan.platforms.filter((p) => p.selected).map((p) => (
+                      <div key={p.platform} className="p-2 rounded-lg bg-slate-950 border border-slate-800">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-emerald-300">{p.displayName}</span>
+                          <span className="text-slate-400">{p.timing.plannedAtWall.replace('T', ' ')}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5">{p.reasonAr}</p>
+                        <p className="text-[10px] text-slate-500 mt-0.5">{p.timing.basis === 'learned' ? 'توقيت متعلَّم من أداء حقيقي' : 'توقيت افتراضي غير مُتعلَّم'} · {p.timing.reasonAr}</p>
+                      </div>
+                    ))}
+                    {launchPlan.platforms.filter((p) => !p.selected).length > 0 && (
+                      <p className="text-[10px] text-slate-500">
+                        مستبعدة: {launchPlan.platforms.filter((p) => !p.selected).map((p) => `${p.displayName} (${p.reasonAr})`).join(' · ')}
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid md:grid-cols-2 gap-3">
+                  <div className="p-2 rounded-lg bg-slate-950 border border-slate-800">
+                    <p className="font-bold text-white mb-1">الجمهور</p>
+                    <p className="text-[11px] text-slate-400">{launchPlan.audience.noteAr}</p>
+                    {launchPlan.audience.topics.length > 0 && (
+                      <p className="text-[11px] text-slate-300 mt-1">{launchPlan.audience.topics.map((t) => `${t.topic}×${t.count}`).join(' · ')}</p>
+                    )}
+                  </div>
+                  <div className="p-2 rounded-lg bg-slate-950 border border-slate-800">
+                    <p className="font-bold text-white mb-1">النطاق الجغرافي</p>
+                    <p className="text-[11px] text-slate-400">{launchPlan.geo.noteAr}</p>
+                    {launchPlan.geo.showroomCity && <p className="text-[11px] text-slate-300 mt-1">موقع المعرض: {launchPlan.geo.showroomCity}</p>}
+                  </div>
+                </div>
+
+                <p className="text-[10px] text-slate-500">{launchPlan.learning.noteAr}</p>
+                {launchPlan.nextActionsAr.map((a, i) => (
+                  <p key={i} className="text-[11px] text-slate-300">• {a}</p>
+                ))}
+              </div>
+            )}
+
+            <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => { setLaunchTarget(null); setLaunchPlan(null); setLaunchError(null); }}
+                className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-semibold cursor-pointer"
+              >
+                إغلاق
+              </button>
+              <button
+                type="button"
+                disabled={launchBusy || !launchPlan || launchPlan.status !== 'ready'}
+                onClick={() => void confirmLaunch()}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center gap-2 cursor-pointer"
+              >
+                {launchBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
+                أنشئ المسودات للمراجعة
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {showAddProductModal && (
         <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-md glass rounded-3xl p-6 shadow-2xl space-y-4 animate-in fade-in">
