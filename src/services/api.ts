@@ -1,4 +1,4 @@
-import { AppUser, UserRole, MarketingBriefRequest, MarketingBriefResult, MarketingCampaignRequest, MarketingCampaignSummary, MarketingCampaignDetail, MarketingCampaignCreationResult, MarketingCampaignStatus, MarketingDraftAction, MarketingDraftBulkResult, MarketingDraftLinkResult, SocialManagerStatus, SocialCapabilitiesResult, SocialCommentClassificationResult, SocialCommentsResult, SocialRepliesResult, SocialApprovalsResult, SocialAnalyticsResult, MarketingDecisionResult, SocialMemoryResult } from '../types';
+import { AppUser, UserRole, MarketingBriefRequest, MarketingBriefResult, MarketingCampaignRequest, MarketingCampaignSummary, MarketingCampaignDetail, MarketingCampaignCreationResult, MarketingCampaignStatus, MarketingDraftAction, MarketingDraftBulkResult, MarketingDraftLinkResult, MarketingCampaignTask, ProductLaunchPlan, SocialManagerStatus, SocialCapabilitiesResult, SocialCommentClassificationResult, SocialCommentsResult, SocialRepliesResult, SocialApprovalsResult, SocialAnalyticsResult, MarketingDecisionResult, SocialMemoryResult } from '../types';
 import { classifyPreviewExchange, classifySessionCheck, type SessionOutcome } from './sessionPolicy';
 import { createTimeoutSignal, GEMINI_VERIFY_TIMEOUT_MS, interpretGeminiVerification, type GeminiVerificationOutcome } from './geminiVerification';
 
@@ -1590,6 +1590,32 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
     const data = await res.json();
     if (!res.ok || !data.success) throw new Error(data.error || 'تعذر ربط المسودة بالمنشور');
     return data as MarketingDraftLinkResult;
+  },
+
+  // ---------------------------------------------------------------
+  // الإطلاق بنقرة واحدة: خطة مبنية على الأدلة ثم حملة مسودات للمراجعة.
+  // ---------------------------------------------------------------
+
+  /** معاينة خطة إطلاق منتج (قراءة فقط): الهدف، المنصات الجاهزة، التوقيت، والجمهور. */
+  async previewProductLaunch(productId: string): Promise<ProductLaunchPlan> {
+    const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/launch-plan`, { headers: getAuthHeaders() });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر بناء خطة الإطلاق');
+    return data.plan as ProductLaunchPlan;
+  },
+
+  /** ينشئ حملة إطلاق بمسودات «مراجعة» ومواعيد نشر مخططة. لا ينشر شيئاً بنفسه. */
+  async launchProduct(productId: string, payload: { platforms?: string[] } = {}): Promise<{ plan: ProductLaunchPlan; campaign: MarketingCampaignDetail & { tasks: MarketingCampaignTask[] } }> {
+    const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/launch`, {
+      method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      const error = new Error(data.error || 'تعذر إطلاق المنتج') as Error & { plan?: ProductLaunchPlan };
+      error.plan = data.plan;
+      throw error;
+    }
+    return { plan: data.plan as ProductLaunchPlan, campaign: data.campaign };
   },
 
   // ---------------------------------------------------------------

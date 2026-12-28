@@ -1,6 +1,6 @@
 /**
  * مُولَّد آلياً بواسطة scripts/build-search-index.mjs — لا تعدّله يدوياً.
- * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (272 عنصراً).
+ * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (273 عنصراً).
  */
 export interface GeneratedSearchEntry { title: string; tab: string; kind: 'panel' | 'tab'; file: string }
 export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
@@ -560,6 +560,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "title": "أنظمة وخطط التقسيط",
   "tab": "database",
   "kind": "tab",
+  "file": "src/components/database/ShowroomDatabaseView.tsx"
+ },
+ {
+  "title": "خطة إطلاق:",
+  "tab": "database",
+  "kind": "panel",
   "file": "src/components/database/ShowroomDatabaseView.tsx"
  },
  {

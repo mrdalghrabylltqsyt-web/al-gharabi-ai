@@ -23,7 +23,36 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 262 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2072 فحصاً.
+**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2082 فحصاً.
+
+**إطلاق المنتج بنقرة واحدة: خطة بأدلة ← محتوى ← اعتماد ← نشر مجدول ← زبون جاد ← المالك (2026-12-28):**
+أربعة انقطاعات مُثبتة في مسار «اختر منتجاً ← انشر ← بِع» أُصلحت بلا بناء نظام جديد:
+(أ) **حارس الادعاءات كان يحجب كل سعر حقيقي:** مواضع النشر الأربعة (`content`، الفيديو، تيليغرام، الرد)
+كانت تبني الحقائق بـ`buildFactsForProduct(null, 0, 0)`، فأي إعلان يقتبس سعراً مسجّلاً يُرد
+`CONTENT_SAFETY_BLOCKED`. الآن `factsForRecordedProduct(post.productId)` في الأربعة (والمصدر نفسه
+`engine/social/priceProvenance.ts` يحكم السعر)، والفحص `publish-claim-facts-from-product` يمنع الرجوع.
+(ب) **مسودات الحملة كانت تُفقد نوع الوسيط:** الصورة تُنسخ بلا `mediaType` فتفشل إنستغرام/ثريدز
+`MEDIA_REQUIRED`. الآن `mediaType: hasPublicImage ? "image" : undefined` في بناء المنشور.
+(ج) **`scheduledFor` كان يُحفظ ولا ينفّذه أحد:** صار `runScheduledPublishCycle` (كل 60 ث،
+`GHARABI_SCHEDULED_PUBLISH=off` يوقفه، ≤2 نشر لكل دورة، مسح في الذاكرة فقط) ينشر **فقط** منشوراً
+`scheduledPublishApproved===true` وعبر `publishWorkspacePostToPlatforms` نفسها (اتصال موثّق + حارس
+ادعاءات + `beginExternalOperation` + idempotency دائم). الفشل الكامل يعيده «معتمد» بـ
+`scheduledPublishLastError` وتنبيه `social_escalation`؛ النجاح يحتاج معرّف مزوّد. الجدولة اليدوية
+نفسها إذن مالك (تضع الوسم)، وإعادة الجدولة مسموحة للمنشور المجدول.
+(د) **لا تسليم للمالك عند زبون جاد:** `engine/commercial/seriousBuyer.ts` يحكم من إشارات مسجّلة
+(طلب خصم/تفاوض، مرحلة الـlead، تكرار التفاعل، اقتراح صفقة، موضوع السعر) ويعطي بصمة ثابتة تمنع
+التنبيه المتكرر؛ الدورة تُدرج تنبيه `serious_buyer` فوراً (Telegram فوري + طابور البريد) بلا ادعاء بيع.
+**الخطة:** `engine/social/productLaunchPlan.ts` (منطق صافٍ): يختار المنصات من **الاتصال الموثّق +
+قدرة النشر + توفر الوسيط** فقط، ويرتّبها بالربح الموثّق ثم البيع ثم الاستفسارات ثم الاتصال، ويعلن
+سبب كل اختيار/استبعاد، والتوقيت «متعلَّم» فقط بعيّنة كافية (`TIMING_MIN_SAMPLE`) وإلا
+`default_unverified`، والجمهور `insufficient_sample` بلا أسئلة حقيقية، والنطاق الجغرافي
+`organic_only` غير قابل للاستهداف (لا اختراع جمهور). المسارات: `GET /api/owner/products/:id/launch-plan`
+و`POST /api/owner/products/:id/launch` (للمالك، مسودات `review` بلا نشر). الواجهة: زر «إطلاق» في
+قاعدة بيانات المعرض يعرض الخطة ثم ينشئ المسودات؛ الاعتماد الجماعي يجدولها على مواعيدها.
+الاختبارات: `test:product-launch-plan` (37) و`test:product-launch-journey` (41 على خادم حقيقي:
+خطة/مسودات/اعتماد/جدولة/محاولة نشر بفشل مزوّد لا حجب/منع النشر بلا وسم أو بلا اتصال/lead/تنبيه) و8 فحوص
+`product-launch-*`/`publish-claim-facts-from-product`/`campaign-media-type-propagated`/
+`scheduled-publish-*`/`serious-buyer-owner-handoff` في final-audit.
 
 **حقيقة حالة المنصة — سبعة معانٍ منفصلة ومصدر واحد (2026-12-27، `engine/social/platformStatusTruth.ts`):**
 كانت الشاشات تخلط جاهزية الكود بالإعداد بالتفويض بالاتصال بالقراءة بالنشر بالاستقبال، فتُعلن منصة «متصلة»
@@ -466,7 +495,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2072 فحصاً)
+npm run final-audit    # node final-audit.mjs (2082 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

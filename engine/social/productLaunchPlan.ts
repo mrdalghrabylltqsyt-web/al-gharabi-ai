@@ -1,0 +1,380 @@
+/**
+ * خطة إطلاق منتج بنقرة واحدة — قرارات تسويق مشتقة من السجلات الحقيقية فقط.
+ *
+ * لماذا: كان بناء الحملة يحتاج من المالك كتابة اسم/مهمة/منصات، ولا يقرأ جاهزية
+ * المنصات ولا نوع الوسائط ولا التعلّم من الأداء. فتُنشأ مسودات لمنصات لا تنشر
+ * الصورة، وتُجدول في أوقات لم تُتعلَّم. هذه الوحدة تعطي قراراً واحداً قابلاً للتفسير:
+ * الهدف، المنصات القابلة للنشر فعلاً، الوسائط، التوقيت، الجمهور، والنطاق الجغرافي.
+ *
+ * قواعد صارمة:
+ *  - منتج غير مسجّل/غير متوفر/بلا سعر مقتبس ⇒ **محجوب** بسببه وإجراء إصلاحه.
+ *  - المنصة تدخل الخطة فقط إن كانت متصلة وموثّقة من المزوّد وقادرة على النشر
+ *    ووسائطها متوفرة (صورة عامة مسجّلة للمنتج). لا ادعاء جاهزية.
+ *  - الاستهداف الجغرافي العضوي غير متاح عبر الواجهات الرسمية ⇒ يُعلن ذلك بصراحة،
+ *    ولا يُخترع «جمهور مستهدف» أو منطقة.
+ *  - التوقيت لا يُدّعى «أفضل» بلا عيّنة كافية؛ البديل الافتراضي موسوم
+ *    `default_unverified` مع الاختبار التالي.
+ *
+ * منطق صافٍ: لا شبكة، لا أسرار، ولا ساعة حقيقية (الزمن يُمرَّر).
+ */
+
+import { priceProvenance, type PriceProvenance } from './priceProvenance';
+import { recommendTimingWindow, TIMING_MIN_SAMPLE, type TimingRecommendation, type TimingObservation } from '../brain/timing/timingModel';
+import { epochToZonedWallClock, formatWallClock, zonedWallClockToEpoch } from '../../src/utils/scheduleTime';
+
+export type LaunchGoal = 'offer' | 'product_intro' | 'installment_terms' | 'trust_builder' | 'follow_up';
+export type LaunchStatus = 'ready' | 'blocked';
+export type PlatformSelectionBasis = 'verified_profit' | 'recorded_sales' | 'recorded_inquiries' | 'connected_only';
+export type TimingBasis = 'learned' | 'default_unverified';
+
+export interface LaunchPlatformFact {
+  platform: string;
+  displayName: string;
+  connected: boolean;
+  providerVerified: boolean;
+  supportsPublish: boolean;
+  requiresVideo: boolean;
+  requiresMedia: boolean;
+  acceptsTextOnly: boolean;
+  /** إجراء الربط/الإعداد الدقيق حين لا تكون المنصة جاهزة (بلا سرّ). */
+  setupActionAr: string;
+  /**
+   * هل يصل المنشور للجمهور تلقائياً؟ المنصة التي تعلن «رفع كمسودة» فقط
+   * (مثل TikTok Content Posting Draft) لا تُقدَّم على منصة نشر عام، ويُعلن ذلك
+   * للمالك صراحةً — لا يُعدّ «وصولاً عضوياً» بمجرد نجاح الرفع.
+   */
+  autoPublic?: boolean;
+}
+
+export interface LaunchPlatformQuality {
+  platform: string;
+  inquiries: number;
+  sales: number;
+  /** الربح الموثّق فقط؛ `null` = التكلفة غير مسجّلة. */
+  grossProfit: number | null;
+}
+
+export interface LaunchAudienceTopic {
+  topic: string;
+  count: number;
+}
+
+export interface ProductLaunchPlanInput {
+  product: any | null;
+  platforms: LaunchPlatformFact[];
+  showroom?: { name?: string | null; city?: string | null } | null;
+  /** ملاحظات أداء حقيقية (منصة/وقت/مؤشر) — التوقيت يتعلّم منها فقط. */
+  timingObservations?: TimingObservation[];
+  platformQuality?: LaunchPlatformQuality[];
+  /** مواضيع أسئلة الزبائن الحقيقية على المنتج أو فئته. */
+  audienceTopics?: LaunchAudienceTopic[];
+  audienceSampleSize?: number;
+  nowMs: number;
+  maxPlatforms?: number;
+  minTimingSample?: number;
+}
+
+export interface LaunchBlocker {
+  code: string;
+  reasonAr: string;
+  fixAr: string;
+}
+
+export interface LaunchPlatformDecision {
+  platform: string;
+  displayName: string;
+  selected: boolean;
+  reasonAr: string;
+  selectionBasis: PlatformSelectionBasis | null;
+  evidenceAr: string;
+  mediaRequirementAr: string;
+  timing: {
+    status: TimingRecommendation['status'];
+    basis: TimingBasis;
+    window: string | null;
+    hour: number;
+    plannedAtWall: string;
+    plannedAtIso: string;
+    reasonAr: string;
+    sampleSize: number;
+  };
+}
+
+export interface ProductLaunchPlan {
+  status: LaunchStatus;
+  blockers: LaunchBlocker[];
+  product: {
+    id: string | null;
+    name: string | null;
+    category: string | null;
+    inStock: boolean | null;
+    stockQuantity: number | null;
+    imageUrl: string | null;
+    cashPrice: number | null;
+    installmentMonths: number | null;
+    priceCode: PriceProvenance['code'] | null;
+    priceReasonAr: string;
+    specs: string[];
+  };
+  goal: LaunchGoal;
+  goalReasonAr: string;
+  task: string;
+  tone: string;
+  notes: string;
+  platforms: LaunchPlatformDecision[];
+  selectedPlatforms: string[];
+  audience: {
+    status: 'supported' | 'insufficient_sample';
+    topics: LaunchAudienceTopic[];
+    sampleSize: number;
+    noteAr: string;
+  };
+  geo: {
+    mode: 'organic_only';
+    targetable: boolean;
+    showroomCity: string | null;
+    noteAr: string;
+  };
+  learning: {
+    usedProfitEvidence: boolean;
+    noteAr: string;
+  };
+  nextActionsAr: string[];
+  noteAr: string;
+}
+
+const TOPIC_LABELS_AR: Record<string, string> = {
+  price: 'السعر',
+  installment: 'القسط الشهري',
+  installment_terms: 'شروط التقسيط',
+  availability: 'التوفر',
+  location: 'الموقع',
+  hours: 'أوقات العمل',
+  warranty: 'الضمان',
+  delivery: 'التوصيل',
+  general: 'أسئلة عامة',
+};
+
+/** ساعة النشر الافتراضية حين لا يوجد دليل توقيت: نافذة المساء (19:00 بغداد). */
+export const DEFAULT_PUBLISH_HOUR = 19;
+/** فارق التوزيع بين منصتين في اليوم نفسه لمنع النشر المتزامن (دقائق). */
+export const PLATFORM_STAGGER_MINUTES = 45;
+/** أقل مهلة بين لحظة القرار والموعد المجدول. */
+export const MIN_LEAD_TIME_MS = 60 * 60_000;
+
+const isPublicImageUrl = (value: unknown): boolean => /^https?:\/\/\S+$/i.test(String(value ?? '').trim());
+
+/**
+ * يحسب موعد النشر: اليوم نفسه في الساعة المختارة (بغداد)، مع إزاحة لكل منصة،
+ * ثم يؤجّل يوماً بعد يوم حتى يبقى الموعد في المستقبل بمهلة كافية.
+ */
+function plannedSlot(nowMs: number, hour: number, index: number): { wall: string; iso: string } {
+  const minutes = hour * 60 + index * PLATFORM_STAGGER_MINUTES;
+  const baseHour = Math.floor(minutes / 60) % 24;
+  const baseMinute = minutes % 60;
+  const local = new Date(nowMs + 180 * 60_000);
+  const dayStartUtc = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate());
+  let epoch = NaN;
+  for (let addDays = 0; addDays <= 14; addDays += 1) {
+    const day = new Date(dayStartUtc + addDays * 86_400_000);
+    const clock = {
+      year: day.getUTCFullYear(), month: day.getUTCMonth() + 1, day: day.getUTCDate(),
+      hour: baseHour, minute: baseMinute, second: 0,
+    };
+    epoch = zonedWallClockToEpoch(clock);
+    if (Number.isFinite(epoch) && epoch >= nowMs + MIN_LEAD_TIME_MS) break;
+    epoch = NaN;
+  }
+  if (!Number.isFinite(epoch)) epoch = nowMs + 24 * 3_600_000;
+  return { wall: formatWallClock(epochToZonedWallClock(epoch)), iso: new Date(epoch).toISOString() };
+}
+
+/** يبني خطة إطلاق منتج واحدة من حقائق مُمرَّرة فقط. */
+export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLaunchPlan {
+  const nowMs = Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now();
+  const maxPlatforms = Math.max(1, Math.min(5, input.maxPlatforms ?? 3));
+  const product = input.product || null;
+  const showroom = input.showroom || {};
+  const blockers: LaunchBlocker[] = [];
+  const imageUrl = isPublicImageUrl(product?.image) ? String(product.image).trim() : null;
+  const price: PriceProvenance | null = product ? priceProvenance(product, nowMs) : null;
+  const months = (() => {
+    for (const candidate of [product?.installmentMonths, product?.durationMonths]) {
+      const n = Number(candidate);
+      if (Number.isInteger(n) && n >= 1 && n <= 60) return n;
+    }
+    return null;
+  })();
+
+  const productView: ProductLaunchPlan['product'] = {
+    id: product ? String(product.id) : null,
+    name: product?.name ? String(product.name) : null,
+    category: product?.category ? String(product.category) : null,
+    inStock: typeof product?.inStock === 'boolean' ? product.inStock : null,
+    stockQuantity: Number.isFinite(Number(product?.stockQuantity)) ? Number(product.stockQuantity) : null,
+    imageUrl,
+    cashPrice: price?.cashQuotable ? Number(product?.cashPrice) : null,
+    installmentMonths: months,
+    priceCode: price?.code ?? null,
+    priceReasonAr: price?.reasonAr || 'لا سعر مسجّل — لا يُعلن أي رقم.',
+    specs: Array.isArray(product?.specs) ? product.specs.filter((s: any) => typeof s === 'string' && s.trim()).slice(0, 8) : [],
+  };
+
+  // 1) بوابة المنتج: لا خطة على منتج غير مسجّل أو غير متوفر أو بلا سعر مقتبس.
+  if (!product) {
+    blockers.push({ code: 'PRODUCT_NOT_RECORDED', reasonAr: 'لا منتج مسجّل بهذا المعرّف.', fixAr: 'أضف المنتج في قاعدة بيانات المعرض أولاً — الصورة وحدها لا تُثبت منتجاً.' });
+  } else {
+    if (product.inStock !== true) {
+      blockers.push({ code: 'OUT_OF_STOCK', reasonAr: 'المنتج غير متوفر بالمخزون؛ الإعلان عنه محجوب.', fixAr: 'حدّث المخزون على المنتج أو اختر منتجاً متوفراً.' });
+    }
+    if (!price || !price.cashQuotable) {
+      blockers.push({ code: 'PRICE_NOT_QUOTABLE', reasonAr: productView.priceReasonAr, fixAr: 'سجّل سعر الكاش الصحيح (دينار صحيح) واعتمد شروط التقسيط على المنتج.' });
+    }
+  }
+
+  // 2) الهدف: عرض سعر وتقسيط حين يكون القسط مقتبساً بدليل، وإلا تعريف بالمنتج.
+  const goal: LaunchGoal = price?.installmentQuotable ? 'offer' : 'product_intro';
+  const goalReasonAr = goal === 'offer'
+    ? 'سعر الكاش وحقول التقسيط محفوظة ومتوافقة ⇒ عرض سعر وتقسيط مقتبس من بيانات المعرض.'
+    : (price?.cashQuotable
+      ? 'سعر الكاش مسجّل فقط ⇒ تعريف بالمنتج وسعر الكاش بلا ادعاء قسط غير محفوظ.'
+      : 'لا سعر مقتبس ⇒ لا يُنشأ محتوى تجاري (محجوب).');
+
+  // 3) المنصات: قابلة للنشر فعلاً + وسائطها متوفرة.
+  const quality = new Map((input.platformQuality || []).map((q) => [q.platform, q]));
+  const candidates = input.platforms.map((p, order) => {
+    const q = quality.get(p.platform);
+    const verifiedProfit = q && typeof q.grossProfit === 'number' && q.grossProfit > 0 ? q.grossProfit : null;
+    const basis: PlatformSelectionBasis | null = verifiedProfit !== null
+      ? 'verified_profit'
+      : (q && q.sales > 0 ? 'recorded_sales' : (q && q.inquiries > 0 ? 'recorded_inquiries' : 'connected_only'));
+    const score = verifiedProfit !== null ? 3 : basis === 'recorded_sales' ? 2 : basis === 'recorded_inquiries' ? 1 : 0;
+    const mediaOk = p.requiresVideo ? false : (p.requiresMedia ? Boolean(imageUrl) : true);
+    const publishable = p.connected && p.providerVerified && p.supportsPublish && mediaOk;
+    const mediaRequirementAr = p.requiresVideo
+      ? 'تحتاج فيديو فعلياً — صورة المنتج لا تكفي.'
+      : p.requiresMedia
+        ? (imageUrl ? 'تقبل صورة برابط عام (صورة المنتج المسجّلة).' : 'تحتاج رابط صورة عام؛ المنتج بلا صورة مسجّلة.')
+        : 'تقبل نصاً مجرّداً.';
+    const reasonAr = publishable
+      ? (basis === 'verified_profit'
+        ? `أعلى ربح موثّق على هذه المنصة (${verifiedProfit!.toLocaleString('en-US')} د.ع) — تُقدَّم على غيرها.`
+        : basis === 'recorded_sales'
+          ? `بيعات مسجّلة سابقة على هذه المنصة (${q!.sales}) — دليل تشغيل لا ضمان نتيجة.`
+          : basis === 'recorded_inquiries'
+            ? `استفسارات زبائن مسجّلة على هذه المنصة (${q!.inquiries}).`
+            : 'منصة متصلة وموثّقة من المزوّد وقادرة على النشر — لا دليل أداء سابق بعد.')
+      : (!p.connected ? 'الحساب غير مربوط.'
+        : !p.providerVerified ? 'الاتصال قائم لكن المزوّد لم يثبته.'
+          : !p.supportsPublish ? 'المنصة لا تعلن قدرة نشر في هذا النظام.'
+            : `وسائط غير متوفرة: ${mediaRequirementAr}`);
+    const autoPublic = p.autoPublic !== false;
+    const reasonWithModeAr = autoPublic
+      ? reasonAr
+      : `${reasonAr} — تُرفع كمسودة داخل تطبيق المنصة ولا تصل الجمهور تلقائياً؛ أكملها يدوياً.`;
+    return { fact: p, order, score, autoPublic, basis, publishable, reasonAr: reasonWithModeAr, mediaRequirementAr };
+  });
+
+  // الربح/البيع أولاً، ثم النشر العام قبل «الرفع كمسودة»، ثم ترتيب السجل.
+  const eligible = candidates
+    .filter((c) => c.publishable)
+    .sort((a, b) => (b.score - a.score) || (Number(b.autoPublic) - Number(a.autoPublic)) || (a.order - b.order));
+  const selected = eligible.slice(0, maxPlatforms);
+  if (!eligible.length) {
+    blockers.push({
+      code: 'NO_READY_PLATFORM',
+      reasonAr: 'لا منصة متصلة وموثّقة قادرة على نشر هذا المنتج الآن.',
+      fixAr: input.platforms.find((p) => p.connected && p.providerVerified)?.setupActionAr
+        || 'اربط منصة واحدة على الأقل من مركز ربط المنصات (OAuth/رمز بوت) وأعد المحاولة.',
+    });
+  }
+
+  // 4) التوقيت: تعلّم من ملاحظات الأداء الحقيقية؛ وإلا افتراضي موسوم صراحةً.
+  const observations = (input.timingObservations || []).filter((o) => Number.isFinite(o.performance) && o.performance > 0);
+  const minSample = Math.max(2, input.minTimingSample ?? TIMING_MIN_SAMPLE);
+  const platformDecisions: LaunchPlatformDecision[] = candidates.map((c) => {
+    const selectedIndex = selected.findIndex((s) => s.fact.platform === c.fact.platform);
+    const isSelected = selectedIndex >= 0;
+    const timing = recommendTimingWindow({ observations, platform: c.fact.platform, minSample });
+    const hour = timing.status === 'supported' && timing.suggestedHour !== null ? timing.suggestedHour : DEFAULT_PUBLISH_HOUR;
+    const slot = plannedSlot(nowMs, hour, Math.max(0, selectedIndex));
+    return {
+      platform: c.fact.platform,
+      displayName: c.fact.displayName,
+      selected: isSelected,
+      reasonAr: c.reasonAr,
+      selectionBasis: c.basis,
+      evidenceAr: c.basis === 'verified_profit' || c.basis === 'recorded_sales' || c.basis === 'recorded_inquiries'
+        ? 'من سجلات البيع/الاستفسار المحفوظة لهذه المنصة.'
+        : 'من حالة الاتصال الموثّقة في سجل المنصات.',
+      mediaRequirementAr: c.mediaRequirementAr,
+      timing: {
+        status: timing.status,
+        basis: timing.status === 'supported' ? 'learned' : 'default_unverified',
+        window: timing.window,
+        hour,
+        plannedAtWall: slot.wall,
+        plannedAtIso: slot.iso,
+        reasonAr: timing.status === 'supported'
+          ? timing.reason
+          : `لا عيّنة توقيت كافية لهذه المنصة (${timing.sampleSize} < ${minSample}) — استُخدم موعد افتراضي غير مُتعلَّم.`,
+        sampleSize: timing.sampleSize,
+      },
+    };
+  });
+
+  // 5) الجمهور: من أسئلة الزبائن الفعلية فقط؛ لا سمات شخصية ولا تخمين.
+  const topics = (input.audienceTopics || []).filter((t) => t && typeof t.topic === 'string' && t.count > 0).slice(0, 6);
+  const audienceSampleSize = Number.isFinite(input.audienceSampleSize) ? Number(input.audienceSampleSize) : topics.reduce((n, t) => n + t.count, 0);
+  const audienceStatus = audienceSampleSize >= 3 && topics.length > 0 ? 'supported' : 'insufficient_sample';
+
+  const task = product
+    ? `عرض تسويقي لمنتج ${productView.name} من ${String(showroom.name || 'معرض الغرابي')} بسعره وشروط تقسيطه المسجّلة.`
+    : '';
+  const notes = topics.length
+    ? `أسئلة الزبائن الأكثر تكراراً: ${topics.map((t) => TOPIC_LABELS_AR[t.topic] || t.topic).join('، ')}.`
+    : '';
+
+  const nextActionsAr: string[] = [];
+  if (blockers.length) nextActionsAr.push(blockers[0].fixAr);
+  else {
+    nextActionsAr.push('اعتمد المسودات بنقرة واحدة؛ ستُجدول تلقائياً في المواعيد أعلاه.');
+    if (platformDecisions.every((p) => p.timing.basis === 'default_unverified')) {
+      nextActionsAr.push('المواعيد افتراضية غير مُتعلَّمة؛ بعد أول نشر مقاس سيتعلّم النظام النافذة الأفضل.');
+    }
+    if (!imageUrl) nextActionsAr.push('أضف رابط صورة عام للمنتج لتمكين إنستغرام/تيك توك من النشر.');
+  }
+
+  return {
+    status: blockers.length ? 'blocked' : 'ready',
+    blockers,
+    product: productView,
+    goal,
+    goalReasonAr,
+    task,
+    tone: 'احترافية ومباشرة موجهة لعملاء التقسيط',
+    notes,
+    platforms: platformDecisions,
+    selectedPlatforms: selected.map((s) => s.fact.platform),
+    audience: {
+      status: audienceStatus,
+      topics,
+      sampleSize: audienceSampleSize,
+      noteAr: audienceStatus === 'supported'
+        ? 'الجمهور موصوف بأسئلة حقيقية مسجّلة، لا بسمات شخصية.'
+        : 'لا عيّنة كافية من أسئلة الزبائن على هذا المنتج؛ لا يُدّعى جمهور مستهدف.',
+    },
+    geo: {
+      mode: 'organic_only',
+      targetable: false,
+      showroomCity: showroom.city ? String(showroom.city).trim() || null : null,
+      noteAr: 'الوصول العضوي لا يوفّر استهدافاً جغرافياً عبر واجهات المنصات الرسمية؛ يُذكر موقع المعرض فقط إن كان مسجّلاً. الاستهداف المدفوع خارج نطاق هذه الخطة.',
+    },
+    learning: {
+      usedProfitEvidence: [...quality.values()].some((q) => typeof q.grossProfit === 'number' && q.grossProfit > 0),
+      noteAr: 'ترتيب المنصات يبدأ من الربح الموثّق، ثم البيع المسجّل، ثم الاستفسارات، ثم الاتصال فقط — لا من التفاعل.',
+    },
+    nextActionsAr,
+    noteAr: 'خطة حتمية من بيانات المعرض والاتصالات الحقيقية؛ لا تنشر شيئاً بنفسها.',
+  };
+}

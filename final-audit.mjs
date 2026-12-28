@@ -6915,6 +6915,64 @@ add('watcher-advisory-not-authority',
     pkg.scripts['test:customer-journey'] === 'tsx engine/tests/customer.journey.e2e.test.ts' &&
     read('package.json').includes('npm run test:customer-journey'),
     'اختبار طرفي معزول يمنع عودة العملاء الوهميين/التكرار/إخفاء حجب نافذة Meta');
+  // ── إطلاق المنتج بنقرة واحدة: خطة بأدلة ← محتوى ← نشر مجدول ← زبون جاد ─────
+  add('product-launch-plan-wired',
+    server.includes('buildProductLaunchPlan(') &&
+    server.includes('app.get("/api/owner/products/:id/launch-plan", requireOwner') &&
+    server.includes('app.post("/api/owner/products/:id/launch", requireOwner') &&
+    read('engine/social/productLaunchPlan.ts').includes('export function buildProductLaunchPlan('),
+    'خطة الإطلاق تُبنى من منطق حقيقي واحد وتُعرض للمالك وتُنشئ مسودات، لا قرار مخترع في الواجهة');
+  add('publish-claim-facts-from-product',
+    !/analyzeBusinessClaims\(\s*content,\s*buildFactsForProduct\(null/.test(server) &&
+    (server.match(/factsForRecordedProduct\(/g) || []).length >= 4 &&
+    server.includes('function factsForRecordedProduct('),
+    'حارس الادعاءات يقرأ حقائق المنتج المسجّل على المنشور (كان يبنيها من null فيحجب كل سعر حقيقي)');
+  add('campaign-media-type-propagated',
+    /function buildCampaignFromProducts\(/.test(server) &&
+    /mediaType:\s*hasPublicImage\s*\?\s*"image"/.test(server) &&
+    read('engine/tests/product.launch.journey.test.ts').includes("p.mediaType === 'image'"),
+    'مسودات الحملة تحمل نوع الوسيط فلا تفشل المنصات التي تشترط صورة بـMEDIA_REQUIRED');
+  add('scheduled-publish-worker-wired',
+    server.includes('async function runScheduledPublishCycle(') &&
+    server.includes('post?.scheduledPublishApproved !== true') &&
+    server.includes('await publishWorkspacePostToPlatforms(post, "system", {}, "automatic")') &&
+    server.includes('GHARABI_SCHEDULED_PUBLISH') &&
+    server.includes('scheduledPublishLastError'),
+    'الموعد المجدول يُنفّذه مُشغّل عبر بوابات النشر نفسها، بموافقة صريحة لكل منشور وبسبب فشل معلن');
+  add('scheduled-publish-consent-gate',
+    server.includes('post.scheduledPublishApproved=true') &&
+    read('engine/tests/product.launch.journey.test.ts').includes("'منشور مجدول بلا وسم موافقة بقي كما هو'"),
+    'الجدولة نفسها إذن المالك، ولا ينشر المُشغّل منشوراً بلا وسم موافقة صريح');
+  add('launch-plan-draft-only-disclosed',
+    read('engine/social/productLaunchPlan.ts').includes('autoPublic?: boolean') &&
+    read('engine/social/productLaunchPlan.ts').includes('تصل الجمهور تلقائياً') &&
+    server.includes('function platformPublishesAsDraft(') &&
+    server.includes('tiktokCapabilitySupported("content_posting_draft")') &&
+    read('engine/tests/product.launch.plan.test.ts').includes('مسودة داخل التطبيق'),
+    'منصة ترفع كمسودة فقط لا تُعدّ وصولاً عضوياً ولا تُقدَّم على منصة نشر عام (الدليل من مصفوفة قدرات الموصل)');
+  add('late-approval-schedule-shift',
+    server.includes('nextFutureWallClock(') &&
+    read('engine/social/scheduleShift.ts').includes('export function nextFutureWallClock(') &&
+    read('engine/tests/product.launch.plan.test.ts').includes('nextFutureWallClock('),
+    'اعتماد متأخر ينقل الموعد لنفس الساعة المحلية في يوم لاحق (بلا انزياح 3 ساعات ولا إزاحة صامتة بعد أسبوع)');
+  add('serious-buyer-owner-handoff',
+    server.includes('assessSeriousBuyer(') &&
+    server.includes("kind: 'serious_buyer'") &&
+    read('engine/notifications/ownerAlerts.ts').includes("serious_buyer: 0") &&
+    read('engine/commercial/seriousBuyer.ts').includes('export function assessSeriousBuyer('),
+    'الزبون الجاد يُسلَّم للمالك فوراً بتنبيع بدليل ثابت (لا انتظار دفعة ولا ادعاء بيع)');
+  add('product-launch-ui-wired',
+    read('src/components/database/ShowroomDatabaseView.tsx').includes('previewProductLaunch(') &&
+    read('src/components/database/ShowroomDatabaseView.tsx').includes('launchProduct(') &&
+    read('src/services/api.ts').includes('/launch-plan') &&
+    read('src/services/api.ts').includes('/launch`'),
+    'زر «إطلاق» في قاعدة بيانات المعرض يعرض الخطة ثم ينشئ المسودات (نقرة واحدة للمالك)');
+  add('product-launch-regression-tests',
+    pkg.scripts['test:product-launch-plan'] === 'tsx engine/tests/product.launch.plan.test.ts' &&
+    pkg.scripts['test:product-launch-journey'] === 'tsx engine/tests/product.launch.journey.test.ts' &&
+    read('package.json').includes('npm run test:product-launch-plan') &&
+    read('package.json').includes('npm run test:product-launch-journey'),
+    'اختبار منطق الخطة + اختبار الرحلة الكاملة على خادم حقيقي يمنعان رجوع الحجب/الوسيط/الجدولة الميتة/غياب التسليم');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

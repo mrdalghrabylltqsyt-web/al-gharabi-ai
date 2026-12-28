@@ -122,7 +122,8 @@ check('الدورة الداخلية (six-agent) تستخدم نفس المنف�
 // ─────────────────────────────────────────────────────────────────────────────
 group('5) لا تخفيف لأي حماية قائمة');
 check('بوابة الموافقة (approved) باقية', server.includes('const approved = body?.approved === true'));
-check('حارس سلامة المحتوى باقٍ قبل الإرسال', server.includes('analyzeBusinessClaims(content, buildFactsForProduct'));
+check('حارس سلامة المحتوى باقٍ قبل الإرسال', /analyzeBusinessClaims\(\s*content,\s*factsForRecordedProduct\(/.test(server));
+check('الحقائق تُقرأ من المنتج المسجّل لا من null (كان يحجب كل سعر حقيقي)', !/analyzeBusinessClaims\(\s*content,\s*buildFactsForProduct\(null/.test(server));
 check('بوابة الاتصال الموثق باقية', server.includes('conn.status !== "connected" || conn.providerVerified !== true'));
 check('منع التكرار TikTok باقٍ (idempotencyKey)', server.includes('r.idempotencyKey === fingerprint'));
 check('YouTube يستخدم نفس الموزّع المخصص ولا مسار جانبي', server.includes('async function executeYouTubePublish'));
