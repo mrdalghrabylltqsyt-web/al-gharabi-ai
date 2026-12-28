@@ -154,6 +154,7 @@ function startStubProvider(): { base: string; setMode: (m: 'error' | 'success') 
     res.end(JSON.stringify({ id: url.pathname.split('/').filter(Boolean)[0] || 'stub', name: 'Stub Page' }));
   });
   server.listen(0, '127.0.0.1');
+  server.unref();
   return {
     get base() { return `http://127.0.0.1:${(server.address() as any)?.port}`; },
     setMode: (m) => { mode = m; },
@@ -338,13 +339,15 @@ async function run(): Promise<void> {
     check('لا تكرار لنفس البصمة', queued.length <= 1, String(queued.length));
   } finally {
     await kill(app.proc);
+    // إغلاق المزوّد الوهمي: مقبس مفتوح يُبقي حلقة Node حيّة فيتعلّق `npm test` بلا نهاية.
+    stubProvider.close();
   }
 
   console.log(`\n${failures.length ? '❌' : '✅'} رحلة الإطلاق: ${passed} فحصاً ناجحاً، ${failures.length} فاشلاً.`);
   if (failures.length) {
     for (const f of failures) console.log(`  - ${f}`);
-    process.exit(1);
   }
+  process.exit(failures.length ? 1 : 0);
 }
 
 void run();
