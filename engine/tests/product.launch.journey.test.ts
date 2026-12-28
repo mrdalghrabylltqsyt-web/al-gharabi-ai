@@ -16,7 +16,8 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createCipheriv, createHash, createHmac, randomBytes } from 'node:crypto';
+import { createServer as createHttpServer, type Server } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +38,16 @@ const PREVIEW_TOKEN = randomBytes(24).toString('hex');
 const SESSION_SECRET = 'launch-journey-secret-not-real';
 const stateDir = mkdtempSync(join(tmpdir(), 'gharabi-launch-'));
 const secretBuffer = createHash('sha256').update(`gharabi-session:${SESSION_SECRET}`).digest();
+const stubProvider = startStubProvider();
+const TOKEN_KEY = randomBytes(32).toString('hex');
+/** تشفير بيانات اعتماد المزوّد بنفس صيغة الخادم (aes-256-gcm) — بلا سرّ حقيقي. */
+function encryptCredForTest(value: unknown): Record<string, string> {
+  const key = Buffer.from(TOKEN_KEY, 'hex');
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+  return { alg: 'aes-256-gcm', iv: iv.toString('base64url'), tag: cipher.getAuthTag().toString('base64url'), data: data.toString('base64url') };
+}
 const NOW_ISO = new Date().toISOString();
 
 const ownerUser = { id: 'owner', name: 'مالك النظام', email: 'owner@example.invalid', role: 'owner', roleTitleArabic: 'مالك النظام', avatar: '', active: true, createdAt: NOW_ISO };
@@ -73,6 +84,10 @@ function seedState(): void {
     ],
     workspace: {
       showroom: { name: 'معرض الغرابي', phoneUnified: '07700000000', city: 'بغداد' },
+      // رمز صفحة وهمي مشفّر: يجعل مسار النشر يصل إلى نداء المزوّد (الوهمي) بدل الحجب.
+      providerTokens: {
+        facebook: encryptCredForTest({ pageId: 'PAGE-1', pageAccessToken: 'stub-page-token', connectedAt: NOW_ISO }),
+      },
       products: [product],
       posts: [
         {
@@ -110,6 +125,43 @@ function seedState(): void {
   }), 'utf8');
 }
 
+/**
+ * مزوّد Facebook وهمي محلي (لا شبكة خارجية): يحاكي Graph API بنفس شكل الردود.
+ * الافتراضي فشل اعتماد (رمز غير صالح) — وهو الفشل الأمين في بيئة بلا رموز.
+ * `mode='success'` يجيب بمعرّف منشور حقيقي الشكل (`<page>_<n>`) لإثبات مسار
+ * النجاح المتوقَّع بمعرّف مزوّد، لا ادعاء وصول حقيقي.
+ */
+function startStubProvider(): { base: string; setMode: (m: 'error' | 'success') => void; calls: string[]; close: () => void } {
+  let mode: 'error' | 'success' = 'error';
+  let seq = 0;
+  const calls: string[] = [];
+  const server: Server = createHttpServer((req, res) => {
+    const url = new URL(req.url || '/', 'http://127.0.0.1');
+    calls.push(`${req.method} ${url.pathname}`);
+    res.setHeader('Content-Type', 'application/json');
+    if (mode === 'error') {
+      res.statusCode = 400;
+      res.end(JSON.stringify({ error: { message: 'Invalid OAuth access token.', type: 'OAuthException', code: 190 } }));
+      return;
+    }
+    if (req.method === 'POST' && /\/(feed|photos|videos)$/.test(url.pathname)) {
+      seq += 1;
+      res.statusCode = 200;
+      res.end(JSON.stringify({ id: `stub_${Date.now()}_${seq}` }));
+      return;
+    }
+    res.statusCode = 200;
+    res.end(JSON.stringify({ id: url.pathname.split('/').filter(Boolean)[0] || 'stub', name: 'Stub Page' }));
+  });
+  server.listen(0, '127.0.0.1');
+  return {
+    get base() { return `http://127.0.0.1:${(server.address() as any)?.port}`; },
+    setMode: (m) => { mode = m; },
+    calls,
+    close: () => { try { server.close(); } catch { /* مغلق */ } },
+  };
+}
+
 function startApp(port: number): { proc: ChildProcess; log: () => string } {
   let log = '';
   const env: Record<string, string> = {
@@ -118,6 +170,9 @@ function startApp(port: number): { proc: ChildProcess; log: () => string } {
     GHARABI_PREVIEW_TOKEN: PREVIEW_TOKEN, SESSION_SECRET,
     // تسريع دورة النشر المجدول للاختبار فقط (الافتراضي 60 ثانية).
     GHARABI_SCHEDULED_PUBLISH_INTERVAL_MS: '3000',
+    // Graph API وهمي محلي: نفس شكل الردود بلا شبكة خارجية وبلا رموز حقيقية.
+    FACEBOOK_GRAPH_API_BASE: stubProvider.base,
+    PLATFORM_TOKEN_ENCRYPTION_KEY: TOKEN_KEY,
   };
   delete env.GEMINI_API_KEY; delete env.DATABASE_URL; delete env.RESEND_API_KEY;
   const proc = spawn(process.execPath, [tsxCli, serverEntry], { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
@@ -219,30 +274,34 @@ async function run(): Promise<void> {
     check('وسم الموافقة على النشر صريح', scheduledPosts.every((p: any) => p.scheduledPublishApproved === true));
     check('الموعد المجدول = الموعد المخطط', scheduledPosts.every((p: any) => p.scheduledFor === p.plannedPublishAt));
 
-    group('5) المُشغّل ينشر في الموعد عبر بوابات النشر نفسها');
+    group('5) المُشغّل ينشر في الموعد عبر بوابات النشر نفسها ⇒ معرّف مزوّد');
+    // المزوّد الوهمي المحلي يجيب بمعرّف منشور (شكل Graph API) — إثبات مسار النجاح
+    // بلا شبكة خارجية وبلا رمز حقيقي: لا ادعاء وصول عضوي.
+    stubProvider.setMode('success');
     const fbPost = scheduledPosts.find((p: any) => (p.targetPlatforms || []).includes('facebook'));
     check('يوجد منشور فيسبوك مجدول', Boolean(fbPost));
     const reschedule = await ownerApi(`/api/workspace/content/${fbPost.id}/schedule`, { method: 'POST', body: { scheduledFor: wallClockAfter(1) } });
     check('إعادة الجدولة مقبولة لمنشور مجدول', reschedule.status === 200 && reschedule.body.post?.status === 'scheduled', JSON.stringify(reschedule.body).slice(0, 200));
 
-    const deadline = Date.now() + 150_000;
     let attempted: any = null;
+    const deadline = Date.now() + 150_000;
     while (Date.now() < deadline) {
       const rows = (await ownerApi('/api/workspace/content')).body.posts || [];
       const row = rows.find((p: any) => p.id === fbPost.id);
-      if (row && row.scheduledPublishLastAttemptAt) { attempted = row; break; }
+      if (row?.scheduledPublishLastAttemptAt && row?.status === 'published') { attempted = row; break; }
       await sleep(3000);
     }
-    check('المُشغّل حاول النشر فعلاً في الموعد', Boolean(attempted), 'لم تظهر محاولة نشر خلال 150 ثانية');
+    check('المُشغّل نشر فعلاً في الموعد', Boolean(attempted), 'لم يظهر نشر خلال 150 ثانية');
     if (attempted) {
+      const providerId = String(attempted.platformPublishResults?.facebook?.providerPostId || '');
       check('نتيجة المزود مسجّلة على المنشور', Boolean(attempted.platformPublishResults?.facebook), JSON.stringify(attempted.platformPublishResults));
-      const code = String(attempted.scheduledPublishLastError || attempted.platformPublishResults?.facebook?.code || '');
-      check('لم يُحجب حارس الادعاءات على سعر مسجّل', code !== 'CONTENT_SAFETY_BLOCKED', code);
-      check('لم تفشل المنصة بسبب وسيط مفقود', code !== 'MEDIA_REQUIRED', code);
-      check('الفشل فشل مزوّد/اعتماد معلن (بيئة بلا رموز حقيقية)', /CONNECTOR|AUTH|TOKEN|PERMISSION|PAGE|PROVIDER|NOT_READY|UNAVAILABLE/i.test(code) || attempted.status === 'published', code);
-      check('المنشور لم يُعلن منشوراً بلا معرّف مزوّد', attempted.status !== 'published' || Boolean(attempted.platformPublishResults?.facebook?.providerPostId));
-      check('الفشل الكامل يعيد المنشور «معتمد» بلا نشر وهمي', attempted.status === 'approved' || attempted.status === 'published');
+      check('لم يُحجب حارس الادعاءات على سعر مسجّل', String(attempted.scheduledPublishLastError || '') !== 'CONTENT_SAFETY_BLOCKED', String(attempted.scheduledPublishLastError || ''));
+      check('لم تفشل المنصة بسبب وسيط مفقود', String(attempted.scheduledPublishLastError || '') !== 'MEDIA_REQUIRED');
+      check('المنشور «منشور» بمعرّف مزوّد فعلي (لا ادعاء بلا معرّف)', attempted.status === 'published' && /^stub_/.test(providerId), `${attempted.status} / ${providerId}`);
+      check('وقت النشر المجدول مسجّل', typeof attempted.scheduledPublishedAt === 'string' && attempted.scheduledPublishedAt.length > 0);
+      check('طلبات المزوّد الفعلية وقعت (نشر لا محاكاة محلية)', stubProvider.calls.some((c) => /^POST /.test(c)), JSON.stringify(stubProvider.calls.slice(-4)));
     }
+    stubProvider.setMode('error');
 
     group('6) لا نشر بلا موافقة صريحة ولا بلا اتصال');
     const allPosts = (await ownerApi('/api/workspace/content')).body.posts || [];
