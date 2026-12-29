@@ -49,7 +49,7 @@
 `organic_only` غير قابل للاستهداف (لا اختراع جمهور). المسارات: `GET /api/owner/products/:id/launch-plan`
 و`POST /api/owner/products/:id/launch` (للمالك، مسودات `review` بلا نشر). الواجهة: زر «إطلاق» في
 قاعدة بيانات المعرض يعرض الخطة ثم ينشئ المسودات؛ الاعتماد الجماعي يجدولها على مواعيدها. **منع التكرار:** إطلاق ثانٍ لنفس المنتج يُرد 409 `LAUNCH_ALREADY_OPEN` ما دام له منشور `draft|review|approved|scheduled` (إلا `force:true`)، واستثناء منشور واحد داخل دورة النشر المجدول يُسجَّل ويُنبَّه ولا يوقف بقية الدورة ولا يمنع الحفظ.
-الاختبارات: `test:product-launch-plan` (86) و`test:product-launch-journey` (60 على خادم حقيقي:
+الاختبارات: `test:product-launch-plan` (86) و`test:product-launch-journey` (62 على خادم حقيقي:
 خطة/مسودات/اعتماد/جدولة/محاولة نشر بفشل مزوّد لا حجب/منع النشر بلا وسم أو بلا اتصال/lead/تنبيه/منصة تُربط لاحقاً) و8 فحوص
 `product-launch-*`/`publish-claim-facts-from-product`/`campaign-media-type-propagated`/
 `scheduled-publish-*`/`serious-buyer-owner-handoff` في final-audit.

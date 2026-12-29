@@ -375,6 +375,10 @@ async function run(): Promise<void> {
     check('خمس منصات نشر عام + تيك توك كمسودة فقط', planAfter.platformSummary.readyPublic === 5 && planAfter.platformSummary.readyDraftOnly === 1, JSON.stringify(planAfter.platformSummary));
     check('يوتيوب غير المربوط يبقى مرئياً بحالته', planAfter.platforms.find((p: any) => p.platform === 'youtube')?.readiness === 'not_connected');
     check('كل منصات السجل العشر مرئية بعد الربط', planAfter.platforms.length === 10, String(planAfter.platforms.length));
+    const launchAfter = await apiAfter('/api/owner/products/p1/launch', { method: 'POST', body: { force: true } });
+    const tasksAfter = launchAfter.body.campaign?.tasks || [];
+    check('إنشاء المسودات يقبل القائمة الكاملة (6 مسودات)', launchAfter.status === 201 && tasksAfter.length === 6, `${launchAfter.status} / ${tasksAfter.length}`);
+    check('مسودة «مراجعة» لكل منصة مختارة بلا تخطٍّ', tasksAfter.every((t: any) => t.status === 'review') && new Set(tasksAfter.map((t: any) => t.platform)).size === 6, JSON.stringify(tasksAfter.map((t: any) => t.platform)));
   } finally {
     await kill(app.proc);
     // إغلاق المزوّد الوهمي: مقبس مفتوح يُبقي حلقة Node حيّة فيتعلّق `npm test` بلا نهاية.
