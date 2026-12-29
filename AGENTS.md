@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2086 فحصاً.
+**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2090 فحصاً.
 
 **إطلاق المنتج بنقرة واحدة: خطة بأدلة ← محتوى ← اعتماد ← نشر مجدول ← زبون جاد ← المالك (2026-12-28):**
 أربعة انقطاعات مُثبتة في مسار «اختر منتجاً ← انشر ← بِع» أُصلحت بلا بناء نظام جديد:
@@ -49,10 +49,27 @@
 `organic_only` غير قابل للاستهداف (لا اختراع جمهور). المسارات: `GET /api/owner/products/:id/launch-plan`
 و`POST /api/owner/products/:id/launch` (للمالك، مسودات `review` بلا نشر). الواجهة: زر «إطلاق» في
 قاعدة بيانات المعرض يعرض الخطة ثم ينشئ المسودات؛ الاعتماد الجماعي يجدولها على مواعيدها. **منع التكرار:** إطلاق ثانٍ لنفس المنتج يُرد 409 `LAUNCH_ALREADY_OPEN` ما دام له منشور `draft|review|approved|scheduled` (إلا `force:true`)، واستثناء منشور واحد داخل دورة النشر المجدول يُسجَّل ويُنبَّه ولا يوقف بقية الدورة ولا يمنع الحفظ.
-الاختبارات: `test:product-launch-plan` (37) و`test:product-launch-journey` (46 على خادم حقيقي:
-خطة/مسودات/اعتماد/جدولة/محاولة نشر بفشل مزوّد لا حجب/منع النشر بلا وسم أو بلا اتصال/lead/تنبيه) و8 فحوص
+الاختبارات: `test:product-launch-plan` (86) و`test:product-launch-journey` (62 على خادم حقيقي:
+خطة/مسودات/اعتماد/جدولة/محاولة نشر بفشل مزوّد لا حجب/منع النشر بلا وسم أو بلا اتصال/lead/تنبيه/منصة تُربط لاحقاً) و8 فحوص
 `product-launch-*`/`publish-claim-facts-from-product`/`campaign-media-type-propagated`/
 `scheduled-publish-*`/`serious-buyer-owner-handoff` في final-audit.
+
+**إطلاق بنقرة واحدة بلا سقف منصات — كل منصة متصلة تظهر بحالتها (2026-12-29، Issue #237):**
+شاشة المالك كانت تعرض منصتين فقط من خمس متصلة، وسببها عطلان مستقلان في المصدر: (أ) `const maxPlatforms =
+Math.max(1, Math.min(5, input.maxPlatforms ?? 3))` في `engine/social/productLaunchPlan.ts` مع `maxPlatforms: 3`
+في `server.ts` — سقف افتراضي 3 وحد أقصى 5 يقتطعان الاختيار بصمت؛ (ب) النافذة كانت تعرض `filter(p => p.selected)`
+فقط وتدفن البقية في سطر صغير. الآن **لا سقف إطلاقاً** (`selected` = كل الجاهز بلا `slice`)، وحُذف `maxPlatforms`
+من عقد الخطة ومن الخادم، وكل منصة في السجل (10) تُعرض في النافذة بحالة واحدة من ست:
+`ready_public|ready_draft_only|missing_media|permission_needed|publish_unsupported|not_connected` مع السبب
+و`setupActionAr` والموعد إن كانت مختارة، ويعلن `platformSummary` (إجمالي/متصلة/مختارة/كل حالة). حقائق المنصات
+مشتقة من `SUPPORTED_PLATFORMS` (سجل الموصلات) فلا اسم ولا عدد ثابت ⇒ أي منصة سادسة/سابعة تُربط لاحقاً تظهر
+وتُختار تلقائياً. **البوابات لم تُمسّ:** لا اختيار بلا `connected && providerVerified`، ولا لقدرة نشر غير معلنة،
+ولا لوسيط ناقص، والمنصة التي ترفع «مسودة فقط» (`autoPublic=false`) تُرتَّب بعد النشر العام وتُعلن أنها ليست وصولاً
+عضوياً، والاعتماد/حارس الادعاءات/idempotency كما هي. الإزاحة بين المنصات تتقلّص مع زيادة العدد
+(`PLATFORM_STAGGER_MINUTES` سقفاً) فلا تتجاوز المواعيد منتصف الليل ولا تتزامن. الاختبارات: إضافتان في
+`test:product-launch-plan` (2/5/6/8 منصة + الحالات الست + منصة سادسة تُضاف) ورحلة تُثبت كل المنصات العشر مرئية
+وإعادة إقلاع باتصالات جديدة ⇒ ست منصات مختارة، و4 فحوص `launch-plan-no-platform-cap`/
+`launch-plan-all-platforms-visible`/`launch-platform-facts-from-registry`/`launch-selection-gates-preserved`.
 
 **حقيقة حالة المنصة — سبعة معانٍ منفصلة ومصدر واحد (2026-12-27، `engine/social/platformStatusTruth.ts`):**
 كانت الشاشات تخلط جاهزية الكود بالإعداد بالتفويض بالاتصال بالقراءة بالنشر بالاستقبال، فتُعلن منصة «متصلة»
@@ -495,7 +512,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2086 فحصاً)
+npm run final-audit    # node final-audit.mjs (2090 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

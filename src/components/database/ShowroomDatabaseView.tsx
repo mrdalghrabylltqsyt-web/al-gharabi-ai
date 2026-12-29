@@ -18,7 +18,7 @@ import {
   Clock,
   Search,
 } from 'lucide-react';
-import { ShowroomProduct, ProductLaunchPlan } from '../../types';
+import { ShowroomProduct, ProductLaunchPlan, ProductLaunchPlanPlatform } from '../../types';
 import { apiService } from '../../services/api';
 import { realProductPhrases, modelLabel } from '../../utils/productPhrases';
 import {
@@ -26,6 +26,42 @@ import {
   INSTALLMENT_MONTHS_DEFAULT,
   INSTALLMENT_MARKUP_PERCENT_DEFAULT,
 } from '../../utils/installmentPrice';
+
+/**
+ * حالة كل منصة كما يعيدها الخادم — لون واحد لكل حالة، فلا تُخلط «متصلة» بـ«جاهزة للنشر».
+ */
+const LAUNCH_STATUS_STYLES: Record<ProductLaunchPlanPlatform['readiness'], string> = {
+  ready_public: 'bg-emerald-950/50 border-emerald-500/40 text-emerald-200',
+  ready_draft_only: 'bg-sky-950/50 border-sky-500/40 text-sky-200',
+  missing_media: 'bg-amber-950/50 border-amber-500/40 text-amber-200',
+  permission_needed: 'bg-amber-950/50 border-amber-500/40 text-amber-200',
+  publish_unsupported: 'bg-slate-800/60 border-slate-700 text-slate-300',
+  not_connected: 'bg-slate-950 border-slate-800 text-slate-400',
+};
+
+/** بطاقة منصة واحدة: الحالة + السبب + الموعد إن كانت مختارة، والإجراء إن لم تكن. */
+const LaunchPlatformCard: React.FC<{ platform: ProductLaunchPlanPlatform }> = ({ platform }) => (
+  <div
+    className={`p-2 rounded-lg border ${LAUNCH_STATUS_STYLES[platform.readiness] || LAUNCH_STATUS_STYLES.not_connected}`}
+    data-platform={platform.platform}
+    data-readiness={platform.readiness}
+  >
+    <div className="flex items-center justify-between gap-2">
+      <span className="font-bold">{platform.displayName}</span>
+      <span className="text-[10px] opacity-90">{platform.statusLabelAr}</span>
+    </div>
+    {platform.selected && (
+      <div className="flex items-center justify-between mt-1 text-[10px] opacity-80">
+        <span>{platform.readiness === 'ready_public' ? 'نشر عام تلقائي' : 'رفع كمسودة فقط — ليست وصولاً عضوياً'}</span>
+        <span>{platform.timing.plannedAtWall.replace('T', ' ')}</span>
+      </div>
+    )}
+    <p className="text-[11px] text-slate-300 mt-0.5">{platform.reasonAr}</p>
+    {platform.selected
+      ? <p className="text-[10px] text-slate-400 mt-0.5">{platform.timing.basis === 'learned' ? 'توقيت متعلَّم من أداء حقيقي' : 'توقيت افتراضي غير مُتعلَّم'} · {platform.timing.reasonAr}</p>
+      : <p className="text-[10px] text-slate-400 mt-0.5">الإجراء: {platform.setupActionAr}</p>}
+  </div>
+);
 
 export const ShowroomDatabaseView: React.FC = () => {
   const {
@@ -712,22 +748,31 @@ export const ShowroomDatabaseView: React.FC = () => {
                 </div>
 
                 <div>
-                  <p className="font-bold text-white mb-1">المنصات والتوقيت</p>
+                  <div className="flex items-center justify-between mb-1">
+                    <p className="font-bold text-white">المنصات والتوقيت</p>
+                    <p className="text-[10px] text-slate-300">
+                      {launchPlan.platformSummary.connected} متصلة من {launchPlan.platformSummary.total} · <span className="text-emerald-300 font-bold">{launchPlan.platformSummary.selected} مختارة للنشر</span>
+                    </p>
+                  </div>
                   <div className="space-y-1">
                     {launchPlan.platforms.filter((p) => p.selected).map((p) => (
-                      <div key={p.platform} className="p-2 rounded-lg bg-slate-950 border border-slate-800">
-                        <div className="flex items-center justify-between">
-                          <span className="font-bold text-emerald-300">{p.displayName}</span>
-                          <span className="text-slate-400">{p.timing.plannedAtWall.replace('T', ' ')}</span>
-                        </div>
-                        <p className="text-[11px] text-slate-400 mt-0.5">{p.reasonAr}</p>
-                        <p className="text-[10px] text-slate-500 mt-0.5">{p.timing.basis === 'learned' ? 'توقيت متعلَّم من أداء حقيقي' : 'توقيت افتراضي غير مُتعلَّم'} · {p.timing.reasonAr}</p>
-                      </div>
+                      <LaunchPlatformCard key={p.platform} platform={p} />
                     ))}
-                    {launchPlan.platforms.filter((p) => !p.selected).length > 0 && (
-                      <p className="text-[10px] text-slate-500">
-                        مستبعدة: {launchPlan.platforms.filter((p) => !p.selected).map((p) => `${p.displayName} (${p.reasonAr})`).join(' · ')}
-                      </p>
+                    {launchPlan.platforms.filter((p) => !p.selected && p.connected).length > 0 && (
+                      <>
+                        <p className="text-[10px] text-amber-300 font-bold pt-2">متصلة لكن غير جاهزة للنشر — لم تُختر، وسبب كل منصة معلن:</p>
+                        {launchPlan.platforms.filter((p) => !p.selected && p.connected).map((p) => (
+                          <LaunchPlatformCard key={p.platform} platform={p} />
+                        ))}
+                      </>
+                    )}
+                    {launchPlan.platforms.filter((p) => !p.selected && !p.connected).length > 0 && (
+                      <>
+                        <p className="text-[10px] text-slate-400 font-bold pt-2">غير مربوطة — تظهر هنا تلقائياً فور ربطها (بلا تعديل إعدادات):</p>
+                        {launchPlan.platforms.filter((p) => !p.selected && !p.connected).map((p) => (
+                          <LaunchPlatformCard key={p.platform} platform={p} />
+                        ))}
+                      </>
                     )}
                   </div>
                 </div>
@@ -769,7 +814,7 @@ export const ShowroomDatabaseView: React.FC = () => {
                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center gap-2 cursor-pointer"
               >
                 {launchBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
-                أنشئ المسودات للمراجعة
+                أنشئ المسودات للمراجعة ({launchPlan?.selectedPlatforms.length || 0})
               </button>
             </div>
           </div>

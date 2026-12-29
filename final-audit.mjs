@@ -7008,6 +7008,32 @@ add('watcher-advisory-not-authority',
     read('package.json').includes('npm run test:product-launch-plan') &&
     read('package.json').includes('npm run test:product-launch-journey'),
     'اختبار منطق الخطة + اختبار الرحلة الكاملة على خادم حقيقي يمنعان رجوع الحجب/الوسيط/الجدولة الميتة/غياب التسليم');
+  // #237: لا سقف 3/5، وكل منصة تُعرض بحالتها، وأي منصة تُربط لاحقاً تظهر بلا تعديل كود.
+  add('launch-plan-no-platform-cap',
+    !/maxPlatforms/.test(server) &&
+    !/maxPlatforms/.test(read('engine/social/productLaunchPlan.ts')) &&
+    !/slice\(0,\s*maxPlatforms\)/.test(read('engine/social/productLaunchPlan.ts')) &&
+    read('engine/social/productLaunchPlan.ts').includes('const selected = candidates'),
+    'اختيار المنصات بلا سقف عددي (لا افتراضي 3 ولا حد 5): كل منصة جاهزة تُختار، والخادم لا يمرّر حداً ثابتاً');
+  add('launch-plan-all-platforms-visible',
+    ['ready_public', 'ready_draft_only', 'missing_media', 'permission_needed', 'publish_unsupported', 'not_connected']
+      .every((code) => read('engine/social/productLaunchPlan.ts').includes(`'${code}'`)) &&
+    read('engine/social/productLaunchPlan.ts').includes('LAUNCH_PLATFORM_READINESS_LABELS') &&
+    read('src/components/database/ShowroomDatabaseView.tsx').includes('LaunchPlatformCard') &&
+    read('src/components/database/ShowroomDatabaseView.tsx').includes('platformSummary.connected') &&
+    read('src/components/database/ShowroomDatabaseView.tsx').includes('غير مربوطة'),
+    'كل منصة تُعرض في نافذة الإطلاق بحالة واحدة من ست حالات (جاهزة/مسودة فقط/وسائط/صلاحيات/نشر غير مدعوم/غير مربوطة)');
+  add('launch-platform-facts-from-registry',
+    /function launchPlatformFacts\(\): LaunchPlatformFact\[\] \{\s*return SUPPORTED_PLATFORMS\.map/.test(server) &&
+    read('engine/tests/product.launch.plan.test.ts').includes('ربط منصة سادسة') &&
+    read('engine/tests/product.launch.journey.test.ts').includes('منصات تُربط لاحقاً تظهر تلقائياً'),
+    'حقائق المنصات مشتقة من سجل الموصلات بلا أسماء/أعداد ثابتة، واختبار حقيقي يثبت ظهور المنصة السادسة بعد ربطها');
+  add('launch-selection-gates-preserved',
+    read('engine/social/productLaunchPlan.ts').includes('const readiness: LaunchPlatformReadiness = !p.supportsPublish') &&
+    read('engine/social/productLaunchPlan.ts').includes("const publishable = readiness === 'ready_public' || readiness === 'ready_draft_only'") &&
+    read('engine/tests/product.launch.plan.test.ts').includes('لا منصة غير موثّقة مختارة') &&
+    read('engine/tests/product.launch.plan.test.ts').includes('[[2, 2], [5, 5], [6, 6], [8, 8]]'),
+    'إزالة السقف لا تتجاوز بوابات الجاهزية: غير الموثّقة وغير القادرة على النشر لا تُختار، والاختبار يثبت 2/5/6/8 منصة');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);

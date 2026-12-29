@@ -10,6 +10,9 @@
  *  - منتج غير مسجّل/غير متوفر/بلا سعر مقتبس ⇒ **محجوب** بسببه وإجراء إصلاحه.
  *  - المنصة تدخل الخطة فقط إن كانت متصلة وموثّقة من المزوّد وقادرة على النشر
  *    ووسائطها متوفرة (صورة عامة مسجّلة للمنتج). لا ادعاء جاهزية.
+ *  - **لا سقف عددي للمنصات**: كل منصة جاهزة تُختار تلقائياً، وكل منصة في السجل
+ *    تظهر بحالتها الدقيقة (جاهزة/مسودة فقط/وسائط ناقصة/صلاحيات/نشر غير مدعوم/غير
+ *    مربوطة) — فمنصة سادسة أو سابعة مرتبطة لاحقاً تظهر بلا تعديل كود.
  *  - الاستهداف الجغرافي العضوي غير متاح عبر الواجهات الرسمية ⇒ يُعلن ذلك بصراحة،
  *    ولا يُخترع «جمهور مستهدف» أو منطقة.
  *  - التوقيت لا يُدّعى «أفضل» بلا عيّنة كافية؛ البديل الافتراضي موسوم
@@ -26,6 +29,27 @@ export type LaunchGoal = 'offer' | 'product_intro' | 'installment_terms' | 'trus
 export type LaunchStatus = 'ready' | 'blocked';
 export type PlatformSelectionBasis = 'verified_profit' | 'recorded_sales' | 'recorded_inquiries' | 'connected_only';
 export type TimingBasis = 'learned' | 'default_unverified';
+
+/**
+ * حالة المنصة الواحدة كما تُعرض للمالك — ست حالات منفصلة لا تُخلط:
+ * الاتصال ≠ إثبات المزوّد ≠ قدرة النشر ≠ توفر الوسيط ≠ إمكانية الوصول العام.
+ */
+export type LaunchPlatformReadiness =
+  | 'ready_public'        // متصلة + موثّقة + تنشر + وسائط متوفرة + تصل الجمهور تلقائياً
+  | 'ready_draft_only'    // الشروط نفسها لكن الرفع مسودة داخل التطبيق (ليست وصولاً عضوياً)
+  | 'missing_media'       // متصلة وموثّقة وتنشر، لكن الصورة/الفيديو المطلوب غير متوفر
+  | 'permission_needed'   // متصلة لكن المزوّد لم يثبتها (صلاحيات/مراجعة ناقصة)
+  | 'publish_unsupported' // سجل الموصل لا يعلن قدرة نشر — لا وعد بقدرة غير موجودة
+  | 'not_connected';      // الحساب غير مربوط
+
+export const LAUNCH_PLATFORM_READINESS_LABELS: Record<LaunchPlatformReadiness, string> = {
+  ready_public: 'جاهزة للنشر العام تلقائياً',
+  ready_draft_only: 'رفع كمسودة فقط — ليست وصولاً عضوياً',
+  missing_media: 'وسيط مطلوب غير متوفر',
+  permission_needed: 'متصلة — يلزم إثبات صلاحيات المزوّد',
+  publish_unsupported: 'النشر غير مدعوم على هذه المنصة',
+  not_connected: 'غير مربوطة',
+};
 
 export interface LaunchPlatformFact {
   platform: string;
@@ -70,7 +94,6 @@ export interface ProductLaunchPlanInput {
   audienceTopics?: LaunchAudienceTopic[];
   audienceSampleSize?: number;
   nowMs: number;
-  maxPlatforms?: number;
   minTimingSample?: number;
 }
 
@@ -84,6 +107,15 @@ export interface LaunchPlatformDecision {
   platform: string;
   displayName: string;
   selected: boolean;
+  /** حالة المنصة الصريحة — تُعرض للمالك لكل منصة في السجل، لا للمختارة فقط. */
+  readiness: LaunchPlatformReadiness;
+  statusLabelAr: string;
+  connected: boolean;
+  providerVerified: boolean;
+  supportsPublish: boolean;
+  autoPublic: boolean;
+  /** إجراء الربط/الإعداد الدقيق حين لا تكون المنصة جاهزة (بلا سرّ). */
+  setupActionAr: string;
   reasonAr: string;
   selectionBasis: PlatformSelectionBasis | null;
   evidenceAr: string;
@@ -123,6 +155,18 @@ export interface ProductLaunchPlan {
   notes: string;
   platforms: LaunchPlatformDecision[];
   selectedPlatforms: string[];
+  /** عدّاد صريح لكل حالة منصة — لا رقمان مختلفان لنفس الاسم. */
+  platformSummary: {
+    total: number;
+    connected: number;
+    selected: number;
+    readyPublic: number;
+    readyDraftOnly: number;
+    missingMedia: number;
+    permissionNeeded: number;
+    publishUnsupported: number;
+    notConnected: number;
+  };
   audience: {
     status: 'supported' | 'insufficient_sample';
     topics: LaunchAudienceTopic[];
@@ -157,8 +201,10 @@ const TOPIC_LABELS_AR: Record<string, string> = {
 
 /** ساعة النشر الافتراضية حين لا يوجد دليل توقيت: نافذة المساء (19:00 بغداد). */
 export const DEFAULT_PUBLISH_HOUR = 19;
-/** فارق التوزيع بين منصتين في اليوم نفسه لمنع النشر المتزامن (دقائق). */
+/** فارق التوزيع الأقصى بين منصتين في اليوم نفسه لمنع النشر المتزامن (دقائق). */
 export const PLATFORM_STAGGER_MINUTES = 45;
+/** نهاية اليوم المحلي (23:59) — لا تتجاوزها المواعيد المولّدة مهما زادت المنصات. */
+const DAY_END_MINUTES = 23 * 60 + 59;
 /** أقل مهلة بين لحظة القرار والموعد المجدول. */
 export const MIN_LEAD_TIME_MS = 60 * 60_000;
 
@@ -168,8 +214,8 @@ const isPublicImageUrl = (value: unknown): boolean => /^https?:\/\/\S+$/i.test(S
  * يحسب موعد النشر: اليوم نفسه في الساعة المختارة (بغداد)، مع إزاحة لكل منصة،
  * ثم يؤجّل يوماً بعد يوم حتى يبقى الموعد في المستقبل بمهلة كافية.
  */
-function plannedSlot(nowMs: number, hour: number, index: number): { wall: string; iso: string } {
-  const minutes = hour * 60 + index * PLATFORM_STAGGER_MINUTES;
+function plannedSlot(nowMs: number, hour: number, index: number, staggerMinutes: number): { wall: string; iso: string } {
+  const minutes = hour * 60 + index * staggerMinutes;
   const baseHour = Math.floor(minutes / 60) % 24;
   const baseMinute = minutes % 60;
   const local = new Date(nowMs + 180 * 60_000);
@@ -192,7 +238,6 @@ function plannedSlot(nowMs: number, hour: number, index: number): { wall: string
 /** يبني خطة إطلاق منتج واحدة من حقائق مُمرَّرة فقط. */
 export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLaunchPlan {
   const nowMs = Number.isFinite(input.nowMs) ? Number(input.nowMs) : Date.now();
-  const maxPlatforms = Math.max(1, Math.min(5, input.maxPlatforms ?? 3));
   const product = input.product || null;
   const showroom = input.showroom || {};
   const blockers: LaunchBlocker[] = [];
@@ -240,7 +285,8 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
       ? 'سعر الكاش مسجّل فقط ⇒ تعريف بالمنتج وسعر الكاش بلا ادعاء قسط غير محفوظ.'
       : 'لا سعر مقتبس ⇒ لا يُنشأ محتوى تجاري (محجوب).');
 
-  // 3) المنصات: قابلة للنشر فعلاً + وسائطها متوفرة.
+  // 3) المنصات: كل منصة في السجل تُصنَّف بحالة واحدة صريحة، والمختارة هي كل
+  // الجاهزة فعلاً — بلا سقف عددي ولا أسماء ثابتة (منصة جديدة مرتبطة تظهر تلقائياً).
   const quality = new Map((input.platformQuality || []).map((q) => [q.platform, q]));
   const candidates = input.platforms.map((p, order) => {
     const q = quality.get(p.platform);
@@ -250,41 +296,53 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
       : (q && q.sales > 0 ? 'recorded_sales' : (q && q.inquiries > 0 ? 'recorded_inquiries' : 'connected_only'));
     const score = verifiedProfit !== null ? 3 : basis === 'recorded_sales' ? 2 : basis === 'recorded_inquiries' ? 1 : 0;
     const mediaOk = p.requiresVideo ? false : (p.requiresMedia ? Boolean(imageUrl) : true);
-    const publishable = p.connected && p.providerVerified && p.supportsPublish && mediaOk;
+    const autoPublic = p.autoPublic !== false;
+    const readiness: LaunchPlatformReadiness = !p.supportsPublish
+      ? 'publish_unsupported'
+      : !p.connected
+        ? 'not_connected'
+        : !p.providerVerified
+          ? 'permission_needed'
+          : !mediaOk
+            ? 'missing_media'
+            : (autoPublic ? 'ready_public' : 'ready_draft_only');
+    const publishable = readiness === 'ready_public' || readiness === 'ready_draft_only';
     const mediaRequirementAr = p.requiresVideo
       ? 'تحتاج فيديو فعلياً — صورة المنتج لا تكفي.'
       : p.requiresMedia
         ? (imageUrl ? 'تقبل صورة برابط عام (صورة المنتج المسجّلة).' : 'تحتاج رابط صورة عام؛ المنتج بلا صورة مسجّلة.')
         : 'تقبل نصاً مجرّداً.';
-    const reasonAr = publishable
-      ? (basis === 'verified_profit'
-        ? `أعلى ربح موثّق على هذه المنصة (${verifiedProfit!.toLocaleString('en-US')} د.ع) — تُقدَّم على غيرها.`
-        : basis === 'recorded_sales'
-          ? `بيعات مسجّلة سابقة على هذه المنصة (${q!.sales}) — دليل تشغيل لا ضمان نتيجة.`
-          : basis === 'recorded_inquiries'
-            ? `استفسارات زبائن مسجّلة على هذه المنصة (${q!.inquiries}).`
-            : 'منصة متصلة وموثّقة من المزوّد وقادرة على النشر — لا دليل أداء سابق بعد.')
-      : (!p.connected ? 'الحساب غير مربوط.'
-        : !p.providerVerified ? 'الاتصال قائم لكن المزوّد لم يثبته.'
-          : !p.supportsPublish ? 'المنصة لا تعلن قدرة نشر في هذا النظام.'
-            : `وسائط غير متوفرة: ${mediaRequirementAr}`);
-    const autoPublic = p.autoPublic !== false;
-    const reasonWithModeAr = autoPublic
-      ? reasonAr
-      : `${reasonAr} — تُرفع كمسودة داخل تطبيق المنصة ولا تصل الجمهور تلقائياً؛ أكملها يدوياً.`;
-    return { fact: p, order, score, autoPublic, basis, publishable, reasonAr: reasonWithModeAr, mediaRequirementAr };
+    const readinessReasonAr = readiness === 'publish_unsupported'
+      ? 'سجل الموصل لا يعلن قدرة نشر على هذه المنصة — لا تُنشأ لها مسودة ولا يُوعَد بوصول.'
+      : readiness === 'not_connected'
+        ? 'الحساب غير مربوط — لا تُنشأ مسودة لمنصة غير متصلة.'
+        : readiness === 'permission_needed'
+          ? 'الاتصال قائم لكن المزوّد لم يثبته (صلاحيات/مراجعة ناقصة) — لا نشر بلا إثبات.'
+          : readiness === 'missing_media'
+            ? `وسائط غير متوفرة: ${mediaRequirementAr}`
+            : (basis === 'verified_profit'
+              ? `أعلى ربح موثّق على هذه المنصة (${verifiedProfit!.toLocaleString('en-US')} د.ع) — تُقدَّم على غيرها.`
+              : basis === 'recorded_sales'
+                ? `بيعات مسجّلة سابقة على هذه المنصة (${q!.sales}) — دليل تشغيل لا ضمان نتيجة.`
+                : basis === 'recorded_inquiries'
+                  ? `استفسارات زبائن مسجّلة على هذه المنصة (${q!.inquiries}).`
+                  : 'منصة متصلة وموثّقة من المزوّد وقادرة على النشر — لا دليل أداء سابق بعد.');
+    const reasonAr = autoPublic
+      ? readinessReasonAr
+      : `${readinessReasonAr} — تُرفع كمسودة داخل تطبيق المنصة ولا تصل الجمهور تلقائياً؛ أكملها يدوياً.`;
+    return { fact: p, order, score, autoPublic, basis, publishable, readiness, reasonAr, mediaRequirementAr };
   });
 
   // الربح/البيع أولاً، ثم النشر العام قبل «الرفع كمسودة»، ثم ترتيب السجل.
-  const eligible = candidates
+  // **بلا سقف**: كل منصة جاهزة تُختار، فلا تُحجب منصة سادسة/سابعة بصمت.
+  const selected = candidates
     .filter((c) => c.publishable)
     .sort((a, b) => (b.score - a.score) || (Number(b.autoPublic) - Number(a.autoPublic)) || (a.order - b.order));
-  const selected = eligible.slice(0, maxPlatforms);
-  if (!eligible.length) {
+  if (!selected.length) {
     blockers.push({
       code: 'NO_READY_PLATFORM',
       reasonAr: 'لا منصة متصلة وموثّقة قادرة على نشر هذا المنتج الآن.',
-      fixAr: input.platforms.find((p) => p.connected && p.providerVerified)?.setupActionAr
+      fixAr: input.platforms.find((p) => p.connected)?.setupActionAr
         || 'اربط منصة واحدة على الأقل من مركز ربط المنصات (OAuth/رمز بوت) وأعد المحاولة.',
     });
   }
@@ -297,11 +355,22 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
     const isSelected = selectedIndex >= 0;
     const timing = recommendTimingWindow({ observations, platform: c.fact.platform, minSample });
     const hour = timing.status === 'supported' && timing.suggestedHour !== null ? timing.suggestedHour : DEFAULT_PUBLISH_HOUR;
-    const slot = plannedSlot(nowMs, hour, Math.max(0, selectedIndex));
+    // الإزاحة تتقلّص مع زيادة المنصات كي تبقى المواعيد في اليوم نفسه ولا تتزامن.
+    const staggerMinutes = selected.length <= 1
+      ? 0
+      : Math.max(1, Math.min(PLATFORM_STAGGER_MINUTES, Math.floor((DAY_END_MINUTES - hour * 60) / (selected.length - 1))));
+    const slot = plannedSlot(nowMs, hour, Math.max(0, selectedIndex), staggerMinutes);
     return {
       platform: c.fact.platform,
       displayName: c.fact.displayName,
       selected: isSelected,
+      readiness: c.readiness,
+      statusLabelAr: LAUNCH_PLATFORM_READINESS_LABELS[c.readiness],
+      connected: c.fact.connected,
+      providerVerified: c.fact.providerVerified,
+      supportsPublish: c.fact.supportsPublish,
+      autoPublic: c.autoPublic,
+      setupActionAr: c.fact.setupActionAr,
       reasonAr: c.reasonAr,
       selectionBasis: c.basis,
       evidenceAr: c.basis === 'verified_profit' || c.basis === 'recorded_sales' || c.basis === 'recorded_inquiries'
@@ -323,6 +392,18 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
     };
   });
 
+  const platformSummary: ProductLaunchPlan['platformSummary'] = {
+    total: platformDecisions.length,
+    connected: platformDecisions.filter((p) => p.connected).length,
+    selected: selected.length,
+    readyPublic: platformDecisions.filter((p) => p.readiness === 'ready_public').length,
+    readyDraftOnly: platformDecisions.filter((p) => p.readiness === 'ready_draft_only').length,
+    missingMedia: platformDecisions.filter((p) => p.readiness === 'missing_media').length,
+    permissionNeeded: platformDecisions.filter((p) => p.readiness === 'permission_needed').length,
+    publishUnsupported: platformDecisions.filter((p) => p.readiness === 'publish_unsupported').length,
+    notConnected: platformDecisions.filter((p) => p.readiness === 'not_connected').length,
+  };
+
   // 5) الجمهور: من أسئلة الزبائن الفعلية فقط؛ لا سمات شخصية ولا تخمين.
   const topics = (input.audienceTopics || []).filter((t) => t && typeof t.topic === 'string' && t.count > 0).slice(0, 6);
   const audienceSampleSize = Number.isFinite(input.audienceSampleSize) ? Number(input.audienceSampleSize) : topics.reduce((n, t) => n + t.count, 0);
@@ -336,10 +417,14 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
     : '';
 
   const nextActionsAr: string[] = [];
+  const notSelectedConnected = platformDecisions.filter((p) => p.connected && !p.selected);
   if (blockers.length) nextActionsAr.push(blockers[0].fixAr);
   else {
-    nextActionsAr.push('اعتمد المسودات بنقرة واحدة؛ ستُجدول تلقائياً في المواعيد أعلاه.');
-    if (platformDecisions.every((p) => p.timing.basis === 'default_unverified')) {
+    nextActionsAr.push(`اعتمد المسودات بنقرة واحدة؛ ستُجدول تلقائياً في المواعيد أعلاه (${selected.length} منصة مختارة من ${platformSummary.connected} متصلة).`);
+    if (notSelectedConnected.length) {
+      nextActionsAr.push(`منصات متصلة لم تُختر لهذا المنتج: ${notSelectedConnected.map((p) => `${p.displayName} (${p.statusLabelAr})`).join(' · ')} — كل سبب معلن أدناه.`);
+    }
+    if (platformDecisions.filter((p) => p.selected).every((p) => p.timing.basis === 'default_unverified')) {
       nextActionsAr.push('المواعيد افتراضية غير مُتعلَّمة؛ بعد أول نشر مقاس سيتعلّم النظام النافذة الأفضل.');
     }
     if (!imageUrl) nextActionsAr.push('أضف رابط صورة عام للمنتج لتمكين إنستغرام/تيك توك من النشر.');
@@ -356,6 +441,7 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
     notes,
     platforms: platformDecisions,
     selectedPlatforms: selected.map((s) => s.fact.platform),
+    platformSummary,
     audience: {
       status: audienceStatus,
       topics,
@@ -375,6 +461,6 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
       noteAr: 'ترتيب المنصات يبدأ من الربح الموثّق، ثم البيع المسجّل، ثم الاستفسارات، ثم الاتصال فقط — لا من التفاعل.',
     },
     nextActionsAr,
-    noteAr: 'خطة حتمية من بيانات المعرض والاتصالات الحقيقية؛ لا تنشر شيئاً بنفسها.',
+    noteAr: 'خطة حتمية من بيانات المعرض والاتصالات الحقيقية؛ لا تنشر شيئاً بنفسها. تُعرض كل منصة في السجل بحالتها، وتُختار تلقائياً كل منصة جاهزة بلا سقف عددي.',
   };
 }
