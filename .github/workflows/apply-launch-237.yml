@@ -1,0 +1,69 @@
+name: Apply launch platform fix 237
+on:
+  push:
+    branches: [fix/launch-all-connected-237]
+permissions:
+  contents: write
+jobs:
+  patch-and-test:
+    if: "!contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Apply exact source patches
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('engine/social/productLaunchPlan.ts')
+          s=p.read_text()
+          old='const maxPlatforms = Math.max(1, Math.min(5, input.maxPlatforms ?? 3));'
+          assert s.count(old)==1
+          s=s.replace(old, '// Select every eligible platform by default; explicit limits remain opt-in.\n  const maxPlatforms = input.maxPlatforms === undefined ? input.platforms.length : Math.max(1, Math.min(input.platforms.length, Math.floor(input.maxPlatforms)));')
+          p.write_text(s)
+          p=Path('src/components/database/ShowroomDatabaseView.tsx')
+          s=p.read_text()
+          start='''                    {launchPlan.platforms.filter((p) => !p.selected).length > 0 && (
+                      <p className="text-[10px] text-slate-500">
+                        مستبعدة: {launchPlan.platforms.filter((p) => !p.selected).map((p) => `${p.displayName} (${p.reasonAr})`).join(' · ')}
+                      </p>
+                    )}'''
+          replacement='''                    {launchPlan.platforms.filter((p) => !p.selected).length > 0 && (
+                      <div className="space-y-1 mt-3" aria-label="المنصات غير الجاهزة للنشر">
+                        <p className="font-bold text-amber-300">منصات غير مختارة للنشر (مع سبب الاستبعاد):</p>
+                        {launchPlan.platforms.filter((p) => !p.selected).map((p) => (
+                          <div key={p.platform} className="p-2 rounded-lg border border-amber-500/20 bg-slate-950">
+                            <p className="font-bold text-amber-300">{p.displayName} · تحتاج إجراء</p>
+                            <p className="text-[11px] text-slate-300 mt-1">{p.reasonAr}</p>
+                            <p className="text-[10px] text-slate-500 mt-1">{p.mediaRequirementAr}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}'''
+          assert s.count(start)==1
+          s=s.replace(start,replacement)
+          s=s.replace('<p className="font-bold text-white mb-1">المنصات والتوقيت</p>', '<p className="font-bold text-white mb-1">المنصات والتوقيت · المختارة {launchPlan.selectedPlatforms.length} من {launchPlan.platforms.length}</p>')
+          p.write_text(s)
+          p=Path('engine/tests/product.launch.plan.test.ts')
+          s=p.read_text()
+          s+='''\n// #237: no hidden 3/5-platform cap; future verified connections join automatically.\nfor (const count of [2, 5, 6, 8]) {\n  const platforms = Array.from({ length: count }, (_, i) => ({\n    platform: `extra_${i}`, displayName: `Platform ${i}`, connected: true,\n    providerVerified: true, supportsPublish: true, requiresVideo: false,\n    requiresMedia: false, acceptsTextOnly: true, setupActionAr: '', autoPublic: true,\n  }));\n  const plan = buildProductLaunchPlan({ ...baseInput, platforms });\n  check(`#237 selects all ${count} eligible platforms`, plan.selectedPlatforms.length === count);\n  check(`#237 displays all ${count} platform decisions`, plan.platforms.length === count);\n}\n'''
+          p.write_text(s)
+          PY
+      - run: npm ci
+      - run: npm run build
+      - run: npm run lint
+      - run: npm run final-audit
+      - run: npm run test:product-launch-plan
+      - name: Commit verified fix and remove temporary workflow
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git rm .github/workflows/apply-launch-237.yml
+          git add engine/social/productLaunchPlan.ts src/components/database/ShowroomDatabaseView.tsx engine/tests/product.launch.plan.test.ts
+          git commit -m 'fix(launch): include all eligible platforms and show excluded statuses (#237) [skip ci]'
+          git push origin HEAD:fix/launch-all-connected-237
