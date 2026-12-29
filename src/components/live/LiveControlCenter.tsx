@@ -119,7 +119,7 @@ export const LiveAlertStrip: React.FC<{ data: any; onJump: () => void; hideJump?
   const color = level === 'ok' ? '#34D399' : SEV[level].c;
   const cur = top.length ? top[idx % top.length] : null;
   return (
-    <section aria-label="حالة الإنذار" data-station="check:owner.critical,owner.channel" data-st-name="شريط الإنذار" className={`lcc-strip lcc-sweep ${level === 'critical' ? 'lcc-crit' : level === 'warning' ? 'lcc-warn' : 'lcc-ok'}`}
+    <section aria-label="حالة الإنذار" aria-live="polite" data-station="check:owner.critical,owner.channel" data-st-name="شريط الإنذار" className={`lcc-strip lcc-sweep ${level === 'critical' ? 'lcc-crit' : level === 'warning' ? 'lcc-warn' : 'lcc-ok'}`}
       style={{ background: level === 'ok' ? 'linear-gradient(90deg, rgba(6,78,59,.45), rgba(6,9,24,.8))' : `linear-gradient(90deg, ${SEV[level].bg}, rgba(6,9,24,.85))` }}>
       <style>{CSS}</style>
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0, flex: '1 1 300px' }}>

@@ -54,7 +54,7 @@ export const AnalyticsView: React.FC = () => {
               {posts?.verifiedPublished ?? posts?.total ?? 0}
             </span>
           </div>
-          <p className="text-[11px] text-slate-500">منشور وصل فعلاً بمعرّف من المنصة ({posts?.verifiedPublishes ?? 0} نشر على المنصات) • {posts?.total || 0} في مركز المحتوى</p>
+          <p className="text-[11px] text-slate-500">منشور وصل فعلاً بمعرّف من المنصة ({posts?.verifiedPublishes ?? 0} نشر على المنصات{posts?.scheduledPublishes ? ` · ${posts.scheduledPublishes} مجدول` : ''}) • {posts?.total || 0} في مركز المحتوى</p>
         </div>
 
         <div className="p-5 rounded-2xl glass space-y-2">

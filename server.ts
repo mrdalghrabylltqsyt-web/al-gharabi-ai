@@ -15708,7 +15708,7 @@ function salesReadinessReport() {
     autoExecuteEnabled: jobAutomationState.autoExecuteApproved,
     staleMarketing: staleMarketingCounts(),
     geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
-    backup: drControl.driveRefreshToken || drControl.driveAutoBackup
+    backup: drControl.driveRefreshToken
       ? { configured: true, ...backupFreshness(drControl.driveAutoBackup, Date.now()) }
       : { configured: false, level: 'critical', lastSuccessAt: null, ageHours: null, lastError: null, lastSkippedReason: null },
     publishing: (() => {
@@ -16690,7 +16690,8 @@ app.post("/api/publish/preflight", authenticateToken, (req, res) => {
 function platformCardMetrics(platform: string): { followers: number | null; followersAt: string | null; engagementRate: number | null; publishedPosts: number; measuredPosts: number; inbound: number; inquiries: number } {
   const audience = (((workspace as any).platformAudience || {}) as Record<string, { followers: number | null; at: string }>)[platform];
   const perf = ((((workspace as any).performanceRecords || []) as any[])).filter((r) => r?.platform === platform);
-  const records = ((((workspace as any).publishRecords || []) as any[])).filter((r) => r?.platform === platform && !r?.simulated && (r?.providerPostId || r?.externalVideoId) && (r?.state === "published" || r?.state === "scheduled"));
+  // «منشور» = published بمعرّف مزوّد. المجدول لدى المنصة يُعرض في التقويم ولا يُعدّ منشوراً.
+  const records = ((((workspace as any).publishRecords || []) as any[])).filter((r) => r?.platform === platform && !r?.simulated && (r?.providerPostId || r?.externalVideoId) && r?.state === "published");
   const publishedIds = new Set(records.map((r) => String(r.externalVideoId || r.providerPostId)));
   // YouTube: فيديوهات القناة المقاسة كلها منشورات حقيقية على القناة.
   for (const r of perf) if (platform === "youtube" && r?.postExternalId) publishedIds.add(String(r.postExternalId));
@@ -16788,10 +16789,17 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
       realConnector: Boolean(p.realConnector),
     };
   });
-  const records = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated && (r?.providerPostId || r?.externalVideoId) && (r?.state === "published" || r?.state === "scheduled"));
-  const metaFailing = Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>).filter(([, st]) => Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES).map(([p]) => p);
+  const publishedRecords = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated && (r?.providerPostId || r?.externalVideoId) && r?.state === "published");
+  const scheduledRecords = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated && (r?.providerPostId || r?.externalVideoId) && r?.state === "scheduled");
+  // فشل قراءة منصة غير مربوطة الآن أثر تاريخي لا عطل قائم؛ لا يُلوّن المراقبة.
+  const connectedNow = new Set(connectedPlatformIds());
+  const metaFailing = Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>).filter(([p, st]) => connectedNow.has(p) && Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES).map(([p]) => p);
   const fresh = (() => { try { return backupFreshness(drControl.driveAutoBackup, nowMs); } catch { return null; } })();
   const pressure = (() => { try { return String(currentUsagePressure().level || "normal"); } catch { return "normal"; } })();
+  const cadence = {
+    youtube: (() => { try { return watcherCadenceMs(); } catch { return null; } })(),
+    meta: (() => { try { return metaPollingCadenceMs(); } catch { return null; } })(),
+  };
   const input = {
     nowMs,
     platforms,
@@ -16801,7 +16809,9 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
     leadsOpen: commercialLeads.filter((l: any) => !l.archived && !["WON", "LOST", "CLOSED"].includes(String(l.stage || ""))).length,
     products: (workspace.products || []).length,
     productsInStock: (workspace.products || []).filter((p: any) => p.inStock !== false).length,
-    publishedPosts: new Set(records.map((r) => String(r.externalVideoId || r.providerPostId))).size,
+    // «منشور» = حالة published بمعرّف مزوّد فقط. المجدول لدى المنصة ليس منشوراً بعد.
+    publishedPosts: new Set(publishedRecords.map((r) => String(r.externalVideoId || r.providerPostId))).size,
+    scheduledPosts: new Set(scheduledRecords.map((r) => String(r.externalVideoId || r.providerPostId))).size,
     measured: Object.entries(metricsPlatforms).map(([platform, m]: [string, any]) => ({ platform, ok: Number(m?.withMetrics || 0), total: Number(m?.posts || 0) })),
     followers: Object.fromEntries(Object.entries(audience).map(([k, v]) => [k, typeof v?.followers === "number" ? v.followers : null])),
     sendModeApproval: requiresApproval(commercialSendMode),
@@ -16813,25 +16823,35 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
     metaFailing,
     brainCycles: Number(brainRuntimeState.cycleCount || 0),
     brainLastSuccessAt: brainRuntimeState.lastSuccessAt || null,
+    brainEnabled: (() => { try { return brainRuntimeEnabled(); } catch { return false; } })(),
     storageHealthy: Boolean(storageReady),
+    storageBackend: String(storageAdapter.backend || "file"),
     tls: ((storageAdapter as any).tlsStatus?.result ?? (storageAdapter.backend === "postgres" ? null : "file")) as string | null,
     persistFailStreak: persistStats.failStreak,
     writesCoalesced: persistStats.coalesced,
     writesDone: persistStats.written,
-    backupLevel: fresh ? fresh.level : null,
-    backupLastSuccessAt: fresh ? fresh.lastSuccessAt : null,
+    backupLevel: drControl.driveRefreshToken && fresh ? fresh.level : null,
+    backupLastSuccessAt: drControl.driveRefreshToken && fresh ? fresh.lastSuccessAt : null,
     memoryMb: Math.round(process.memoryUsage().rss / 1048576),
+    memoryLimitMb: 512,
+    loopLagMs: liveLoop.lagMs,
     uptimeSec: Math.round(process.uptime()),
     geminiEnabled: Boolean(geminiStatus().enabled),
     ownerTelegram: ownerTelegramConfigured(),
     ownerEmailAlerts: Boolean(ownerAlertState.enabled),
+    ownerEmailReady: (() => { try { const e = getOwnerEmailConfig(); return e.configured && e.fromConfigured; } catch { return false; } })(),
     usagePressure: pressure,
+    auth: {
+      sessionSecretSource: SESSION_SECRET_SOURCE,
+      activeOwnerAccounts: serverUsers.filter((u) => u.role === "owner" && u.active !== false).length,
+      loginEmailReady: (() => { try { const e = getOwnerEmailConfig(); return e.configured && e.fromConfigured; } catch { return false; } })(),
+      revokedSessions: revokedSessions.size,
+      tokenKeyState: (() => { try { return String(tokenKeyInspection().state || "") || null; } catch { return null; } })(),
+    },
+    youtubeCadenceMs: cadence.youtube,
+    metaCadenceMs: cadence.meta,
   };
   const modules = buildLiveModules(input);
-  const cadence = {
-    youtube: (() => { try { return watcherCadenceMs(); } catch { return null; } })(),
-    meta: (() => { try { return metaPollingCadenceMs(); } catch { return null; } })(),
-  };
   res.json({
     success: true,
     serverTime: new Date(nowMs).toISOString(),
@@ -16873,7 +16893,7 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
           { key: "brain", label: "العقل المركزي", cadenceMs: brainRuntimeIntervalMs(), lastRunAt: brainRuntimeState.lastCycleCompletedAt || null, cycles: Number(brainRuntimeState.cycleCount || 0), active: brainRuntimeEnabled(), ...normalizeDeferralState(brainRuntimeState.deferral), pausedReason: "معطّل من الإعداد" },
           { key: "commercial", label: "العقل التجاري", cadenceMs: 10 * 60 * 1000 * mult, lastRunAt: commercialLastRun?.at || null, active: commercialKillSwitchEnabled(), ...normalizeDeferralState(commercialDeferral), pausedReason: "موقوف بمفتاح الطوارئ" },
           { key: "metrics", label: "مزامنة الأرقام", cadenceMs: METRICS_SYNC_INTERVAL_MS, lastRunAt: metricsSyncState.lastRunAt || null, active: true },
-          { key: "backup", label: "النسخ الاحتياطي", cadenceMs: resolveAutoBackupIntervalMs(process.env as Record<string, string | undefined>), lastRunAt: fresh ? fresh.lastSuccessAt : null, active: Boolean(drControl.driveRefreshToken || drControl.driveAutoBackup), pausedReason: "Google Drive غير مربوط" },
+          { key: "backup", label: "النسخ الاحتياطي", cadenceMs: resolveAutoBackupIntervalMs(process.env as Record<string, string | undefined>), lastRunAt: fresh ? fresh.lastSuccessAt : null, active: Boolean(drControl.driveRefreshToken), pausedReason: "Google Drive غير مربوط" },
         ], nowMs);
       } catch { return []; }
     })(),
@@ -17826,7 +17846,8 @@ function patrolFacts(module: string | null = null): PatrolFacts {
     })(),
     reauthUnread: owner.filter((n) => !n.read && /reauth/.test(String(n.type || ""))).length,
     publishFailed24h: pub.filter((r) => r.state === "failed").length,
-    publishOk24h: pub.filter((r) => r.state === "published" || r.state === "scheduled").length,
+    // «نجاح النشر» = published بمعرّف مزوّد. المجدول ليس نجاح نشر.
+    publishOk24h: pub.filter((r) => r.state === "published" && (r.providerPostId || r.externalVideoId)).length,
     sendModeAuto: !requiresApproval(commercialSendMode),
     commercialEnabled: safe(() => commercialKillSwitchEnabled(), false),
     expiredPendingDrafts: pending.filter((d: any) => safe(() => isDraftExpired(d, nowIso), false)).length,
@@ -18640,7 +18661,7 @@ function engineerTelemetrySignals(nowMs: number): TelemetrySignal[] {
     }
   } catch { /* لا قياس بعد */ }
   try {
-    if (drControl.driveRefreshToken || drControl.driveAutoBackup) {
+    if (drControl.driveRefreshToken) {
       const f = backupFreshness(drControl.driveAutoBackup, nowMs);
       if (f.level && f.level !== "ok") signals.push({ name: "backup_age_hours", at, value: f.ageHours ?? -1, unit: "h", threshold: 12, status: f.level === "critical" ? "critical" : "warn", service: "backup", detail: f.lastError || f.lastSkippedReason || "" });
     }
@@ -18653,7 +18674,7 @@ function engineerServiceNodes(nowMs: number): ServiceNode[] {
   const dbStatus: ServiceNode["status"] = !storageReady ? "down" : persistStats.failStreak > 0 ? "degraded" : "ok";
   const providerStatus: ServiceNode["status"] = Number(watcherState.consecutiveErrors || 0) >= 6 || Number(metaPollingState.consecutiveErrors || 0) >= 6 ? "degraded" : "ok";
   const runtimeStatus: ServiceNode["status"] = rssMb >= 480 || liveLoop.lagMs >= 400 ? "degraded" : "ok";
-  const backupStatus: ServiceNode["status"] = (() => { try { if (!drControl.driveRefreshToken && !drControl.driveAutoBackup) return "unknown"; const f = backupFreshness(drControl.driveAutoBackup, nowMs); return f.level === "critical" ? "down" : f.level === "warning" ? "degraded" : "ok"; } catch { return "unknown"; } })();
+  const backupStatus: ServiceNode["status"] = (() => { try { if (!drControl.driveRefreshToken) return "unknown"; const f = backupFreshness(drControl.driveAutoBackup, nowMs); return f.level === "critical" ? "down" : f.level === "warning" ? "degraded" : "ok"; } catch { return "unknown"; } })();
   return [
     { service: "app", label: "التطبيق", dependsOn: ["database", "providers", "runtime"], status: "ok" },
     { service: "database", label: "قاعدة البيانات", dependsOn: [], status: dbStatus, evidence: dbStatus === "ok" ? `آخر حفظ ناجح ${persistStats.lastSuccessfulPersistAt || "غير مسجّل"}` : `${persistStats.failStreak} فشل حفظ متتالٍ` },
@@ -18922,6 +18943,14 @@ function notificationCauseCleared(n: any): boolean {
     case "security_alert":
       // الإنذار الأمني يزول حين يهدأ الحارس: لا محاولة جديدة بعده ولا حظر قائم.
       return securitySentinel.quietSince(created, Date.now());
+    case "social_escalation":
+    case "brain_escalation": {
+      // تصعيد بشري/عقلي: يزول سبب الإشعار حين لا يبقى تصعيد مفتوح بالسبب نفسه.
+      // بلا هذا يبقى التنبيه غير المقروء بعد أن يحلّ المالك الحالة.
+      const open = socialEscalationsList().filter((e) => isEscalationOpen(e));
+      const labels = open.map((e) => String((e as any).reasonLabelAr || e.reason || "")).filter(Boolean);
+      return labels.length === 0 || !labels.some((label) => title.includes(label));
+    }
     case "database_stale":
     case "backup_failed": {
       const f = backupFreshness(drControl.driveAutoBackup, Date.now());
@@ -20398,7 +20427,8 @@ function recentPublishedTargets(platform: string): Array<{ externalId: string; p
   const out: Array<{ externalId: string; postId: string | null; productId: string | null }> = [];
   for (const r of (((workspace as any).publishRecords || []) as any[])) {
     if (r?.platform !== platform || r?.simulated) continue;
-    if (!(r?.state === "published" || r?.state === "scheduled")) continue;
+    // القياس لمنشور حيّ فقط: المجدول لدى المنصة ليس له أداء بعد، وجلبه يعطي «0 قياس» كاذباً.
+    if (r?.state !== "published") continue;
     // منشور حذفه المالك من المنصة نفسها (أكّده المزوّد بـ 100/33) لا يُعاد طلبه كل 6 ساعات.
     if (r?.remoteGone) continue;
     const ext = String(r?.externalVideoId || r?.providerPostId || "").trim();
@@ -20650,12 +20680,13 @@ app.get("/api/analytics/overview", authenticateToken, (_req, res) => {
   // فحص الشاشات (2026-10-25): الجدول كان يعدّ «عدد المنشورات» من المنصات **المستهدفة**
   // (حتى X/Snapchat/WhatsApp التي لا تنشر، والمنشورات الفاشلة)، و«التعليقات» و«الاستفسارات»
   // صفراً رغم 156 تعليقاً حقيقياً مستلماً. الآن كل رقم من مصدره الحقيقي:
-  //  - منشور فعلي = سجل نشر بمعرّف حقيقي من المنصة (published/scheduled).
+  //  - منشور فعلي = سجل نشر published بمعرّف حقيقي من المنصة؛ المجدول يُعدّ منفصلاً.
   //  - التعليقات/الرسائل = ما استُلم فعلاً (socialComments).
   //  - الاستفسارات = ما صنّفه المحرّك استفساراً تجارياً + عدد الزبائن المتابَعين.
   //  - مؤشرات المزود (مشاهدات/إعجابات/وصول) null ما لم تُجلب فعلاً — لا صفر مُضلِّل.
   const records = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated);
-  const okRecord = (r: any) => Boolean(r?.providerPostId || r?.externalVideoId) && (r?.state === "published" || r?.state === "scheduled");
+  const okRecord = (r: any) => Boolean(r?.providerPostId || r?.externalVideoId) && r?.state === "published";
+  const scheduledRecord = (r: any) => Boolean(r?.providerPostId || r?.externalVideoId) && r?.state === "scheduled";
   // التحليلات من أصوات الزبائن فقط — ردود المعرض لا تُحسب استفساراً ولا تفاعلاً (2026-10-28).
   const inbound = customerComments();
   const isInquiry = (c: any) => { const k = c?.classification || {}; return k.isBusinessInquiry === true || k.intent === "business_inquiry" || ["price","installment","installment_terms","availability"].includes(String(k.topic || "")); };
@@ -20667,7 +20698,7 @@ app.get("/api/analytics/overview", authenticateToken, (_req, res) => {
     followers: audience[p.id]?.followers ?? null,
     engagementRate: summarizePlatformMetrics(perfRows.filter((r) => r.platform === p.id), audience[p.id]?.followers ?? null).engagementRate,
     measuredPosts: perfRows.filter((r) => r.platform === p.id).length,
-    connected: platformConnections.get(p.id)?.status === "connected",
+    connected: platformConnections.get(p.id)?.status === "connected" && platformConnections.get(p.id)?.providerVerified === true,
     posts: records.filter((r) => r.platform === p.id && okRecord(r)).length,
     planned: posts.filter((x:any) => (x.targetPlatforms || []).includes(p.id)).length,
     failed: records.filter((r) => r.platform === p.id && r.state === "failed").length,
@@ -20703,7 +20734,7 @@ app.get("/api/analytics/overview", authenticateToken, (_req, res) => {
   })();
   res.json({
     success:true, source:"local_workspace", externalMetricsAvailable: providerMetrics, generatedAt:new Date().toISOString(),
-    posts:{ total:posts.length, drafts:statusCount("draft"), review:statusCount("review"), approved:statusCount("approved"), scheduled:statusCount("scheduled"), published:statusCount("published"), verifiedPublished: publishedPostIds.size, verifiedPublishes: records.filter(okRecord).length },
+    posts:{ total:posts.length, drafts:statusCount("draft"), review:statusCount("review"), approved:statusCount("approved"), scheduled:statusCount("scheduled"), published:statusCount("published"), verifiedPublished: publishedPostIds.size, verifiedPublishes: records.filter(okRecord).length, scheduledPublishes: records.filter(scheduledRecord).length },
     conversations:{ total:conversations.length, new:conversations.filter((x:any)=>x.status==="new").length, open:conversations.filter((x:any)=>x.status!=="resolved").length, resolved:conversations.filter((x:any)=>x.status==="resolved").length },
     inbound: { total: inbound.length, comments: inbound.filter((c) => c.kind !== "message").length, messages: inbound.filter((c) => c.kind === "message").length },
     inquiries: { total: inbound.filter(isInquiry).length, customers: commercialLeads.length },
@@ -20789,19 +20820,28 @@ function buildSystemAlerts(): any[] {
   // فحص الشاشات (2026-10-25 #3): التنبيهات كانت تعرض «تحقق Google» (ميزة دخول اختيارية)
   // وتغفل ما يحتاج المالك فعلاً. الآن: ردود الزبائن المنتظرة، قراءة تعليقات متوقفة،
   // وتنبيه Telegram الفوري غير المكتمل — كلها من حالة حقيقية.
-  const pendingReplies = commercialDrafts.filter((d:any)=>d.status==="pending").length;
+  // الردود الجاهزة على المنصات (outboundApprovals) تنتظر المالك مثل مسودات العقل التجاري.
+  // عدّ مسودات العقل وحدها كان يُخفي جزءاً من قائمة الانتظار في الشريط العلوي.
+  const pendingReplies = commercialDrafts.filter((d:any)=>d.status==="pending").length + outboundApprovals.filter((r) => r.status === "pending").length;
   if (pendingReplies) alerts.push({ id:"pending-replies", severity:"warning", title:"ردود زبائن بانتظار موافقتك", detail:`${pendingReplies} رد جاهز لزبائن حقيقيين — افتح «صندوق الزبائن» للموافقة أو التعديل.` });
+  const alertsConnectedNow = new Set(connectedPlatformIds());
   for (const [pf, st] of Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>)) {
-    if (Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES) alerts.push({ id:`ingest-${pf}`, severity:"warning", title:`قراءة تعليقات ${pf} متوقفة`, detail:`فشلت ${st.consecutiveErrors} دورات متتالية (${String(st.lastErrorCode || "خطأ")}). قد يلزم إعادة ربط المنصة.` });
+    if (alertsConnectedNow.has(pf) && Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES) alerts.push({ id:`ingest-${pf}`, severity:"warning", title:`قراءة تعليقات ${platformAr(pf)} متوقفة`, detail:`فشلت ${st.consecutiveErrors} دورات متتالية (${String(st.lastErrorCode || "خطأ")}). قد يلزم إعادة ربط المنصة.` });
   }
   if ((storageAdapter as any).tlsStatus?.result === "fallback_unverified") alerts.push({ id:"db-tls", severity:"warning", title:"اتصال قاعدة البيانات بلا تحقق من الشهادة", detail:`رُفضت شهادة TLS (${String((storageAdapter as any).tlsStatus?.errorCode || "")}) فعاد الاتصال للوضع القديم كي لا يتوقف المشروع — يحتاج مراجعة.` });
   if (persistStats.failStreak > 0) alerts.push({ id:"storage-failing", severity: persistStats.failStreak >= STORAGE_FAILING_ALERT_STREAK ? "critical" : "warning", title:"حفظ البيانات يفشل", detail:`${persistStats.failStreak} كتابة متتالية فشلت منذ ${persistStats.failingSince || "—"} (${String(lastPersistError || "خطأ")}).` });
-  if (!ownerTelegramConfigured()) alerts.push({ id:"owner-telegram", severity:"info", title:"تنبيه Telegram الفوري غير مكتمل", detail: telegramBotToken() ? "التنبيه بالبريد يعمل، لكن الحالات الحرجة لا تصل هاتفك فوراً. اربط هاتفك بنقرة من «النظام ← تنبيه المالك» (رمز لمرة واحدة، بلا إعدادات Render)." : "ينقصه بوت Telegram للمعرض — التنبيه بالبريد يعمل. اربط البوت من «ربط المنصات» ثم اربط هاتفك بنقرة." });
-  if (connectedPlatformIds().length === 0) alerts.push({ id:"platforms", severity:"info", title:"لا توجد منصات متصلة", detail:"جميع المنصات ما زالت بانتظار OAuth/API فعلي؛ لا يوجد نشر خارجي." });
+  const ownerEmailProviderReady = (() => { try { const e = getOwnerEmailConfig(); return e.configured && e.fromConfigured; } catch { return false; } })();
+  const emailChannelClaim = ownerEmailProviderReady ? "التنبيه بالبريد يعمل" : "البريد غير مضبوط أيضاً";
+  if (!ownerTelegramConfigured()) alerts.push({ id:"owner-telegram", severity:"info", title:"تنبيه Telegram الفوري غير مكتمل", detail: telegramBotToken() ? `${emailChannelClaim}، لكن الحالات الحرجة لا تصل هاتفك فوراً. اربط هاتفك بنقرة من «النظام ← تنبيه المالك» (رمز لمرة واحدة، بلا إعدادات Render).` : `ينقصه بوت Telegram للمعرض — ${emailChannelClaim}. اربط البوت من «ربط المنصات» ثم اربط هاتفك بنقرة.` });
+  if (connectedPlatformIds().length === 0) {
+    const real = SUPPORTED_PLATFORMS.filter((p) => p.realConnector);
+    const noConn = SUPPORTED_PLATFORMS.filter((p) => !p.realConnector);
+    alerts.push({ id:"platforms", severity:"info", title:"لا توجد منصات متصلة", detail:`${real.length} منصة قابلة للربط بانتظار OAuth/API فعلي، و${noConn.length} بلا موصل (${noConn.map((p) => p.name).join("، ")}) فلا تُنشر. لا يوجد نشر خارجي.` });
+  }
   const failed = automationJobs.filter((j:any)=>j.status==="failed").length;
   if (failed) alerts.push({ id:"jobs-failed", severity:"warning", title:"مهام فاشلة", detail:`يوجد ${failed} مهمة فاشلة تحتاج مراجعة.` });
   const newConversations = workspace.conversations.filter((c:any)=>c.status==="new").length;
-  if (newConversations) alerts.push({ id:"messages", severity:"info", title:"استفسارات جديدة", detail:`يوجد ${newConversations} استفسار يحتاج متابعة.` });
+  if (newConversations) alerts.push({ id:"messages", severity:"info", title:"استفسارات بلا متابعة", detail:`${newConversations} استفساراً مسجّلاً لم تُغلق متابعته بعد — راجعها من صندوق الزبائن.` });
   const dayAgo = Date.now() - 86400000;
   const inquiries24h = customerComments().filter((c:any)=>Date.parse(c?.createdAt||"")>=dayAgo && (c?.classification?.isBusinessInquiry===true || c?.classification?.intent==="business_inquiry")).length;
   if (inquiries24h) alerts.push({ id:"inquiries-24h", severity:"info", title:"استفسارات زبائن آخر 24 ساعة", detail:`${inquiries24h} استفسار تجاري حقيقي من المنصات خلال آخر 24 ساعة.` });
@@ -20822,9 +20862,9 @@ function buildSystemAlerts(): any[] {
   }
   try {
     const fresh = backupFreshness(drControl.driveAutoBackup, Date.now());
-    if (fresh && fresh.level !== "ok" && (drControl.driveRefreshToken || drControl.driveAutoBackup)) alerts.push({ id:"backup-stale", severity: fresh.level === "critical" ? "critical" : "warning", title:"النسخة الاحتياطية متأخرة", detail:`آخر نسخة ناجحة ${fresh.ageHours != null ? `قبل ${fresh.ageHours} ساعة` : "غير معروفة"}${fresh.lastError ? ` — ${String(fresh.lastError).slice(0, 80)}` : ""}.`, link:"cloud_backup" });
+    if (fresh && fresh.level !== "ok" && drControl.driveRefreshToken) alerts.push({ id:"backup-stale", severity: fresh.level === "critical" ? "critical" : "warning", title:"النسخة الاحتياطية متأخرة", detail:`آخر نسخة ناجحة ${fresh.ageHours != null ? `قبل ${fresh.ageHours} ساعة` : "غير معروفة"}${fresh.lastError ? ` — ${String(fresh.lastError).slice(0, 80)}` : ""}.`, link:"cloud_backup" });
   } catch { /* النسخ غير مهيأ */ }
-  const critUnread = ((((workspace as any).notifications || []) as any[]).filter((n:any)=>!n.read && n.severity === "critical" && (!n.userId || n.userId === "owner"))).length;
+  const critUnread = ((((workspace as any).notifications || []) as any[]).filter((n:any)=>!n.read && n.severity === "critical" && (!n.userId || n.userId === "owner") && !notificationCauseCleared(n))).length;
   if (critUnread) alerts.push({ id:"notifications-critical", severity:"critical", title:"تنبيهات حرجة غير مقروءة", detail:`${critUnread} تنبيه حرج (إعادة ربط/تعطل) لم يُطّلع عليه بعد.` });
   return alerts;
 }
@@ -23086,7 +23126,7 @@ function syncStorageFailingAlert(): void {
 }
 
 function syncBackupStaleAlert(): void {
-  if (!drControl.driveRefreshToken && !drControl.driveAutoBackup) return; // لا نسخ مهيّأة إطلاقاً
+  if (!drControl.driveRefreshToken) return; // لا نسخ مهيّأة إطلاقاً
   const f = backupFreshness(drControl.driveAutoBackup, Date.now());
   if (f.level === 'ok') return;
   const age = f.ageHours == null ? 'غير معروف' : `${Math.round(f.ageHours)} ساعة`;

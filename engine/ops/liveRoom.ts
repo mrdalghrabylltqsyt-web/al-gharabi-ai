@@ -173,7 +173,7 @@ export interface LiveModuleView {
 
 export interface LiveRoomInput {
   nowMs: number;
-  platforms: Array<{ id: string; connected: boolean; partial?: string | null }>;
+  platforms: Array<{ id: string; connected: boolean; partial?: string | null; realConnector?: boolean; capabilities?: string[] }>;
   pendingReplies: number;
   inbound: number;
   inquiries24h: number;
@@ -181,6 +181,8 @@ export interface LiveRoomInput {
   products: number;
   productsInStock: number;
   publishedPosts: number;
+  /** مجدول لدى المنصة بمعرّف — ليس منشوراً بعد. */
+  scheduledPosts?: number;
   measured: Array<{ platform: string; ok: number; total: number }>;
   followers: Record<string, number | null>;
   sendModeApproval: boolean;
@@ -192,19 +194,38 @@ export interface LiveRoomInput {
   metaFailing: string[];
   brainCycles: number;
   brainLastSuccessAt: string | null;
+  /** العقل معطّل من الإعداد: «لم يعمل بعد» ليست عطلاً بل حالة متوقعة. */
+  brainEnabled?: boolean;
   storageHealthy: boolean;
   tls: string | null;
+  /** نوع التخزين: ملف محلي لا TLS له، فلا يُعدّ «اتصالاً بلا تحقق». */
+  storageBackend?: string;
   persistFailStreak: number;
   writesCoalesced: number;
   writesDone: number;
   backupLevel: 'ok' | 'warning' | 'critical' | null;
   backupLastSuccessAt: string | null;
   memoryMb: number;
+  memoryLimitMb?: number;
+  loopLagMs?: number;
   uptimeSec: number;
   geminiEnabled: boolean;
   ownerTelegram: boolean;
   ownerEmailAlerts: boolean;
+  /** مزوّد البريد مضبوط فعلاً — «مفعّل» بلا مزوّد لا يعني أن التنبيه يصل. */
+  ownerEmailReady?: boolean;
   usagePressure: string;
+  /** حقائق المصادقة الحقيقية (تُغذّى من الخادم) — بلا حقائق لا يُعلن القسم أخضر. */
+  auth?: {
+    sessionSecretSource: string;
+    activeOwnerAccounts: number;
+    loginEmailReady: boolean;
+    revokedSessions: number;
+    tokenKeyState: string | null;
+  } | null;
+  /** إيقاع دورتي المراقبة (لحكم «متأخرة» لا لمجرد وجود وقت سابق). */
+  youtubeCadenceMs?: number | null;
+  metaCadenceMs?: number | null;
 }
 
 function ago(iso: string | null, nowMs: number): string {
@@ -219,107 +240,210 @@ function ago(iso: string | null, nowMs: number): string {
 
 /** حالة الأقسام الثلاثة عشر من أرقام الخادم الحقيقية فقط. */
 export function buildLiveModules(i: LiveRoomInput): Record<LiveModuleKey, LiveModuleView> {
-  const conn = i.platforms.filter((p) => p.connected);
-  const partial = conn.filter((p) => p.partial);
+  const eligiblePlatforms = i.platforms.filter((p) => p.realConnector !== false);
+  const noConnectorPlatforms = i.platforms.filter((p) => p.realConnector === false);
+  const connectedEligible = eligiblePlatforms.filter((p) => p.connected);
+  const connectedPartial = i.platforms.filter((p) => p.connected && p.partial);
   const measuredOk = i.measured.reduce((a, m) => a + m.ok, 0);
   const measuredAll = i.measured.reduce((a, m) => a + m.total, 0);
-  const st = (b: boolean, warn = false): ModuleStatus => (b ? (warn ? 'partial' : 'ok') : 'off');
+  const memoryLimit = typeof i.memoryLimitMb === 'number' && i.memoryLimitMb > 0 ? i.memoryLimitMb : 512;
+  const memoryPct = i.memoryMb / memoryLimit;
+  const memoryStatus: ModuleStatus = memoryPct >= 0.95 ? 'off' : memoryPct >= 0.85 ? 'partial' : 'ok';
   const views: Record<string, LiveModuleView> = {};
+
   views.core = { key: 'core', status: i.brainLastSuccessAt ? 'ok' : 'partial', metric: `دورات العقل ${i.brainCycles}`, items: [] };
+
+  const ownerEmailReady = i.ownerEmailReady ?? i.ownerEmailAlerts;
+  const ownerChannelOk = (i.ownerEmailAlerts && ownerEmailReady) || i.ownerTelegram;
   views.owner = {
-    key: 'owner', status: i.pendingReplies > 0 ? 'partial' : 'ok',
-    metric: i.pendingReplies > 0 ? `${i.pendingReplies} ردود تنتظر قرارك` : 'لا شيء ينتظرك',
+    key: 'owner',
+    status: i.pendingReplies > 0 || !ownerChannelOk ? 'partial' : 'ok',
+    metric: i.pendingReplies > 0 ? `${i.pendingReplies} ردود تنتظر قرارك` : ownerChannelOk ? 'لا شيء ينتظرك' : 'لا شيء ينتظرك — قناة التنبيه ناقصة',
     items: [
       { name: 'ردود بانتظار موافقتك', value: String(i.pendingReplies), status: i.pendingReplies ? 'partial' : 'ok' },
-      { name: 'تنبيه البريد', value: i.ownerEmailAlerts ? 'مفعّل' : 'معطّل', status: i.ownerEmailAlerts ? 'ok' : 'partial' },
+      {
+        name: 'تنبيه البريد',
+        value: !i.ownerEmailAlerts ? 'معطّل' : ownerEmailReady ? 'مفعّل' : 'مفعّل — بلا مزوّد بريد',
+        status: !i.ownerEmailAlerts ? 'partial' : ownerEmailReady ? 'ok' : 'partial',
+      },
       { name: 'تنبيه Telegram الفوري', value: i.ownerTelegram ? 'مفعّل' : 'ينقصه الربط', status: i.ownerTelegram ? 'ok' : 'partial' },
       { name: 'المحتوى المنشور', value: `${i.publishedPosts} بمعرّف حقيقي`, status: 'neutral' },
     ],
   };
-  views.auth = {
-    key: 'auth', status: 'ok', metric: 'دخول برمز البريد + جلسات موقّعة',
-    items: [
-      { name: 'تحدّي بريد المالك', value: 'يعمل', status: 'ok' },
-      { name: 'جلسات HMAC', value: 'تُبطَل عند الخروج', status: 'ok' },
-      { name: 'RBAC + requireOwner', value: 'مفعّل', status: 'ok' },
-      { name: 'حد محاولات الدخول', value: 'مفعّل', status: 'ok' },
-    ],
-  };
+
+  // المصادقة لا تُعلن «سليمة» بلا حقائق: الحقول الثابتة السابقة كانت تعرض «يعمل» حتى مع
+  // غياب مزوّد البريد أو مفتاح تشفير الرموز.
+  const auth = i.auth;
+  if (!auth) {
+    views.auth = { key: 'auth', status: 'partial', metric: 'حالة المصادقة غير متاحة لهذه اللقطة', items: [] };
+  } else {
+    const authItems: LiveModuleView['items'] = [
+      { name: 'مفتاح تشفير رموز المنصات', value: auth.tokenKeyState == null ? 'غير متاح' : auth.tokenKeyState === 'valid' ? 'صالح' : auth.tokenKeyState, status: auth.tokenKeyState == null ? 'neutral' : auth.tokenKeyState === 'valid' ? 'ok' : 'off' },
+      { name: 'حساب المالك النشط', value: String(auth.activeOwnerAccounts), status: auth.activeOwnerAccounts > 0 ? 'ok' : 'off' },
+      { name: 'سرّ توقيع الجلسات', value: auth.sessionSecretSource === 'ephemeral' ? 'مؤقت — يُخرج الجميع عند إعادة التشغيل' : `من ${auth.sessionSecretSource}`, status: auth.sessionSecretSource === 'ephemeral' ? 'partial' : 'ok' },
+      { name: 'بريد رمز الدخول', value: auth.loginEmailReady ? 'مزوّد البريد مضبوط' : 'غير مضبوط', status: auth.loginEmailReady ? 'ok' : 'off' },
+      { name: 'سجل الجلسات الملغاة', value: `${auth.revokedSessions} من 500`, status: auth.revokedSessions >= 450 ? 'partial' : 'ok' },
+    ];
+    const authStatus: ModuleStatus = authItems.some((x) => x.status === 'off') ? 'off' : authItems.some((x) => x.status === 'partial') ? 'partial' : 'ok';
+    views.auth = { key: 'auth', status: authStatus, metric: authStatus === 'ok' ? 'دخول برمز البريد + جلسات موقّعة' : 'المصادقة تحتاج إعداداً', items: authItems };
+  }
+
+  const brainOn = i.brainEnabled !== false;
+  const brainOk = Boolean(i.brainLastSuccessAt);
   views.agents = {
-    key: 'agents', status: i.brainLastSuccessAt ? 'ok' : 'partial', metric: `آخر دورة ناجحة ${ago(i.brainLastSuccessAt, i.nowMs)}`,
-    items: ['الإدراك والمعرفة', 'الجمهور والطلب', 'الاستراتيجية والقرار', 'العروض والمبيعات', 'التعلّم والتوقيت', 'الناقد'].map((n) => ({ name: n, value: 'ضمن الفريق', status: 'ok' as const })),
-  };
-  views.platforms = {
-    key: 'platforms', status: conn.length === 0 ? 'off' : conn.length < i.platforms.length || partial.length ? 'partial' : 'ok',
-    metric: `${conn.length} من ${i.platforms.length} متصلة · ${i.publishedPosts} منشوراً`,
-    items: i.platforms.map((p) => ({
-      name: platformAr(p.id),
-      value: p.connected ? (p.partial ? `متصل — ${p.partial}` : `متصل${typeof i.followers[p.id] === 'number' ? ` · ${i.followers[p.id]} متابع` : ''}`) : 'غير مربوط',
-      status: p.connected ? (p.partial ? 'partial' : 'ok') : 'off',
+    key: 'agents',
+    status: brainOn ? (brainOk ? 'ok' : 'partial') : 'partial',
+    metric: !brainOn ? 'العقل معطّل من الإعداد' : brainOk ? `آخر دورة ناجحة ${ago(i.brainLastSuccessAt, i.nowMs)}` : 'لم تكتمل دورة ناجحة بعد',
+    items: ['الإدراك والمعرفة', 'الجمهور والطلب', 'الاستراتيجية والقرار', 'العروض والمبيعات', 'التعلّم والتوقيت', 'الناقد'].map((n) => ({
+      name: n,
+      value: !brainOn ? 'معطّل' : brainOk ? 'ضمن الفريق' : 'بانتظار دورة',
+      status: !brainOn ? ('neutral' as const) : brainOk ? ('ok' as const) : ('neutral' as const),
     })),
   };
-  views.external = {
-    key: 'external', status: partial.length ? 'partial' : 'ok', metric: `Gemini ${i.geminiEnabled ? 'مفعّل' : 'معطّل'} · ${partial.length} تحتاج صلاحية`,
-    items: [
-      { name: 'Gemini AI', value: i.geminiEnabled ? 'مفعّل' : 'معطّل', status: i.geminiEnabled ? 'ok' : 'partial' },
-      { name: 'Google Drive', value: i.backupLastSuccessAt ? 'مربوط' : 'غير مؤكد', status: i.backupLastSuccessAt ? 'ok' : 'partial' },
-      ...partial.map((p) => ({ name: platformAr(p.id), value: String(p.partial), status: 'partial' as const })),
-    ],
+
+  const platformStatus: ModuleStatus = eligiblePlatforms.length === 0
+    ? 'off'
+    : connectedEligible.length === 0
+      ? 'off'
+      : connectedEligible.length < eligiblePlatforms.length || connectedPartial.length
+        ? 'partial'
+        : 'ok';
+  views.platforms = {
+    key: 'platforms',
+    status: platformStatus,
+    metric: `${connectedEligible.length} من ${eligiblePlatforms.length} قابلة للربط متصلة${noConnectorPlatforms.length ? ` · ${noConnectorPlatforms.length} بلا موصل` : ''} · ${i.publishedPosts} منشوراً${i.scheduledPosts ? ` · ${i.scheduledPosts} مجدولاً` : ''}`,
+    items: i.platforms.map((p) => ({
+      name: platformAr(p.id),
+      value: p.connected
+        ? (p.partial ? `متصل — ${p.partial}` : `متصل${typeof i.followers[p.id] === 'number' ? ` · ${i.followers[p.id]} متابع` : ''}`)
+        : p.realConnector === false
+          ? 'بلا موصل — غير متاح'
+          : 'غير مربوط — يحتاج ربطك',
+      status: p.connected ? (p.partial ? 'partial' : 'ok') : p.realConnector === false ? 'neutral' : 'partial',
+    })),
   };
+
+  const externalItems: LiveModuleView['items'] = [
+    { name: 'Gemini AI', value: i.geminiEnabled ? 'مفعّل' : 'معطّل — النظام يعمل بدونه', status: i.geminiEnabled ? 'ok' : 'partial' },
+    { name: 'Google Drive', value: i.backupLastSuccessAt ? 'مربوط' : i.backupLevel ? 'مربوط — بلا نسخة ناجحة' : 'غير مربوط', status: i.backupLastSuccessAt ? 'ok' : 'partial' },
+    ...connectedPartial.map((p) => ({ name: platformAr(p.id), value: String(p.partial), status: 'partial' as const })),
+  ];
+  views.external = {
+    key: 'external',
+    status: externalItems.some((x) => x.status === 'partial') ? 'partial' : 'ok',
+    metric: `Gemini ${i.geminiEnabled ? 'مفعّل' : 'معطّل'} · ${connectedPartial.length} تحتاج صلاحية`,
+    items: externalItems,
+  };
+
   views.gate = {
-    key: 'gate', status: 'ok', metric: i.sendModeApproval ? 'لا إرسال بلا موافقتك' : 'إرسال تلقائي مفعّل',
+    key: 'gate',
+    status: i.sendModeApproval ? 'ok' : 'partial',
+    metric: i.sendModeApproval ? 'لا إرسال بلا موافقتك' : 'إرسال تلقائي مفعّل',
     items: [
       { name: 'وضع الإرسال', value: i.sendModeApproval ? 'موافقة المالك' : 'تلقائي', status: i.sendModeApproval ? 'ok' : 'partial' },
-      { name: 'العقل التجاري', value: i.commercialEnabled ? 'مفعّل' : 'موقوف (طوارئ)', status: i.commercialEnabled ? 'ok' : 'off' },
+      { name: 'العقل التجاري', value: i.commercialEnabled ? 'مفعّل' : 'موقوف (طوارئ) — لا إرسال', status: i.commercialEnabled ? 'ok' : 'neutral' },
       { name: 'حارس الادعاءات', value: 'لا سعر/وعد غير مسجّل', status: 'ok' },
     ],
   };
-  views.automation = {
-    key: 'automation', status: i.youtubeAutoReply ? 'ok' : 'partial', metric: i.youtubeAutoReply ? 'الرد الآلي يعمل' : 'الرد الآلي على يوتيوب موقوف',
-    items: [
-      { name: 'مراقب يوتيوب', value: `${i.youtubeCycles} دورة · ${ago(i.youtubeLastPollAt, i.nowMs)}`, status: 'ok' },
-      { name: 'مراقب فيسبوك/إنستغرام', value: ago(i.metaLastPollAt, i.nowMs), status: i.metaFailing.length ? 'partial' : 'ok' },
-      { name: 'الرد الآلي', value: i.youtubeAutoReply ? 'يعمل' : 'موقوف بقرارك', status: i.youtubeAutoReply ? 'ok' : 'off' },
-      { name: 'ضغط الاستهلاك', value: i.usagePressure, status: i.usagePressure === 'normal' ? 'ok' : 'partial' },
-    ],
+
+  const connectedOf = (id: string) => i.platforms.find((p) => p.id === id)?.connected === true;
+  const watcherAge = (lastAt: string | null, cadenceMs: number | null | undefined): { status: ModuleStatus | 'neutral'; value: string } => {
+    if (!lastAt) return { status: 'partial', value: 'لم تبدأ بعد' };
+    const t = Date.parse(lastAt);
+    if (!Number.isFinite(t)) return { status: 'partial', value: 'وقت غير صالح' };
+    const cadence = typeof cadenceMs === 'number' && cadenceMs > 0 ? cadenceMs : 15 * 60000;
+    return i.nowMs - t > cadence * 3 ? { status: 'partial', value: `متأخرة ${ago(lastAt, i.nowMs)}` } : { status: 'ok', value: ago(lastAt, i.nowMs) };
   };
+  const youtubeAge = watcherAge(i.youtubeLastPollAt, i.youtubeCadenceMs);
+  const youtubeItem = connectedOf('youtube')
+    ? { name: 'مراقب يوتيوب', value: `${i.youtubeCycles} دورة · ${youtubeAge.value}`, status: youtubeAge.status }
+    : { name: 'مراقب يوتيوب', value: 'غير مربوط', status: 'neutral' as const };
+  const metaConnected = connectedOf('facebook') || connectedOf('instagram');
+  const metaAge = watcherAge(i.metaLastPollAt, i.metaCadenceMs);
+  const metaItem = !metaConnected
+    ? { name: 'مراقب فيسبوك/إنستغرام', value: 'غير مربوط', status: 'neutral' as const }
+    : i.metaFailing.length
+      ? { name: 'مراقب فيسبوك/إنستغرام', value: `متعثّرة: ${i.metaFailing.map(platformAr).join('، ')}`, status: 'partial' as const }
+      : { name: 'مراقب فيسبوك/إنستغرام', value: metaAge.value, status: metaAge.status };
+  const autoReplyItem = i.youtubeAutoReply
+    ? { name: 'الرد الآلي', value: 'يعمل', status: 'ok' as const }
+    : { name: 'الرد الآلي', value: 'موقوف بقرارك', status: 'neutral' as const };
+  const pressureItem = { name: 'ضغط الاستهلاك', value: i.usagePressure, status: i.usagePressure === 'normal' ? ('ok' as const) : ('partial' as const) };
+  const automationItems = [youtubeItem, metaItem, autoReplyItem, pressureItem];
+  const anyWatcherConnected = connectedOf('youtube') || metaConnected;
+  const automationNeedsAttention = automationItems.some((x) => x.status === 'partial');
+  views.automation = {
+    key: 'automation',
+    status: anyWatcherConnected && !automationNeedsAttention ? 'ok' : 'partial',
+    metric: !anyWatcherConnected ? 'لا مراقب مربوط — الربط مطلوب' : automationNeedsAttention ? 'دورة مراقبة تحتاج انتباهك' : i.youtubeAutoReply ? 'المراقبة تعمل والرد الآلي مفعّل' : 'المراقبة تعمل — الرد الآلي موقوف بقرارك',
+    items: automationItems,
+  };
+
   views.backup = {
-    key: 'backup', status: i.backupLevel === 'ok' ? 'ok' : i.backupLevel ? 'partial' : 'off', metric: `آخر نسخة ${ago(i.backupLastSuccessAt, i.nowMs)}`,
+    key: 'backup',
+    status: i.backupLevel === 'ok' ? 'ok' : i.backupLevel ? 'partial' : 'off',
+    metric: i.backupLevel ? `آخر نسخة ${ago(i.backupLastSuccessAt, i.nowMs)}` : 'النسخ غير مربوط — لا نسخة',
     items: [
       { name: 'حداثة النسخة', value: i.backupLevel === 'ok' ? 'ضمن 6 ساعات' : i.backupLevel ? 'متأخرة' : 'لا نسخ', status: i.backupLevel === 'ok' ? 'ok' : 'partial' },
-      { name: 'المكان', value: 'Google Drive مشفّرة', status: 'ok' },
+      { name: 'المكان', value: 'Google Drive مشفّرة', status: i.backupLastSuccessAt ? 'ok' : 'neutral' },
     ],
   };
+
+  const loopLag = typeof i.loopLagMs === 'number' ? i.loopLagMs : 0;
+  const monitorStatus: ModuleStatus = i.persistFailStreak || memoryStatus === 'off'
+    ? 'off'
+    : i.metaFailing.length || memoryStatus === 'partial' || loopLag >= 400 || i.usagePressure !== 'normal'
+      ? 'partial'
+      : 'ok';
   views.monitor = {
-    key: 'monitor', status: i.persistFailStreak || i.metaFailing.length ? 'partial' : 'ok', metric: `الذاكرة ${i.memoryMb} ميغا · يعمل منذ ${Math.round(i.uptimeSec / 60)} د`,
+    key: 'monitor',
+    status: monitorStatus,
+    metric: `الذاكرة ${i.memoryMb}/${memoryLimit} ميغا · يعمل منذ ${Math.round(i.uptimeSec / 60)} د${i.usagePressure !== 'normal' ? ` · ضغط ${i.usagePressure}` : ''}`,
     items: [
-      { name: 'الخادم', value: `يعمل · ${i.memoryMb}/512 ميغا`, status: i.memoryMb > 420 ? 'partial' : 'ok' },
+      { name: 'الخادم', value: `${i.memoryMb}/${memoryLimit} ميغا`, status: memoryStatus },
+      ...(loopLag > 0 ? [{ name: 'تأخّر الحلقة', value: `${loopLag}ms`, status: loopLag >= 400 ? ('partial' as const) : ('ok' as const) }] : []),
       { name: 'قراءة التعليقات', value: i.metaFailing.length ? `متعثّرة: ${i.metaFailing.map(platformAr).join('، ')}` : 'سليمة', status: i.metaFailing.length ? 'partial' : 'ok' },
       { name: 'الحفظ', value: i.persistFailStreak ? `${i.persistFailStreak} فشل متتالٍ` : 'سليم', status: i.persistFailStreak ? 'off' : 'ok' },
+      { name: 'ضغط الخطة', value: i.usagePressure, status: i.usagePressure === 'normal' ? 'ok' : 'partial' },
     ],
   };
+
+  const backend = i.storageBackend || (i.tls === 'file' ? 'file' : 'postgres');
+  const tlsOk = backend === 'file' || i.tls === 'verified';
   views.storage = {
-    key: 'storage', status: !i.storageHealthy || i.persistFailStreak ? 'off' : i.tls === 'verified' ? 'ok' : 'partial',
-    metric: i.tls === 'verified' ? 'مشفّر وموثّق الشهادة' : 'اتصال بلا تحقق من الشهادة',
+    key: 'storage',
+    status: !i.storageHealthy || i.persistFailStreak ? 'off' : tlsOk ? 'ok' : 'partial',
+    metric: backend === 'file' ? 'تخزين ملف محلي — لا TLS' : i.tls === 'verified' ? 'مشفّر وموثّق الشهادة' : 'اتصال بلا تحقق من الشهادة',
     items: [
-      { name: 'الاتصال', value: i.tls === 'verified' ? 'TLS إلزامي' : String(i.tls || '—'), status: i.tls === 'verified' ? 'ok' : 'partial' },
+      { name: 'الاتصال', value: backend === 'file' ? 'تخزين ملف محلي' : i.tls === 'verified' ? 'TLS إلزامي' : String(i.tls || '—'), status: backend === 'file' ? 'neutral' : i.tls === 'verified' ? 'ok' : 'partial' },
       { name: 'كتابات منفّذة', value: String(i.writesDone), status: 'neutral' },
       { name: 'كتابات مدموجة (موفّرة)', value: String(i.writesCoalesced), status: 'ok' },
     ],
   };
+
   views.memory = {
-    key: 'memory', status: measuredAll && measuredOk < measuredAll ? 'partial' : 'ok', metric: `${measuredOk} من ${measuredAll} منشوراً مقاساً`,
-    items: i.measured.map((m) => ({ name: platformAr(m.platform), value: `${m.ok} / ${m.total}`, status: m.total === 0 ? 'neutral' : m.ok === m.total ? 'ok' : m.ok === 0 ? 'off' : 'partial' })),
+    key: 'memory',
+    status: measuredAll === 0 ? 'partial' : measuredOk < measuredAll ? 'partial' : 'ok',
+    metric: measuredAll ? `${measuredOk} من ${measuredAll} منشوراً مقاساً` : 'لا منشورات للقياس بعد',
+    items: i.measured.length
+      ? i.measured.map((m) => ({ name: platformAr(m.platform), value: `${m.ok} / ${m.total}`, status: m.total === 0 ? 'neutral' : m.ok === m.total ? 'ok' : m.ok === 0 ? 'off' : 'partial' }))
+      : [{ name: 'سجل الأداء', value: 'لا منشورات للقياس بعد', status: 'neutral' }],
   };
+
   views.products = {
-    key: 'products', status: i.products > 0 ? 'ok' : 'off', metric: `${i.products} منتجاً · المتوفر ${i.productsInStock}`,
+    key: 'products',
+    status: i.products > 0 ? 'ok' : 'off',
+    metric: `${i.products} منتجاً · المتوفر ${i.productsInStock}`,
     items: [
-      { name: 'المنتجات', value: String(i.products), status: 'ok' },
-      { name: 'المتوفر', value: String(i.productsInStock), status: 'ok' },
+      { name: 'المنتجات', value: String(i.products), status: i.products > 0 ? 'ok' : 'neutral' },
+      { name: 'المتوفر', value: String(i.productsInStock), status: i.products > 0 ? 'ok' : 'neutral' },
     ],
   };
+
   views.customers = {
-    key: 'customers', status: i.metaFailing.length ? 'partial' : 'ok', metric: `${i.inbound} تعليقاً ورسالة · ${i.inquiries24h} استفسار اليوم`,
+    key: 'customers',
+    status: i.metaFailing.length ? 'partial' : 'ok',
+    metric: `${i.inbound} تعليقاً ورسالة · ${i.inquiries24h} استفساراً آخر 24 ساعة`,
     items: [
       { name: 'الوارد من المنصات', value: String(i.inbound), status: 'neutral' },
       { name: 'استفسارات آخر 24 ساعة', value: String(i.inquiries24h), status: 'neutral' },

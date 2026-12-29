@@ -6476,6 +6476,36 @@ add('watcher-advisory-not-authority',
     read('src/components/live/LiveBrainRoom.tsx').includes('feGaussianBlur'),
     'غرفة العقل الحية v2: رؤى الزبائن والنشر ومقاييس الخادم الحقيقية، توهّج SVG، وتصغير متجاوب للهاتف بلا قصّ');
 
+  // 11m) صدق غرفة العقل: لا قسم أخضر بلا دليل، ولا «منشور» بلا معرّف مزوّد، ولا «فشل نسخ» بلا Drive.
+  add('live-brain-room-honest-status',
+    read('engine/ops/liveRoom.ts').includes("views.auth = { key: 'auth', status: 'partial'") &&
+    read('engine/ops/liveRoom.ts').includes('const memoryStatus: ModuleStatus = memoryPct >= 0.95') &&
+    read('engine/ops/liveRoom.ts').includes("name: 'الرد الآلي', value: 'موقوف بقرارك'") &&
+    server.includes('ownerEmailReady:') &&
+    server.includes('publishedPosts: new Set(publishedRecords.map') &&
+    server.includes('scheduledPosts: new Set(scheduledRecords.map') &&
+    server.includes('&& r?.state === "published");\n  const publishedIds') &&
+    server.includes('const okRecord = (r: any) => Boolean(r?.providerPostId || r?.externalVideoId) && r?.state === "published";') &&
+    read('src/components/live/LiveBrainRoom.tsx').includes('const eligiblePlats = plats.filter((p) => p.realConnector !== false);'),
+    'غرفة العقل: المصادقة والمراقبة والنسخ تُحكم بحقائقها، والمجدول لا يُعدّ منشوراً، والمقام للمنصات القابلة للربط، والموقوف بقرار المالك ليس عطلاً');
+
+  add('dr-unconfigured-not-failure',
+    read('engine/dr/routes.ts').includes("if (!control().driveRefreshToken && trigger !== 'manual') return { outcome: 'skipped', reason: 'not_configured' };") &&
+    server.includes('if (fresh && fresh.level !== "ok" && drControl.driveRefreshToken)') &&
+    server.includes('if (!drControl.driveRefreshToken) return; // لا نسخ مهيّأة إطلاقاً') &&
+    server.includes('backupLevel: drControl.driveRefreshToken && fresh ? fresh.level : null') &&
+    read('engine/ops/engineerPatrol.ts').includes("!f.driveAuthorized ? { status: 'skip', detail: 'لا تفويض — لا نسخ' }"),
+    'غياب Drive = غير مهيّأ لا فشل: لا دورة مجدولة، لا عطل، لا تنبيه «نسخة متأخرة»، ولا استيقاظ Neon');
+
+  add('owner-alerts-no-hidden-or-raw',
+    server.includes('commercialDrafts.filter((d:any)=>d.status==="pending").length + outboundApprovals.filter((r) => r.status === "pending").length') &&
+    server.includes('title:`قراءة تعليقات ${platformAr(pf)} متوقفة`') &&
+    server.includes('case "social_escalation":') && server.includes('case "brain_escalation":') &&
+    server.includes('title:"استفسارات بلا متابعة"') &&
+    server.includes('const emailChannelClaim = ownerEmailProviderReady ?') &&
+    server.includes('&& !notificationCauseCleared(n))).length;'),
+    'شريط الإنذار يعدّ كل ما ينتظر المالك، ويسمّي المنصة بالعربية، ويغلق تصعيداته عند الحل، ولا يسمّي المسجّل قديماً «جديداً»، ولا يدّعي قناة بريد غير مضبوطة');
+
   add('final-root-sweep-wiring',
     read('package.json').includes('npm run test:final-sweep') &&
     read('src/components/common/Header.tsx').includes('apiService.getNotifications()') &&
