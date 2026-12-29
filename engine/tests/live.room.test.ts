@@ -65,10 +65,13 @@ check('★ المنصة بلا موصل لا تُحسب في المقام ولا
 check('★ الرد الآلي الموقوف بقرارك ليس عطلاً', v.automation.status === 'ok' && v.automation.items.some((x) => x.name === 'الرد الآلي' && x.status === 'neutral'));
 check('★ لا مراقب مربوط ⇒ الأتمتة تحتاج ربطاً لا «تعمل»', (() => { const x = buildLiveModules({ ...base, platforms: base.platforms.map((p) => ({ ...p, connected: false })) }); return x.automation.status === 'partial' && x.automation.metric === 'لا مراقب مربوط — الربط مطلوب'; })());
 check('المالك: 4 ردود تنتظره', v.owner.metric.includes('4'));
+check('★ نافذة الزبائن تسمّي النطاق 24 ساعة', v.customers.metric.includes('آخر 24 ساعة'));
+check('★ Telegram وحده قناة تنبيه كافية', (() => { const x = buildLiveModules({ ...base, pendingReplies: 0, ownerEmailAlerts: false, ownerTelegram: true }); return x.owner.status === 'ok' && !x.owner.metric.includes('قناة التنبيه ناقصة'); })());
 check('★ التخزين الموثّق ⇒ يعمل', v.storage.status === 'ok');
 check('★ فشل الحفظ ⇒ التخزين متوقف', buildLiveModules({ ...base, persistFailStreak: 3 }).storage.status === 'off');
 check('★ تخزين ملف محلي لا يُعلن «اتصالاً بلا تحقق»', buildLiveModules({ ...base, tls: 'file', storageBackend: 'file' }).storage.status === 'ok');
 check('الذاكرة: 50 من 61 مقاساً', v.memory.metric.startsWith('50 من 61'));
+check('★ لا منشورات للقياس ⇒ الذاكرة ليست خضراء', buildLiveModules({ ...base, measured: [] }).memory.status === 'partial');
 check('لا نسخ ⇒ النسخ متوقف', buildLiveModules({ ...base, backupLevel: null, backupLastSuccessAt: null }).backup.status === 'off');
 check('★ الذاكرة قرب الحد ⇒ المراقبة ليست خضراء', buildLiveModules({ ...base, memoryMb: 500 }).monitor.status === 'off' && buildLiveModules({ ...base, memoryMb: 450 }).monitor.status === 'partial');
 check('★ تأخّر الحلقة ⇒ المراقبة جزئية', buildLiveModules({ ...base, loopLagMs: 500 }).monitor.status === 'partial');
@@ -89,6 +92,8 @@ check('★ التحليلات: verifiedPublished لا يعدّ المجدول', 
 check('★ التحليلات: الاتصال يحتاج providerVerified', server.includes('connected: platformConnections.get(p.id)?.status === "connected" && platformConnections.get(p.id)?.providerVerified === true,'));
 check('★ تنبيهات الردود تعدّ الردود الجاهزة على المنصات أيضاً', server.includes('commercialDrafts.filter((d:any)=>d.status==="pending").length + outboundApprovals.filter((r) => r.status === "pending").length'));
 check('★ تنبيه قراءة التعليقات يذكر المنصة بالعربية', server.includes('title:`قراءة تعليقات ${platformAr(pf)} متوقفة`'));
+check('★ فشل قراءة منصة غير مربوطة لا يلوّن المراقبة', server.includes('const connectedNow = new Set(connectedPlatformIds());') && server.includes('connectedNow.has(p) && Number(st?.consecutiveErrors'));
+check('★ تنبيه قراءة التعليقات لا يظهر لمنصة غير مربوطة', server.includes('const alertsConnectedNow = new Set(connectedPlatformIds());') && server.includes('alertsConnectedNow.has(pf) && Number(st?.consecutiveErrors'));
 check('★ تنبيه Telegram لا يدّعي أن البريد يعمل بلا مزوّد', server.includes('const emailChannelClaim = ownerEmailProviderReady ? "التنبيه بالبريد يعمل" : "البريد غير مضبوط أيضاً";'));
 check('★ التنبيهات الحرجة لا تعدّ ما زال سببه', server.includes('&& !notificationCauseCleared(n))).length;'));
 check('★ الغرفة تغذّي حقائق المصادقة الحقيقية', server.includes('sessionSecretSource: SESSION_SECRET_SOURCE,') && server.includes('activeOwnerAccounts: serverUsers.filter((u) => u.role === "owner" && u.active !== false).length') && server.includes('ownerEmailReady:'));
@@ -101,6 +106,7 @@ check('اللقطة من الذاكرة بلا استعلام قاعدة', !/app
 // 6) الواجهة
 const ui = read('src/components/live/LiveBrainRoom.tsx');
 check('★ مؤشر المنصات لا يعدّ بلا موصل في المقام', ui.includes('const eligiblePlats = plats.filter((p) => p.realConnector !== false);') && ui.includes("eligiblePlats.length ? fmt(eligiblePlats.length) : '—'"));
+check('★ بطاقة المنصة بلا موصل محايدة لا حمراء', ui.includes('const noConnector = p.realConnector === false;') && ui.includes('noConnector ? STATUS_COLOR.neutral : STATUS_COLOR.off'));
 check('★ استطلاع حقيقي للخادم', ui.includes('apiService.getLiveRoom(lastIdRef.current)') && ui.includes('const POLL_MS = 4000;'));
 check('★ نبضة لكل حدث على خط قسمه', ui.includes('lbr-burst') && ui.includes('offsetPath'));
 check('يتوقف عند إخفاء الصفحة', ui.includes("document.visibilityState === 'visible'"));

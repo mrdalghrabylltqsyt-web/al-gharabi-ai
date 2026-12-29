@@ -1735,19 +1735,20 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
               {/* في الشاشة الحية: عمودان متجاوران بدل قائمة طويلة، لتوفير الارتفاع. */}
               <div style={dense ? { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', columnGap: 14 } : undefined}>
               {plats.map((p: any) => {
-                const c = p.connected ? (p.partial ? STATUS_COLOR.partial : STATUS_COLOR.ok) : STATUS_COLOR.off;
-                const txt = p.connected ? (p.partial ? `متصل — ${p.partial}` : `متصل${typeof p.followers === 'number' ? ` · ${fmt(p.followers)}` : ''}`) : 'غير مربوط';
+                const noConnector = p.realConnector === false;
+                const c = p.connected ? (p.partial ? STATUS_COLOR.partial : STATUS_COLOR.ok) : noConnector ? STATUS_COLOR.neutral : STATUS_COLOR.off;
+                const txt = p.connected ? (p.partial ? `متصل — ${p.partial}` : `متصل${typeof p.followers === 'number' ? ` · ${fmt(p.followers)}` : ''}`) : noConnector ? 'بلا موصل — غير متاح' : 'غير مربوط';
                 const caps: string[] = Array.isArray(p.capabilities) ? p.capabilities : [];
                 const capText = caps.length ? caps.map((k) => CAP_AR[k] || k).join(' · ') : 'لا قدرات نشر/تعليق معلنة';
                 const capBadge = caps.length ? `${caps.length} قدرة` : 'بلا قدرات';
                 return (
                   <button type="button" key={p.id} data-station={p.connected ? 'check:platforms.token,platforms.expiry,platforms.reauth' : 'check:platforms.verified'} data-st-name={PLATFORM_AR[p.id] || p.id}
                     onClick={() => goto(platformDestination(p.id))}
-                    title={`${capText}${p.realConnector ? '' : ' · لا موصل إرسال فعلي في الكود'}`}
-                    aria-label={p.connected ? `افتح ربط ${PLATFORM_AR[p.id] || p.id} وحالته — ${capBadge}` : `اربط ${PLATFORM_AR[p.id] || p.id} — غير مربوط · ${capBadge}`}
+                    title={`${capText}${noConnector ? ' · لا موصل إرسال فعلي في الكود' : ''}`}
+                    aria-label={p.connected ? `افتح ربط ${PLATFORM_AR[p.id] || p.id} وحالته — ${capBadge}` : noConnector ? `${PLATFORM_AR[p.id] || p.id} بلا موصل إرسال فعلي — غير متاح` : `اربط ${PLATFORM_AR[p.id] || p.id} — غير مربوط · ${capBadge}`}
                     style={{ display: 'flex', width: '100%', background: 'transparent', border: 0, color: 'inherit', font: 'inherit', textAlign: 'right', cursor: 'pointer', minHeight: 44, justifyContent: 'space-between', alignItems: dense ? 'flex-start' : 'center', flexDirection: dense ? 'column' : 'row', gap: dense ? 2 : 8, padding: dense ? '6px 0' : '7px 0', borderBottom: '1px solid rgba(27,37,80,.6)', fontSize: dense ? 12 : 13 }}>
                     <span style={{ color: PLATFORM_COLOR[p.id] || '#E7ECF8', fontWeight: 600 }}>{PLATFORM_AR[p.id] || p.id}</span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: c, textAlign: 'left', flexWrap: 'wrap' }}><span className={p.connected && !p.partial ? '' : 'lbr-blink'} style={{ width: 8, height: 8, flex: 'none', borderRadius: '50%', background: c, boxShadow: `0 0 8px ${c}` }} />{txt}<span style={{ fontSize: 10, color: '#7C89AD' }}>· {capBadge}</span>{!p.connected && <span style={{ fontSize: 10, color: '#93A1C3' }}> · اربط الآن ←</span>}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: c, textAlign: 'left', flexWrap: 'wrap' }}><span className={p.connected && !p.partial ? '' : 'lbr-blink'} style={{ width: 8, height: 8, flex: 'none', borderRadius: '50%', background: c, boxShadow: `0 0 8px ${c}` }} />{txt}<span style={{ fontSize: 10, color: '#7C89AD' }}>· {capBadge}</span>{!p.connected && !noConnector && <span style={{ fontSize: 10, color: '#93A1C3' }}> · اربط الآن ←</span>}</span>
                   </button>
                 );
               })}

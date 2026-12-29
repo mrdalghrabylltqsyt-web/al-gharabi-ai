@@ -16791,7 +16791,9 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
   });
   const publishedRecords = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated && (r?.providerPostId || r?.externalVideoId) && r?.state === "published");
   const scheduledRecords = (((workspace as any).publishRecords || []) as any[]).filter((r) => !r?.simulated && (r?.providerPostId || r?.externalVideoId) && r?.state === "scheduled");
-  const metaFailing = Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>).filter(([, st]) => Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES).map(([p]) => p);
+  // فشل قراءة منصة غير مربوطة الآن أثر تاريخي لا عطل قائم؛ لا يُلوّن المراقبة.
+  const connectedNow = new Set(connectedPlatformIds());
+  const metaFailing = Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>).filter(([p, st]) => connectedNow.has(p) && Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES).map(([p]) => p);
   const fresh = (() => { try { return backupFreshness(drControl.driveAutoBackup, nowMs); } catch { return null; } })();
   const pressure = (() => { try { return String(currentUsagePressure().level || "normal"); } catch { return "normal"; } })();
   const cadence = {
@@ -20822,8 +20824,9 @@ function buildSystemAlerts(): any[] {
   // عدّ مسودات العقل وحدها كان يُخفي جزءاً من قائمة الانتظار في الشريط العلوي.
   const pendingReplies = commercialDrafts.filter((d:any)=>d.status==="pending").length + outboundApprovals.filter((r) => r.status === "pending").length;
   if (pendingReplies) alerts.push({ id:"pending-replies", severity:"warning", title:"ردود زبائن بانتظار موافقتك", detail:`${pendingReplies} رد جاهز لزبائن حقيقيين — افتح «صندوق الزبائن» للموافقة أو التعديل.` });
+  const alertsConnectedNow = new Set(connectedPlatformIds());
   for (const [pf, st] of Object.entries(((metaPollingState as any)?.platformStats || {}) as Record<string, any>)) {
-    if (Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES) alerts.push({ id:`ingest-${pf}`, severity:"warning", title:`قراءة تعليقات ${platformAr(pf)} متوقفة`, detail:`فشلت ${st.consecutiveErrors} دورات متتالية (${String(st.lastErrorCode || "خطأ")}). قد يلزم إعادة ربط المنصة.` });
+    if (alertsConnectedNow.has(pf) && Number(st?.consecutiveErrors || 0) >= META_READ_FAIL_WARN_CYCLES) alerts.push({ id:`ingest-${pf}`, severity:"warning", title:`قراءة تعليقات ${platformAr(pf)} متوقفة`, detail:`فشلت ${st.consecutiveErrors} دورات متتالية (${String(st.lastErrorCode || "خطأ")}). قد يلزم إعادة ربط المنصة.` });
   }
   if ((storageAdapter as any).tlsStatus?.result === "fallback_unverified") alerts.push({ id:"db-tls", severity:"warning", title:"اتصال قاعدة البيانات بلا تحقق من الشهادة", detail:`رُفضت شهادة TLS (${String((storageAdapter as any).tlsStatus?.errorCode || "")}) فعاد الاتصال للوضع القديم كي لا يتوقف المشروع — يحتاج مراجعة.` });
   if (persistStats.failStreak > 0) alerts.push({ id:"storage-failing", severity: persistStats.failStreak >= STORAGE_FAILING_ALERT_STREAK ? "critical" : "warning", title:"حفظ البيانات يفشل", detail:`${persistStats.failStreak} كتابة متتالية فشلت منذ ${persistStats.failingSince || "—"} (${String(lastPersistError || "خطأ")}).` });

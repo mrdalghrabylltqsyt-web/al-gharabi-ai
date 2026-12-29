@@ -254,7 +254,7 @@ export function buildLiveModules(i: LiveRoomInput): Record<LiveModuleKey, LiveMo
   views.core = { key: 'core', status: i.brainLastSuccessAt ? 'ok' : 'partial', metric: `دورات العقل ${i.brainCycles}`, items: [] };
 
   const ownerEmailReady = i.ownerEmailReady ?? i.ownerEmailAlerts;
-  const ownerChannelOk = i.ownerEmailAlerts && (ownerEmailReady || i.ownerTelegram);
+  const ownerChannelOk = (i.ownerEmailAlerts && ownerEmailReady) || i.ownerTelegram;
   views.owner = {
     key: 'owner',
     status: i.pendingReplies > 0 || !ownerChannelOk ? 'partial' : 'ok',
@@ -423,7 +423,7 @@ export function buildLiveModules(i: LiveRoomInput): Record<LiveModuleKey, LiveMo
 
   views.memory = {
     key: 'memory',
-    status: measuredAll && measuredOk < measuredAll ? 'partial' : 'ok',
+    status: measuredAll === 0 ? 'partial' : measuredOk < measuredAll ? 'partial' : 'ok',
     metric: measuredAll ? `${measuredOk} من ${measuredAll} منشوراً مقاساً` : 'لا منشورات للقياس بعد',
     items: i.measured.length
       ? i.measured.map((m) => ({ name: platformAr(m.platform), value: `${m.ok} / ${m.total}`, status: m.total === 0 ? 'neutral' : m.ok === m.total ? 'ok' : m.ok === 0 ? 'off' : 'partial' }))
@@ -443,7 +443,7 @@ export function buildLiveModules(i: LiveRoomInput): Record<LiveModuleKey, LiveMo
   views.customers = {
     key: 'customers',
     status: i.metaFailing.length ? 'partial' : 'ok',
-    metric: `${i.inbound} تعليقاً ورسالة · ${i.inquiries24h} استفسار اليوم`,
+    metric: `${i.inbound} تعليقاً ورسالة · ${i.inquiries24h} استفساراً آخر 24 ساعة`,
     items: [
       { name: 'الوارد من المنصات', value: String(i.inbound), status: 'neutral' },
       { name: 'استفسارات آخر 24 ساعة', value: String(i.inquiries24h), status: 'neutral' },
