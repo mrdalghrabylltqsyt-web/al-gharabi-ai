@@ -63,6 +63,7 @@ check('★ كل الأقسام الثلاثة عشر موجودة', LIVE_MODULE_
 check('★ المنصات جزئية (غير مربوطة + صلاحية ناقصة)', v.platforms.status === 'partial' && v.platforms.metric.startsWith('3 من 4'));
 check('★ المنصة بلا موصل لا تُحسب في المقام ولا تُعلن عطلاً', v.platforms.metric.includes('1 بلا موصل') && v.platforms.items.find((x) => x.name === 'X')?.status === 'neutral');
 check('★ الرد الآلي الموقوف بقرارك ليس عطلاً', v.automation.status === 'ok' && v.automation.items.some((x) => x.name === 'الرد الآلي' && x.status === 'neutral'));
+check('★ لا مراقب مربوط ⇒ الأتمتة تحتاج ربطاً لا «تعمل»', (() => { const x = buildLiveModules({ ...base, platforms: base.platforms.map((p) => ({ ...p, connected: false })) }); return x.automation.status === 'partial' && x.automation.metric === 'لا مراقب مربوط — الربط مطلوب'; })());
 check('المالك: 4 ردود تنتظره', v.owner.metric.includes('4'));
 check('★ التخزين الموثّق ⇒ يعمل', v.storage.status === 'ok');
 check('★ فشل الحفظ ⇒ التخزين متوقف', buildLiveModules({ ...base, persistFailStreak: 3 }).storage.status === 'off');

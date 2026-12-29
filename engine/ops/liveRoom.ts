@@ -370,11 +370,12 @@ export function buildLiveModules(i: LiveRoomInput): Record<LiveModuleKey, LiveMo
     : { name: 'الرد الآلي', value: 'موقوف بقرارك', status: 'neutral' as const };
   const pressureItem = { name: 'ضغط الاستهلاك', value: i.usagePressure, status: i.usagePressure === 'normal' ? ('ok' as const) : ('partial' as const) };
   const automationItems = [youtubeItem, metaItem, autoReplyItem, pressureItem];
+  const anyWatcherConnected = connectedOf('youtube') || metaConnected;
   const automationNeedsAttention = automationItems.some((x) => x.status === 'partial');
   views.automation = {
     key: 'automation',
-    status: automationNeedsAttention ? 'partial' : 'ok',
-    metric: automationNeedsAttention ? 'دورة مراقبة تحتاج انتباهك' : i.youtubeAutoReply ? 'المراقبة تعمل والرد الآلي مفعّل' : 'المراقبة تعمل — الرد الآلي موقوف بقرارك',
+    status: anyWatcherConnected && !automationNeedsAttention ? 'ok' : 'partial',
+    metric: !anyWatcherConnected ? 'لا مراقب مربوط — الربط مطلوب' : automationNeedsAttention ? 'دورة مراقبة تحتاج انتباهك' : i.youtubeAutoReply ? 'المراقبة تعمل والرد الآلي مفعّل' : 'المراقبة تعمل — الرد الآلي موقوف بقرارك',
     items: automationItems,
   };
 
