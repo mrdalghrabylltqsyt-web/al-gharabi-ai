@@ -26683,6 +26683,10 @@ function platformPublishesAsDraft(platformId: string): boolean {
   return false;
 }
 
+/**
+ * كل منصة في السجل تُمرَّر بحقائقها — لا قائمة أسماء ولا عدد ثابت، فأي منصة
+ * تُربط لاحقاً (سادسة/سابعة...) تظهر في الخطة تلقائياً بلا تعديل كود.
+ */
 function launchPlatformFacts(): LaunchPlatformFact[] {
   return SUPPORTED_PLATFORMS.map((p: any) => {
     const conn: any = effectivePlatformConnection(p.id);
@@ -26768,7 +26772,6 @@ function buildLaunchPlanForProduct(product: any): ProductLaunchPlan {
     audienceTopics: audience.topics,
     audienceSampleSize: audience.sampleSize,
     nowMs: Date.now(),
-    maxPlatforms: 3,
   });
 }
 

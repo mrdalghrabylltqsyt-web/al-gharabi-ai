@@ -174,6 +174,8 @@ function startApp(port: number): { proc: ChildProcess; log: () => string } {
     // Graph API وهمي محلي: نفس شكل الردود بلا شبكة خارجية وبلا رموز حقيقية.
     FACEBOOK_GRAPH_API_BASE: stubProvider.base,
     PLATFORM_TOKEN_ENCRYPTION_KEY: TOKEN_KEY,
+    // رمز بوت وهمي: يجعل Telegram «متصلاً مهيّأً» في خطة الإطلاق بلا أي تسليم حقيقي.
+    TELEGRAM_BOT_TOKEN: '7654321:test-bot-token-not-real',
   };
   delete env.GEMINI_API_KEY; delete env.DATABASE_URL; delete env.RESEND_API_KEY;
   const proc = spawn(process.execPath, [tsxCli, serverEntry], { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
@@ -219,7 +221,7 @@ async function run(): Promise<void> {
 
   const port = await reserveFreePort();
   const base = `http://127.0.0.1:${port}`;
-  const app = startApp(port);
+  let app = startApp(port);
   try {
     check('الخادم يقلع', await waitForHealth(base), app.log().slice(0, 600));
     const owner = await login(base);
@@ -245,6 +247,15 @@ async function run(): Promise<void> {
     check('توقيت افتراضي معلن بلا عيّنة', plan.platforms.filter((p: any) => p.selected).every((p: any) => p.timing.basis === 'default_unverified'));
     check('النطاق الجغرافي غير قابل للاستهداف', plan.geo.targetable === false);
     check('لا ادعاء جمهور بلا عيّنة', plan.audience.status === 'insufficient_sample');
+
+    group('2b) كل منصة تُعرض بحالتها (لا سقف ولا اختفاء)');
+    check('كل منصات السجل العشر تظهر في الخطة', plan.platforms.length === 10, String(plan.platforms.length));
+    check('ثلاث منصات متصلة معلنة', plan.platformSummary.connected === 3, JSON.stringify(plan.platformSummary));
+    check('يوتيوب غير المربوط يظهر بسبب واضح', plan.platforms.find((p: any) => p.platform === 'youtube')?.readiness === 'not_connected');
+    check('X يظهر «نشر غير مدعوم» بلا ادعاء', plan.platforms.find((p: any) => p.platform === 'x')?.readiness === 'publish_unsupported');
+    check('واتساب يظهر «نشر غير مدعوم» (قناة رسائل لا نشر)', plan.platforms.find((p: any) => p.platform === 'whatsapp')?.readiness === 'publish_unsupported');
+    check('كل منصة غير مختارة تحمل سبباً وإجراءً', plan.platforms.filter((p: any) => !p.selected).every((p: any) => String(p.reasonAr || '').length > 10 && String(p.setupActionAr || '').length > 5));
+    check('العدّاد يطابق الاختيار', plan.platformSummary.selected === plan.selectedPlatforms.length, JSON.stringify(plan.platformSummary));
 
     group('3) الإطلاق يُنشئ مسودات مراجعة بوسائط صحيحة');
     const launchRes = await ownerApi('/api/owner/products/p1/launch', { method: 'POST', body: {} });
@@ -337,6 +348,33 @@ async function run(): Promise<void> {
     check('التنبيه محفوظ على القرص مع المنصة', queued.length >= 1 && queued[0].platform === 'facebook', JSON.stringify(controlRaw?.ownerAlerts || {}).slice(0, 300));
     check('التنبيه يحمل إجراء المالك (مكالمة)', String(queued[0]?.snippet || '').includes('اتصل'), String(queued[0]?.snippet || ''));
     check('لا تكرار لنفس البصمة', queued.length <= 1, String(queued.length));
+
+    group('9) منصات تُربط لاحقاً تظهر تلقائياً بلا تعديل كود');
+    await kill(app.proc);
+    const statePath = join(stateDir, '.gharabi-state.json');
+    const persisted = JSON.parse(readFileSync(statePath, 'utf8'));
+    const added = [
+      { platform: 'threads', accountName: '@algharabi_threads' },
+      { platform: 'telegram', accountName: '@algharabi_channel' },
+      { platform: 'google_business', accountName: 'معرض الغرابي' },
+    ];
+    persisted.platformConnections = [
+      ...(Array.isArray(persisted.platformConnections) ? persisted.platformConnections : []).filter((c: any) => !added.some((a) => a.platform === c?.platform)),
+      ...added.map((a) => ({ platform: a.platform, status: 'connected', accountId: `${a.platform}-1`, accountName: a.accountName, connectedAt: new Date().toISOString(), providerVerified: true })),
+    ];
+    writeFileSync(statePath, JSON.stringify(persisted), 'utf8');
+    app = startApp(port);
+    check('الخادم يعيد الإقلاع بالاتصالات الجديدة', await waitForHealth(base), app.log().slice(0, 600));
+    const ownerAfter = await login(base);
+    const apiAfter = client(base, ownerAfter);
+    const planAfterRes = await apiAfter('/api/owner/products/p1/launch-plan');
+    const planAfter = planAfterRes.body.plan;
+    check('الخطة تُبنى بعد إعادة الإقلاع', planAfterRes.status === 200 && planAfter?.status === 'ready', JSON.stringify(planAfterRes.body).slice(0, 200));
+    check('المنصات الثلاث الجديدة ظهرت واختيرت تلقائياً', added.every((a) => planAfter.selectedPlatforms.includes(a.platform)), JSON.stringify(planAfter.selectedPlatforms));
+    check('الاختيار تجاوز خمس منصات بلا سقف', planAfter.selectedPlatforms.length === 6, JSON.stringify(planAfter.selectedPlatforms));
+    check('خمس منصات نشر عام + تيك توك كمسودة فقط', planAfter.platformSummary.readyPublic === 5 && planAfter.platformSummary.readyDraftOnly === 1, JSON.stringify(planAfter.platformSummary));
+    check('يوتيوب غير المربوط يبقى مرئياً بحالته', planAfter.platforms.find((p: any) => p.platform === 'youtube')?.readiness === 'not_connected');
+    check('كل منصات السجل العشر مرئية بعد الربط', planAfter.platforms.length === 10, String(planAfter.platforms.length));
   } finally {
     await kill(app.proc);
     // إغلاق المزوّد الوهمي: مقبس مفتوح يُبقي حلقة Node حيّة فيتعلّق `npm test` بلا نهاية.

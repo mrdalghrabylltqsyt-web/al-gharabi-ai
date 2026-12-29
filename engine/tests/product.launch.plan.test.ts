@@ -96,10 +96,61 @@ const draftOnly = platform({ platform: 'tiktok', displayName: 'تيك توك', r
 const withDraftOnly = buildProductLaunchPlan({
   ...baseInput,
   platforms: [draftOnly, FB, IG],
-  maxPlatforms: 2,
 });
-check('منصة «رفع كمسودة» لا تُقدَّم على منصة نشر عام', !withDraftOnly.selectedPlatforms.includes('tiktok'), JSON.stringify(withDraftOnly.selectedPlatforms));
+check('منصة «رفع كمسودة» تُرتَّب بعد كل منصات النشر العام', withDraftOnly.selectedPlatforms[withDraftOnly.selectedPlatforms.length - 1] === 'tiktok', JSON.stringify(withDraftOnly.selectedPlatforms));
+check('منصة «رفع كمسودة» تُختار بلا سقف لكن بحالة صريحة', withDraftOnly.platforms.find((p) => p.platform === 'tiktok')?.readiness === 'ready_draft_only');
 check('سبب الاستبعاد يعلن أنها مسودة داخل التطبيق', String(withDraftOnly.platforms.find((p) => p.platform === 'tiktok')?.reasonAr || '').includes('مسودة'));
+
+group('2b) لا سقف عددي: 2 و5 و6 و8 منصات جاهزة');
+/** يبني منصة جاهزة للنشر العام برقم متسلسل (لا أسماء ثابتة في الكود). */
+const readyPlatform = (n: number) => platform({ platform: `p${n}`, displayName: `منصة ${n}` });
+const caps: Array<[number, number]> = [[2, 2], [5, 5], [6, 6], [8, 8]];
+for (const [count, expected] of caps) {
+  const many = buildProductLaunchPlan({ ...baseInput, platforms: Array.from({ length: count }, (_, i) => readyPlatform(i + 1)) });
+  check(`${count} منصة جاهزة ⇒ ${expected} مختارة (بلا سقف)`, many.selectedPlatforms.length === expected, JSON.stringify(many.selectedPlatforms));
+  check(`${count} منصة جاهزة ⇒ كلها مختارة`, many.platforms.every((p) => p.selected), JSON.stringify(many.platforms.map((p) => [p.platform, p.selected])));
+  check(`${count} منصة جاهزة ⇒ العدّاد يطابق الاختيار`, many.platformSummary.selected === expected && many.platformSummary.readyPublic === expected, JSON.stringify(many.platformSummary));
+  const slots = many.platforms.map((p) => p.timing.plannedAtIso);
+  check(`${count} منصة ⇒ المواعيد متباعدة بلا تزامن`, new Set(slots).size === slots.length, JSON.stringify(slots));
+  check(`${count} منصة ⇒ المواعيد في المستقبل وفي اليوم نفسه`, many.platforms.every((p) => Date.parse(p.timing.plannedAtIso) >= NOW + MIN_LEAD_TIME_MS - 1000 && p.timing.plannedAtWall.includes('T')), JSON.stringify(slots));
+  check(`${count} منصة ⇒ المواعيد لا تتجاوز منتصف الليل`, many.platforms.every((p) => Number(p.timing.plannedAtWall.slice(11, 13)) >= DEFAULT_PUBLISH_HOUR), JSON.stringify(many.platforms.map((p) => p.timing.plannedAtWall)));
+}
+
+// منصة تُضاف لاحقاً (بدون أي تعديل كود) تظهر وتُختار تلقائياً.
+const five = Array.from({ length: 5 }, (_, i) => readyPlatform(i + 1));
+const beforeSixth = buildProductLaunchPlan({ ...baseInput, platforms: five });
+const afterSixth = buildProductLaunchPlan({ ...baseInput, platforms: [...five, readyPlatform(6)] });
+check('خمس منصات ⇒ خمس مختارة', beforeSixth.selectedPlatforms.length === 5);
+check('ربط منصة سادسة ⇒ تصير ستة مختارة بلا تعديل', afterSixth.selectedPlatforms.length === 6 && afterSixth.selectedPlatforms.includes('p6'), JSON.stringify(afterSixth.selectedPlatforms));
+
+group('2c) كل منصة تظهر بحالتها الصريحة (لا اختفاء ولا ادعاء)');
+const draftOnlyText = platform({ platform: 'tiktok', displayName: 'تيك توك', autoPublic: false });
+const mixed = buildProductLaunchPlan({
+  ...baseInput,
+  product: { ...product, image: '' },
+  platforms: [
+    FB, IG, YT,
+    platform({ platform: 'x', displayName: 'X', supportsPublish: false, connected: false, providerVerified: false }),
+    platform({ platform: 'wa', displayName: 'واتساب', supportsPublish: false }),
+    platform({ platform: 'threads', displayName: 'ثريدز', providerVerified: false }),
+    draftOnlyText,
+    platform({ platform: 'snap', displayName: 'سناب', connected: false, providerVerified: false }),
+  ],
+});
+check('كل منصة في المدخل لها قرار في الخطة', mixed.platforms.length === 8, String(mixed.platforms.length));
+check('جاهزة للنشر العام: فيسبوك فقط بلا صورة', mixed.platforms.find((p) => p.platform === 'facebook')?.readiness === 'ready_public');
+check('صورة مطلوبة غير متوفرة: إنستغرام', mixed.platforms.find((p) => p.platform === 'instagram')?.readiness === 'missing_media');
+check('فيديو مطلوب: يوتيوب', mixed.platforms.find((p) => p.platform === 'youtube')?.readiness === 'missing_media');
+check('صلاحيات المزوّد: ثريدز متصلة وغير موثّقة', mixed.platforms.find((p) => p.platform === 'threads')?.readiness === 'permission_needed');
+check('نشر غير مدعوم: X وواتساب', mixed.platforms.find((p) => p.platform === 'x')?.readiness === 'publish_unsupported' && mixed.platforms.find((p) => p.platform === 'wa')?.readiness === 'publish_unsupported');
+check('غير مربوطة: سناب', mixed.platforms.find((p) => p.platform === 'snap')?.readiness === 'not_connected');
+check('مسودة فقط: تيك توك', mixed.platforms.find((p) => p.platform === 'tiktok')?.readiness === 'ready_draft_only');
+check('المختارة = الجاهزة فعلاً فقط', mixed.selectedPlatforms.length === 2 && ['facebook', 'tiktok'].every((p) => mixed.selectedPlatforms.includes(p)), JSON.stringify(mixed.selectedPlatforms));
+check('كل منصة غير مختارة تحمل سبباً وإجراءً', mixed.platforms.filter((p) => !p.selected).every((p) => p.reasonAr.length > 10 && p.setupActionAr.length > 5));
+check('العدّاد يفصل الحالات الست', mixed.platformSummary.missingMedia === 2 && mixed.platformSummary.permissionNeeded === 1 && mixed.platformSummary.publishUnsupported === 2 && mixed.platformSummary.notConnected === 1 && mixed.platformSummary.readyDraftOnly === 1 && mixed.platformSummary.readyPublic === 1, JSON.stringify(mixed.platformSummary));
+check('لا ادعاء نشر عام لمنصة مسودة', mixed.platforms.filter((p) => p.readiness === 'ready_draft_only').every((p) => p.autoPublic === false && !p.reasonAr.includes('نشر عام تلقائي')));
+check('لا منصة غير موثّقة مختارة', mixed.platforms.filter((p) => !p.providerVerified).every((p) => !p.selected));
+check('لا منصة بلا قدرة نشر مختارة', mixed.platforms.filter((p) => !p.supportsPublish).every((p) => !p.selected));
 
 group('3) الهدف');
 check('سعر كاش + تقسيط محفوظ ⇒ offer', ready.goal === 'offer');
@@ -150,7 +201,6 @@ const profitRanked = buildProductLaunchPlan({
     { platform: 'facebook', inquiries: 1, sales: 0, grossProfit: null },
     { platform: 'instagram', inquiries: 3, sales: 2, grossProfit: 150_000 },
   ],
-  maxPlatforms: 1,
 });
 check('الربح الموثّق يتقدّم على غيره', profitRanked.selectedPlatforms[0] === 'instagram', JSON.stringify(profitRanked.selectedPlatforms));
 check('دليل الربح معلن', profitRanked.platforms.find((p) => p.platform === 'instagram')!.selectionBasis === 'verified_profit');
@@ -162,7 +212,6 @@ const inquiryRanked = buildProductLaunchPlan({
     { platform: 'facebook', inquiries: 0, sales: 0, grossProfit: null },
     { platform: 'instagram', inquiries: 5, sales: 0, grossProfit: null },
   ],
-  maxPlatforms: 1,
 });
 check('الاستفسارات ترتّب عند غياب الربح', inquiryRanked.selectedPlatforms[0] === 'instagram');
 

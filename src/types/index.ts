@@ -342,6 +342,14 @@ export interface ProductLaunchPlanPlatform {
   platform: string;
   displayName: string;
   selected: boolean;
+  /** حالة المنصة الصريحة — تُعرض لكل منصة في السجل، لا للمختارة فقط. */
+  readiness: 'ready_public' | 'ready_draft_only' | 'missing_media' | 'permission_needed' | 'publish_unsupported' | 'not_connected';
+  statusLabelAr: string;
+  connected: boolean;
+  providerVerified: boolean;
+  supportsPublish: boolean;
+  autoPublic: boolean;
+  setupActionAr: string;
   reasonAr: string;
   selectionBasis: 'verified_profit' | 'recorded_sales' | 'recorded_inquiries' | 'connected_only' | null;
   evidenceAr: string;
@@ -381,6 +389,17 @@ export interface ProductLaunchPlan {
   notes: string;
   platforms: ProductLaunchPlanPlatform[];
   selectedPlatforms: string[];
+  platformSummary: {
+    total: number;
+    connected: number;
+    selected: number;
+    readyPublic: number;
+    readyDraftOnly: number;
+    missingMedia: number;
+    permissionNeeded: number;
+    publishUnsupported: number;
+    notConnected: number;
+  };
   audience: { status: 'supported' | 'insufficient_sample'; topics: Array<{ topic: string; count: number }>; sampleSize: number; noteAr: string };
   geo: { mode: 'organic_only'; targetable: boolean; showroomCity: string | null; noteAr: string };
   learning: { usedProfitEvidence: boolean; noteAr: string };
