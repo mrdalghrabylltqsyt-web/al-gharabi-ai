@@ -1841,6 +1841,10 @@ export function registerDriveRoutes(app: express.Express, deps: DriveRoutesDeps)
   async function runAutoBackupCycle(trigger: string = 'scheduled'): Promise<any> {
     const startedMs = Date.now();
     const state = control().driveAutoBackup;
+    // لا Drive مربوطاً = لا نسخة مستحقة، وليست فشلاً. كانت الدورة تحاول بلا رمز فتُسجّل
+    // فشلاً وتفتح عطلاً حقيقياً وتنبيه «نسخة متأخرة» بينما الميزة لم تُفعّل بعد.
+    // لا نكتب شيئاً هنا (كل نبضة كل 15 د تقوّض نوم Neon)؛ الحالة تُعلن من `driveRefreshToken`.
+    if (!control().driveRefreshToken && trigger !== 'manual') return { outcome: 'skipped', reason: 'not_configured' };
     // حارس ضغط الاستهلاك يُؤجّل المجدول فقط، وبسقف 24 ساعة منذ آخر نسخة ناجحة؛
     // وبعد الفشل تُعاد المحاولة بعد 30 دقيقة بدل 6 ساعات (decideAutoBackupRun).
     const pressure = trigger === 'scheduled' && Boolean(deps.pressureDeferTick && deps.pressureDeferTick());

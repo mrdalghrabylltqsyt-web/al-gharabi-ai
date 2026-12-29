@@ -46,7 +46,7 @@ const CROSS: Array<[ModKey, ModKey]> = [['platforms', 'external'], ['gate', 'aut
 const AGENTS = ['الإدراك', 'الجمهور', 'الاستراتيجية', 'العروض', 'التعلّم', 'الناقد'];
 
 const STATUS_COLOR: Record<string, string> = { ok: '#34D399', partial: '#FBBF24', off: '#F87171', neutral: '#93A1C3' };
-const STATUS_TEXT: Record<string, string> = { ok: 'يعمل ومُثبت', partial: 'جزئي — ينقصه إجراء', off: 'متوقف' };
+const STATUS_TEXT: Record<string, string> = { ok: 'يعمل ومُثبت', partial: 'جزئي — ينقصه إجراء', off: 'متوقف أو غير مهيّأ', neutral: 'غير متاح أو موقوف بقرارك' };
 const LEVEL_COLOR: Record<string, string> = { ok: '#34D399', info: '#38BDF8', warn: '#FBBF24', error: '#F87171' };
 const PLATFORM_AR: Record<string, string> = { facebook: 'فيسبوك', instagram: 'إنستغرام', youtube: 'يوتيوب', threads: 'ثريدز', tiktok: 'تيك توك', telegram: 'تيليغرام', whatsapp: 'واتساب للأعمال', x: 'X', snapchat: 'سناب شات', google_business: 'Google Business' };
 const PLATFORM_COLOR: Record<string, string> = { facebook: '#3B82F6', instagram: '#E879F9', youtube: '#F43F5E', threads: '#A5B4FC', tiktok: '#22D3EE', telegram: '#38BDF8', whatsapp: '#34D399', x: '#E5E7EB', snapchat: '#FDE047', google_business: '#FBBF24' };
@@ -664,7 +664,11 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const hourlyInq: number[] = Array.isArray(ins.hourlyInquiries24) ? ins.hourlyInquiries24 : [];
   const sum = (a: number[]) => a.reduce((x, y) => x + y, 0);
   const plats: any[] = data?.platforms || [];
-  const connected = plats.filter((p) => p.connected).length;
+  // المقام = المنصات القابلة للربط فعلاً. عدّ X/Snapchat (بلا موصل) في المقام يجعل
+  // «5 من 10» تبدو نقصاً في الربط بينما هما غير متاحين بطبيعة السجل.
+  const eligiblePlats = plats.filter((p) => p.realConnector !== false);
+  const connected = eligiblePlats.filter((p) => p.connected).length;
+  const noConnectorCount = plats.length - eligiblePlats.length;
   const publishedTotal = (ins.publish || []).reduce((a: number, p: any) => a + Number(p.published || 0), 0);
   const scheduledTotal = (ins.publish || []).reduce((a: number, p: any) => a + Number(p.scheduled || 0), 0);
 
@@ -884,7 +888,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
           <Kpi id="k1" station="check:customers.inbound" label="تفاعلات الزبائن · 24 ساعة" value={sum(hourly)} sub={`من كل المنصات — الإجمالي ${fmt(sum((ins.byPlatform || []).map((p: any) => p.total)))}`} color="#7DD3FC" spark={hourly} />
           <Kpi id="k2" station="check:customers.escalations,customers.leads" label="استفسارات تجارية · 24 ساعة" value={sum(hourlyInq)} sub="سعر · تقسيط · توفر" color="#F0ABFC" spark={hourlyInq} />
           <Kpi id="k3" station="check:owner.pending,owner.backlog" label="ردود بانتظار موافقتك" value={Number(appr.pending || 0)} sub="جاهزة للإرسال بنقرة" color="#FCD34D" onClick={() => goto({ tab: 'commercial_inbox', anchor: 'صندوق الزبائن', anchorKind: 'panel', label: 'افتح صندوق الزبائن' })} ariaLabel="افتح صندوق الزبائن لمراجعة الردود المعلّقة" />
-          <Kpi id="k4" station="check:platforms.verified,platforms.token,platforms.expiry" label="منصات متصلة" value={connected} suffix={` / ${fmt(plats.length || 10)}`} sub="بتحقق من المزوّد" color="#6EE7B7" onClick={() => goto({ tab: 'platform_connections', label: 'افتح مركز ربط المنصات' })} ariaLabel="افتح مركز ربط المنصات" />
+          <Kpi id="k4" station="check:platforms.verified,platforms.token,platforms.expiry" label="منصات متصلة" value={connected} suffix={` / ${eligiblePlats.length ? fmt(eligiblePlats.length) : '—'}`} sub={noConnectorCount ? `بتحقق من المزوّد · ${noConnectorCount} بلا موصل` : 'بتحقق من المزوّد'} color="#6EE7B7" onClick={() => goto({ tab: 'platform_connections', label: 'افتح مركز ربط المنصات' })} ariaLabel="افتح مركز ربط المنصات" />
           <Kpi id="k5" station="check:platforms.publish" label="منشورات بمعرّف حقيقي" value={publishedTotal} sub={scheduledTotal ? `منشورة فعلاً · ${fmt(scheduledTotal)} مجدولة لدى المنصات` : 'منشورة فعلاً على المنصات'} color="#A5B4FC" />
           <Kpi id="k6" station="check:core.events" label="نبض الأحداث · دقيقة" value={perMinute} sub="أحداث حقيقية آخر 60 ثانية" color="#22D3EE" spark={buckets} />
         </section>
@@ -1793,6 +1797,7 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
               <div style={{ color: '#93A1C3', marginBottom: 8 }}>مفتاح الحالة</div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12 }}>
                 {(['ok', 'partial', 'off'] as const).map((k) => <span key={k} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><span style={{ width: 10, height: 10, borderRadius: 3, background: STATUS_COLOR[k], boxShadow: `0 0 8px ${STATUS_COLOR[k]}` }} />{STATUS_TEXT[k]}</span>)}
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><span style={{ width: 10, height: 10, borderRadius: 3, background: STATUS_COLOR.neutral, boxShadow: `0 0 8px ${STATUS_COLOR.neutral}` }} />{STATUS_TEXT.neutral}</span>
               </div>
             </section>
   );

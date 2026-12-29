@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2083 فحصاً.
+**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2086 فحصاً.
 
 **إطلاق المنتج بنقرة واحدة: خطة بأدلة ← محتوى ← اعتماد ← نشر مجدول ← زبون جاد ← المالك (2026-12-28):**
 أربعة انقطاعات مُثبتة في مسار «اختر منتجاً ← انشر ← بِع» أُصلحت بلا بناء نظام جديد:
@@ -495,7 +495,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2083 فحصاً)
+npm run final-audit    # node final-audit.mjs (2086 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

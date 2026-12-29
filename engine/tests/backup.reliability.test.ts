@@ -17,6 +17,8 @@ import {
 import { buildSalesReadiness } from '../ops/salesReadiness';
 import { normalizeOwnerAlertState, defaultOwnerAlertState, enqueueOwnerAlert, OWNER_ALERT_KIND_LABELS_AR } from '../notifications/ownerAlerts';
 import { buildOwnerTelegramMessage } from '../notifications/ownerTelegram';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 let passed = 0;
 const failures: string[] = [];
@@ -125,6 +127,18 @@ group('6) تنبيه المالك backup_stale');
   check('★ يصمد بعد restart (لا يُسقطه التطبيع)', restored.pending.some((p) => p.kind === 'backup_stale'), JSON.stringify(restored.pending));
   const msg = buildOwnerTelegramMessage(item, 'https://app.example');
   check('Telegram: أيقونة ورابط النسخ السحابية', msg.startsWith('💾') && msg.includes('tab=cloud_backup'), msg);
+}
+
+group('7) Drive غير مربوط = غير مهيّأ لا فشل');
+{
+  const routes = readFileSync(join(process.cwd(), 'engine/dr/routes.ts'), 'utf8');
+  const server = readFileSync(join(process.cwd(), 'server.ts'), 'utf8');
+  check('★ الدورة المجدولة تتوقف بلا رمز Drive بدل تسجيل فشل', routes.includes("if (!control().driveRefreshToken && trigger !== 'manual') return { outcome: 'skipped', reason: 'not_configured' };"));
+  check('★ تنبيه «النسخة متأخرة» لا يظهر بلا Drive مربوط', server.includes('if (fresh && fresh.level !== "ok" && drControl.driveRefreshToken)'));
+  check('★ طابور تنبيه المالك لا يُنشئ backup_stale بلا Drive', server.includes('if (!drControl.driveRefreshToken) return; // لا نسخ مهيّأة إطلاقاً'));
+  check('★ الغرفة لا تعرض نسخة «متأخرة» بلا Drive', server.includes('backupLevel: drControl.driveRefreshToken && fresh ? fresh.level : null'));
+  const patrol = readFileSync(join(process.cwd(), 'engine/ops/engineerPatrol.ts'), 'utf8');
+  check('★ الدورية تتخطى فحص إخفاقات النسخ بلا تفويض', patrol.includes("!f.driveAuthorized ? { status: 'skip', detail: 'لا تفويض — لا نسخ' }"));
 }
 
 console.log('\n' + '='.repeat(60));

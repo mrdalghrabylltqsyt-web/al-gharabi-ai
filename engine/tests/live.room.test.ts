@@ -49,27 +49,48 @@ check('lastId يتقدّم', buf.lastId === 8);
 
 // 4) الأقسام
 const base = {
-  nowMs: t0, platforms: [{ id: 'facebook', connected: true }, { id: 'threads', connected: true, partial: 'ينقص صلاحية الرؤى' }, { id: 'whatsapp', connected: false }],
+  nowMs: t0, platforms: [{ id: 'facebook', connected: true }, { id: 'threads', connected: true, partial: 'ينقص صلاحية الرؤى' }, { id: 'youtube', connected: true }, { id: 'whatsapp', connected: false }, { id: 'x', connected: false, realConnector: false }],
   pendingReplies: 4, inbound: 156, inquiries24h: 3, leadsOpen: 15, products: 81, productsInStock: 80, publishedPosts: 16,
   measured: [{ platform: 'youtube', ok: 50, total: 50 }, { platform: 'threads', ok: 0, total: 11 }], followers: { facebook: 1064 },
   sendModeApproval: true, commercialEnabled: true, youtubeAutoReply: false, youtubeCycles: 2516, youtubeLastPollAt: new Date(t0 - 60000).toISOString(),
   metaLastPollAt: new Date(t0 - 120000).toISOString(), metaFailing: [], brainCycles: 40, brainLastSuccessAt: new Date(t0 - 600000).toISOString(),
   storageHealthy: true, tls: 'verified', persistFailStreak: 0, writesCoalesced: 30, writesDone: 60, backupLevel: 'ok' as const,
   backupLastSuccessAt: new Date(t0 - 3600000).toISOString(), memoryMb: 150, uptimeSec: 3600, geminiEnabled: true, ownerTelegram: false, ownerEmailAlerts: true, usagePressure: 'normal',
+  auth: { sessionSecretSource: 'SESSION_SECRET', activeOwnerAccounts: 1, loginEmailReady: true, revokedSessions: 12, tokenKeyState: 'valid' },
 };
 const v = buildLiveModules(base);
 check('★ كل الأقسام الثلاثة عشر موجودة', LIVE_MODULE_KEYS.every((k) => Boolean((v as any)[k])));
-check('★ المنصات جزئية (غير مربوطة + صلاحية ناقصة)', v.platforms.status === 'partial' && v.platforms.metric.startsWith('2 من 3'));
-check('الرد الآلي الموقوف ⇒ الأتمتة جزئية', v.automation.status === 'partial');
+check('★ المنصات جزئية (غير مربوطة + صلاحية ناقصة)', v.platforms.status === 'partial' && v.platforms.metric.startsWith('3 من 4'));
+check('★ المنصة بلا موصل لا تُحسب في المقام ولا تُعلن عطلاً', v.platforms.metric.includes('1 بلا موصل') && v.platforms.items.find((x) => x.name === 'X')?.status === 'neutral');
+check('★ الرد الآلي الموقوف بقرارك ليس عطلاً', v.automation.status === 'ok' && v.automation.items.some((x) => x.name === 'الرد الآلي' && x.status === 'neutral'));
 check('المالك: 4 ردود تنتظره', v.owner.metric.includes('4'));
 check('★ التخزين الموثّق ⇒ يعمل', v.storage.status === 'ok');
 check('★ فشل الحفظ ⇒ التخزين متوقف', buildLiveModules({ ...base, persistFailStreak: 3 }).storage.status === 'off');
+check('★ تخزين ملف محلي لا يُعلن «اتصالاً بلا تحقق»', buildLiveModules({ ...base, tls: 'file', storageBackend: 'file' }).storage.status === 'ok');
 check('الذاكرة: 50 من 61 مقاساً', v.memory.metric.startsWith('50 من 61'));
 check('لا نسخ ⇒ النسخ متوقف', buildLiveModules({ ...base, backupLevel: null, backupLastSuccessAt: null }).backup.status === 'off');
+check('★ الذاكرة قرب الحد ⇒ المراقبة ليست خضراء', buildLiveModules({ ...base, memoryMb: 500 }).monitor.status === 'off' && buildLiveModules({ ...base, memoryMb: 450 }).monitor.status === 'partial');
+check('★ تأخّر الحلقة ⇒ المراقبة جزئية', buildLiveModules({ ...base, loopLagMs: 500 }).monitor.status === 'partial');
+check('★ Gemini معطّل ⇒ الخدمات الخارجية جزئية لا خضراء', buildLiveModules({ ...base, geminiEnabled: false }).external.status === 'partial');
+check('★ بريد المالك بلا مزوّد ⇒ المالك جزئي وليس «مفعّل»', (() => { const x = buildLiveModules({ ...base, ownerEmailReady: false }); return x.owner.status === 'partial' && x.owner.items.find((y) => y.name === 'تنبيه البريد')?.value.includes('بلا مزوّد'); })());
+check('★ المصادقة بلا حقائق لا تُعلن خضراء', buildLiveModules({ ...base, auth: null }).auth.status === 'partial');
+check('★ بريد الدخول غير مضبوط ⇒ المصادقة متوقفة', buildLiveModules({ ...base, auth: { ...base.auth, loginEmailReady: false } }).auth.status === 'off');
+check('★ كل حقائق المصادقة سليمة ⇒ المصادقة تعمل', v.auth.status === 'ok');
 
 // 5) الخادم
 const server = read('server.ts');
 check('★ المسار للمالك فقط', server.includes('app.get("/api/live/room", requireOwner,'));
+check('★ «منشور» في الغرفة لا يخلط المجدول', server.includes('publishedPosts: new Set(publishedRecords.map') && server.includes('scheduledPosts: new Set(scheduledRecords.map'));
+check('★ بطاقة المنصة تعدّ published فقط لا المجدول', server.includes('&& r?.state === "published");\n  const publishedIds'));
+check('★ نجاح النشر في الدورية = published فقط', server.includes('publishOk24h: pub.filter((r) => r.state === "published" && (r.providerPostId || r.externalVideoId)).length'));
+check('★ مزامنة القياس لا تجلب منشوراً مجدولاً', server.includes('// القياس لمنشور حيّ فقط') && server.includes('if (r?.state !== "published") continue;'));
+check('★ التحليلات: verifiedPublished لا يعدّ المجدول', server.includes('const okRecord = (r: any) => Boolean(r?.providerPostId || r?.externalVideoId) && r?.state === "published";') && server.includes('scheduledPublishes:'));
+check('★ التحليلات: الاتصال يحتاج providerVerified', server.includes('connected: platformConnections.get(p.id)?.status === "connected" && platformConnections.get(p.id)?.providerVerified === true,'));
+check('★ تنبيهات الردود تعدّ الردود الجاهزة على المنصات أيضاً', server.includes('commercialDrafts.filter((d:any)=>d.status==="pending").length + outboundApprovals.filter((r) => r.status === "pending").length'));
+check('★ تنبيه قراءة التعليقات يذكر المنصة بالعربية', server.includes('title:`قراءة تعليقات ${platformAr(pf)} متوقفة`'));
+check('★ تنبيه Telegram لا يدّعي أن البريد يعمل بلا مزوّد', server.includes('const emailChannelClaim = ownerEmailProviderReady ? "التنبيه بالبريد يعمل" : "البريد غير مضبوط أيضاً";'));
+check('★ التنبيهات الحرجة لا تعدّ ما زال سببه', server.includes('&& !notificationCauseCleared(n))).length;'));
+check('★ الغرفة تغذّي حقائق المصادقة الحقيقية', server.includes('sessionSecretSource: SESSION_SECRET_SOURCE,') && server.includes('activeOwnerAccounts: serverUsers.filter((u) => u.role === "owner" && u.active !== false).length') && server.includes('ownerEmailReady:'));
 check('★ يُغذّى من السجل (بادئات معروفة)', server.includes('if (first) liveEvent(classifyLogLine(first));'));
 check('★ ومن audit', server.includes('liveEvent(auditToLiveEvent(action, detail));'));
 check('★ ومن كل تعليق وارد', (server.match(/liveEvent\(liveCommentEvent\(/g) || []).length === 4);
@@ -78,6 +99,7 @@ check('اللقطة من الذاكرة بلا استعلام قاعدة', !/app
 
 // 6) الواجهة
 const ui = read('src/components/live/LiveBrainRoom.tsx');
+check('★ مؤشر المنصات لا يعدّ بلا موصل في المقام', ui.includes('const eligiblePlats = plats.filter((p) => p.realConnector !== false);') && ui.includes("eligiblePlats.length ? fmt(eligiblePlats.length) : '—'"));
 check('★ استطلاع حقيقي للخادم', ui.includes('apiService.getLiveRoom(lastIdRef.current)') && ui.includes('const POLL_MS = 4000;'));
 check('★ نبضة لكل حدث على خط قسمه', ui.includes('lbr-burst') && ui.includes('offsetPath'));
 check('يتوقف عند إخفاء الصفحة', ui.includes("document.visibilityState === 'visible'"));
