@@ -115,7 +115,7 @@ group('4) التوحيد الكامل: كل المنصات العشر عبر م�
 check('منفّذ واحد `executePlatformPublish`', server.includes('async function executePlatformPublish'));
 check('المسار الموحّد يستخدم Promise.allSettled (عزل كامل)', server.includes('Promise.allSettled(requested.map'));
 check('كل منصة تقرأ نسختها المكيَّفة أولاً', server.includes('post.platformVersions[platform]'));
-check('الوسائط تُمرَّر حسب النوع (videoUrl/imageUrl)', /post\.mediaType === "video"[\s\S]{0,160}videoUrl[\s\S]{0,160}imageUrl/.test(server));
+check('الوسائط تُمرَّر حسب النوع (videoUrl/imageUrl)', /post\.mediaType === "video"[\s\S]{0,400}mediaFields\.videoUrl[\s\S]{0,400}mediaFields\.imageUrl/.test(server));
 check('لا يُعلن published بلا معرّف مزود حقيقي', /const delivered = result.status === 200 && Boolean\(providerPostId\)/.test(server));
 check('الدورة الداخلية (six-agent) تستخدم نفس المنفّذ (لا مسار ثانٍ)', server.includes('executePlatformPublish(platform, { content, approved: true, postId }, "six-agent")'));
 
