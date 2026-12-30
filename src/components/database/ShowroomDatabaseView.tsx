@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { ShowroomProduct, ProductLaunchPlan, ProductLaunchPlanPlatform } from '../../types';
 import { apiService } from '../../services/api';
+import { ProductVideoPicker, type HostedProductVideo } from '../content/ProductVideoPicker';
 import { realProductPhrases, modelLabel } from '../../utils/productPhrases';
 import {
   computeInstallmentPrice,
@@ -57,6 +58,12 @@ const LaunchPlatformCard: React.FC<{ platform: ProductLaunchPlanPlatform }> = ({
       </div>
     )}
     <p className="text-[11px] text-slate-300 mt-0.5">{platform.reasonAr}</p>
+    {platform.media && (
+      <p className="text-[10px] text-slate-400 mt-0.5">
+        الوسيط: {platform.media.type === 'video' ? 'فيديو مرفوع من الجهاز' : platform.media.type === 'image' ? 'صورة المنتج' : 'نص فقط'}
+        {platform.media.type === 'video' ? ' — لا رفع منفصل لهذه المنصة' : ''}
+      </p>
+    )}
     {platform.selected
       ? <p className="text-[10px] text-slate-400 mt-0.5">{platform.timing.basis === 'learned' ? 'توقيت متعلَّم من أداء حقيقي' : 'توقيت افتراضي غير مُتعلَّم'} · {platform.timing.reasonAr}</p>
       : <p className="text-[10px] text-slate-400 mt-0.5">الإجراء: {platform.setupActionAr}</p>}
@@ -87,6 +94,11 @@ export const ShowroomDatabaseView: React.FC = () => {
   const [launchPlan, setLaunchPlan] = useState<ProductLaunchPlan | null>(null);
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [launchBusy, setLaunchBusy] = useState<boolean>(false);
+  // فيديو الإطلاق: مرجع المادة الذي أعاده مسار الاستضافة، ويُعاد التحقق منه على الخادم.
+  const [launchVideo, setLaunchVideo] = useState<HostedProductVideo | null>(null);
+  const [launchVideoUploading, setLaunchVideoUploading] = useState<boolean>(false);
+  // معرّف الطلب يثبّت النقرة الواحدة: إعادة الإرسال تعيد الحملة نفسها لا نسخة ثانية.
+  const [launchRequestId, setLaunchRequestId] = useState<string>('');
   const [isDeletingProduct, setIsDeletingProduct] = useState<boolean>(false);
 
   // New Product State
@@ -248,14 +260,23 @@ export const ShowroomDatabaseView: React.FC = () => {
     setIsDeletingProduct(false);
   };
 
-  // معاينة خطة الإطلاق: تُعرض الأدلة والسبب قبل أي كتابة.
+  // معاينة خطة الإطلاق: تُعرض الأدلة والسبب قبل أي كتابة. الفيديو المرفوع
+  // يُعاد إرساله للخادم ليُعاد حساب جاهزية المنصات على الخادم نفسه.
+  const refreshLaunchPlan = async (product: ShowroomProduct, videoUrl?: string) => {
+    setLaunchPlan(await apiService.previewProductLaunch(product.id, videoUrl ? { videoUrl } : {}));
+  };
+
   const openLaunchPreview = async (product: ShowroomProduct) => {
     setLaunchTarget(product);
     setLaunchPlan(null);
     setLaunchError(null);
+    setLaunchVideo(null);
+    setLaunchVideoUploading(false);
+    // معرّف ثابت لكل فتح للنافذة: النقر مرتين يُرسل الطلب نفسه فلا تتكرر الحملة.
+    setLaunchRequestId(`launch_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
     setLaunchBusy(true);
     try {
-      setLaunchPlan(await apiService.previewProductLaunch(product.id));
+      await refreshLaunchPlan(product);
     } catch (err: any) {
       setLaunchError(err?.message || 'تعذر بناء خطة الإطلاق');
     } finally {
@@ -263,16 +284,38 @@ export const ShowroomDatabaseView: React.FC = () => {
     }
   };
 
+  // تغيّر الفيديو يُعيد بناء الخطة على الخادم (الوسائط والجاهزية) قبل أي إنشاء.
+  const onLaunchVideoChange = async (video: HostedProductVideo | null) => {
+    setLaunchVideo(video);
+    if (!launchTarget) return;
+    setLaunchError(null);
+    setLaunchBusy(true);
+    try {
+      await refreshLaunchPlan(launchTarget, video?.url);
+    } catch (err: any) {
+      setLaunchError(err?.message || 'تعذر إعادة حساب جاهزية المنصات مع الفيديو');
+      setLaunchPlan(null);
+    } finally {
+      setLaunchBusy(false);
+    }
+  };
+
   // التأكيد ينشئ الحملة والمسودات في «مراجعة» فقط — لا نشر قبل اعتماد المالك.
   const confirmLaunch = async () => {
-    if (!launchTarget || launchBusy) return;
+    if (!launchTarget || launchBusy || launchVideoUploading) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
-      const result = await apiService.launchProduct(launchTarget.id);
+      const result = await apiService.launchProduct(launchTarget.id, {
+        videoUrl: launchVideo?.url,
+        requestId: launchRequestId || undefined,
+      });
       setLaunchTarget(null);
       setLaunchPlan(null);
-      showToast(`تم إنشاء حملة إطلاق «${launchTarget.name}» ب${result.campaign.tasks?.length || 0} مسودة للمراجعة. اعتمدها لجدولتها ونشرها.`);
+      setLaunchVideo(null);
+      showToast(result.replayed
+        ? `هذا الإطلاق نُفِّذ سابقاً — لم تُنشأ مسودات مكررة (${result.campaign.tasks?.length || 0} مسودة).`
+        : `تم إنشاء حملة إطلاق «${launchTarget.name}» ب${result.campaign.tasks?.length || 0} مسودة للمراجعة. اعتمدها لجدولتها ونشرها.`);
       setAppTab('marketing_agent');
     } catch (err: any) {
       setLaunchError(err?.message || 'تعذر إطلاق المنتج');
@@ -722,8 +765,15 @@ export const ShowroomDatabaseView: React.FC = () => {
                 <Rocket className="w-5 h-5 text-emerald-400" />
                 خطة إطلاق: {launchTarget.name}
               </h3>
-              <button onClick={() => { setLaunchTarget(null); setLaunchPlan(null); setLaunchError(null); }} className="text-slate-400 hover:text-white">✕</button>
+              <button onClick={() => { setLaunchTarget(null); setLaunchPlan(null); setLaunchError(null); setLaunchVideo(null); setLaunchVideoUploading(false); }} className="text-slate-400 hover:text-white">✕</button>
             </div>
+
+            <ProductVideoPicker
+              value={launchVideo}
+              onChange={(video) => void onLaunchVideoChange(video)}
+              disabled={launchBusy}
+              onUploadingChange={setLaunchVideoUploading}
+            />
 
             {launchBusy && !launchPlan && (
               <div className="flex items-center gap-2 text-xs text-slate-300">
@@ -754,6 +804,13 @@ export const ShowroomDatabaseView: React.FC = () => {
                       {launchPlan.platformSummary.connected} متصلة من {launchPlan.platformSummary.total} · <span className="text-emerald-300 font-bold">{launchPlan.platformSummary.selected} مختارة للنشر</span>
                     </p>
                   </div>
+                  {launchPlan.media && (
+                    <p className="text-[10px] text-slate-400 mb-1">
+                      {launchPlan.media.video.attached
+                        ? `الفيديو مرفوع مرة واحدة (${Math.ceil(launchPlan.media.video.bytes / 1024)} كيلوبايت) ويُستخدم حيث يقبله الموصل.`
+                        : 'لا فيديو مرفوع — تُستخدم صورة المنتج المسجّلة حيث تكفي.'}
+                    </p>
+                  )}
                   <div className="space-y-1">
                     {launchPlan.platforms.filter((p) => p.selected).map((p) => (
                       <LaunchPlatformCard key={p.platform} platform={p} />
@@ -802,14 +859,14 @@ export const ShowroomDatabaseView: React.FC = () => {
             <div className="pt-3 flex items-center justify-end gap-2 border-t border-slate-800">
               <button
                 type="button"
-                onClick={() => { setLaunchTarget(null); setLaunchPlan(null); setLaunchError(null); }}
+                onClick={() => { setLaunchTarget(null); setLaunchPlan(null); setLaunchError(null); setLaunchVideo(null); setLaunchVideoUploading(false); }}
                 className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 font-semibold cursor-pointer"
               >
                 إغلاق
               </button>
               <button
                 type="button"
-                disabled={launchBusy || !launchPlan || launchPlan.status !== 'ready'}
+                disabled={launchBusy || launchVideoUploading || !launchPlan || launchPlan.status !== 'ready'}
                 onClick={() => void confirmLaunch()}
                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold flex items-center gap-2 cursor-pointer"
               >

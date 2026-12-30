@@ -326,9 +326,10 @@ import {
 } from "./engine/social/oauth";
 import { readinessFor, readinessSummary } from "./engine/social/readiness";
 import { buildReadinessDetails, computeAllPlatformStatuses, computePlatformStatus, controlSummary, type LiveConnection } from "./engine/social/operations";
-import { buildPublishReadinessRow, summarizePublishReadiness, mediaRequirementFor, type PublishReadinessRow } from "./engine/social/publishReadiness";
+import { buildPublishReadinessRow, summarizePublishReadiness, mediaRequirementFor, platformSupportsVideo, type PublishReadinessRow } from "./engine/social/publishReadiness";
 import { nextFutureWallClock } from "./engine/social/scheduleShift";
-import { buildProductLaunchPlan, type LaunchPlatformFact, type ProductLaunchPlan } from "./engine/social/productLaunchPlan";
+import { buildProductLaunchPlan, type LaunchPlatformFact, type ProductLaunchPlan, type LaunchVideoAsset } from "./engine/social/productLaunchPlan";
+import { verifyLaunchVideoAsset, type LaunchVideoVerification } from "./engine/social/launchVideoAsset";
 import { inspectPlatformCredentials } from "./engine/social/credentials";
 import { decodeTokenKey, inspectTokenKeyFromEnv } from "./engine/social/tokenKey";
 import { resolvePublicUrl, isLocalHost } from "./engine/social/publicUrl";
@@ -8243,6 +8244,8 @@ interface ContentMedia {
   bytes: number;
   sha256: string;
   createdAt: string;
+  /** من رفع المادة (جلسة المالك/الموظف) — يمنع استخدام مادة مستخدم آخر في إطلاقه. */
+  ownerId?: string | null;
 }
 let contentMedia = new Map<string, ContentMedia>();
 const CONTENT_MEDIA_KEY = "youtubeMedia";
@@ -8312,7 +8315,7 @@ function decodeStrictBase64(base64: string): Buffer | null {
 }
 
 /** يُسجّل مادة فيديو حقيقية بمعرّف مرجع (mediaRef) — يرفض ما هو أكبر/غير صالح. */
-function registerContentMedia(input: { mimeType: string; base64: string; filename?: string }): { ok: boolean; mediaRef?: string; code?: string; error?: string; bytes?: number; mimeType?: string } {
+function registerContentMedia(input: { mimeType: string; base64: string; filename?: string; ownerId?: string | null }): { ok: boolean; mediaRef?: string; code?: string; error?: string; bytes?: number; mimeType?: string } {
   const base64 = String(input.base64 || "");
   if (!base64) return { ok: false, code: "MEDIA_REQUIRED", error: "لا بايتات فيديو." };
   // الحد على البايتات الفعلية لا على طول نص base64.
@@ -8330,7 +8333,10 @@ function registerContentMedia(input: { mimeType: string; base64: string; filenam
   const mediaRef = `m-${sha256.slice(0, 16)}`;
   const prev = contentMedia.get(mediaRef);
   if (prev) contentMediaTotalBytes -= prev.bytes;
-  contentMedia.set(mediaRef, { mimeType: effectiveMime, base64, bytes: bytes.length, sha256, createdAt: new Date().toISOString() });
+  contentMedia.set(mediaRef, {
+    mimeType: effectiveMime, base64, bytes: bytes.length, sha256, createdAt: new Date().toISOString(),
+    ownerId: input.ownerId ? String(input.ownerId) : (prev?.ownerId ?? null),
+  });
   contentMediaTotalBytes += bytes.length;
   // تقييد الحجم الإجمالي: نحذف الأقدم عند التجاوز.
   while (contentMediaTotalBytes > CONTENT_MEDIA_MAX_TOTAL_BYTES && contentMedia.size > 1) {
@@ -8357,7 +8363,7 @@ function applyContentMediaState(raw: any): void {
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.items)) return;
   for (const it of raw.items) {
     if (!it?.ref || typeof it.base64 !== "string") continue;
-    contentMedia.set(String(it.ref), { mimeType: String(it.mimeType || "video/mp4"), base64: it.base64, bytes: Number(it.bytes) || 0, sha256: String(it.sha256 || ""), createdAt: String(it.createdAt || new Date().toISOString()) });
+    contentMedia.set(String(it.ref), { mimeType: String(it.mimeType || "video/mp4"), base64: it.base64, bytes: Number(it.bytes) || 0, sha256: String(it.sha256 || ""), createdAt: String(it.createdAt || new Date().toISOString()), ownerId: it.ownerId ? String(it.ownerId) : null });
     contentMediaTotalBytes += Number(it.bytes) || 0;
   }
 }
@@ -14366,6 +14372,7 @@ async function resolvePublicVideoUrl(body: any): Promise<ResolvedPublicVideo> {
     mimeType: typeof body?.mimeType === "string" ? body.mimeType : "video/mp4",
     base64,
     filename: typeof body?.filename === "string" ? body.filename : undefined,
+    ownerId: typeof body?.ownerId === "string" && body.ownerId ? body.ownerId : null,
   });
   if (!reg.ok) return resolvedVideoErr(422, reg.error || "فشل التحقق من بايتات الفيديو.", reg.code || "MEDIA_INVALID");
   const media = contentMediaBytes(reg.mediaRef!);
@@ -19756,7 +19763,7 @@ app.post("/api/workspace/content", authenticateToken, (req, res) => {
   const inferredProduct = explicitProductId ? null : productNamedInText(`${cleanText(b.title, 160)} ${content}`, (workspace.products || []) as any[]);
   const productId = explicitProductId || (inferredProduct ? String(inferredProduct.id) : undefined);
   const productLinkSource = explicitProductId ? "owner" : (inferredProduct ? "auto_name" : undefined);
-  const post = { id: cleanText(b.id, 100) || workspaceId("post"), title: cleanText(b.title, 160) || "مسودة جديدة", content, productLinkSource, platformVersions: b.platformVersions && typeof b.platformVersions === "object" ? b.platformVersions : undefined, targetPlatforms: targets, mediaUrl: cleanText(b.mediaUrl, 500) || undefined, mediaType: ["image","video","carousel"].includes(b.mediaType) ? b.mediaType : undefined, productId, status: resolvedStatus, scheduledFor: normalizeScheduleInput(b.scheduledFor) ?? undefined, publishedAt: cleanText(b.publishedAt, 80) || undefined, createdAt: cleanText(b.createdAt, 80) || new Date().toISOString(), authorId: user.id, authorName: cleanText(b.authorName, 160) || user.name, authorRole: cleanText(b.authorRole, 40) || user.role, history: Array.isArray(b.history) ? b.history.slice(-50) : [], metrics: b.metrics && typeof b.metrics === "object" ? b.metrics : undefined, tags: Array.isArray(b.tags) ? b.tags.filter((x:any)=>typeof x === "string").slice(0,20) : [], campaignName: cleanText(b.campaignName, 160) };
+  const post = { id: cleanText(b.id, 100) || workspaceId("post"), title: cleanText(b.title, 160) || "مسودة جديدة", content, productLinkSource, platformVersions: b.platformVersions && typeof b.platformVersions === "object" ? b.platformVersions : undefined, targetPlatforms: targets, mediaUrl: cleanText(b.mediaUrl, 500) || undefined, mediaType: ["image","video","carousel"].includes(b.mediaType) ? b.mediaType : undefined, mediaRef: cleanText(b.mediaRef, 120) || undefined, productId, status: resolvedStatus, scheduledFor: normalizeScheduleInput(b.scheduledFor) ?? undefined, plannedPublishAt: normalizeScheduleInput(b.plannedPublishAt) ?? undefined, publishedAt: cleanText(b.publishedAt, 80) || undefined, createdAt: cleanText(b.createdAt, 80) || new Date().toISOString(), authorId: user.id, authorName: cleanText(b.authorName, 160) || user.name, authorRole: cleanText(b.authorRole, 40) || user.role, history: Array.isArray(b.history) ? b.history.slice(-50) : [], metrics: b.metrics && typeof b.metrics === "object" ? b.metrics : undefined, tags: Array.isArray(b.tags) ? b.tags.filter((x:any)=>typeof x === "string").slice(0,20) : [], campaignName: cleanText(b.campaignName, 160) };
   workspace.posts.unshift(post); persistState(); audit(user.id, "workspace_content_created", post.id); res.status(201).json({ success: true, post });
 });
 
@@ -19819,7 +19826,7 @@ app.post("/api/workspace/content/video/host", express.json({ limit: CONTENT_UPLO
   const hostTimeoutMs = envTimeoutMs(process.env as NodeJS.ProcessEnv, "DRIVE_HOST_TIMEOUT_MS", DRIVE_PUBLIC_HOST_TIMEOUT_MS);
   let resolved: Awaited<ReturnType<typeof resolvePublicVideoUrl>>;
   try {
-    resolved = await settleWithTimeout(resolvePublicVideoUrl(req.body || {}), hostTimeoutMs);
+    resolved = await settleWithTimeout(resolvePublicVideoUrl({ ...(req.body || {}), ownerId: user.id }), hostTimeoutMs);
   } catch (hostErr: any) {
     const isTimeout = hostErr?.code === "timeout";
     return res.status(isTimeout ? 504 : 502).json({
@@ -19834,6 +19841,9 @@ app.post("/api/workspace/content/video/host", express.json({ limit: CONTENT_UPLO
   if (!resolved.ok) return res.status(resolved.status).json({ success: false, error: resolved.error, code: resolved.code });
   if (!resolved.url) return res.status(400).json({ success: false, error: "لا بايتات فيديو ولا رابط صريح مرسَل.", code: "VIDEO_INPUT_REQUIRED" });
   audit(user.id, "content_video_auto_hosted", resolved.url.slice(0, 120));
+  // المادة يجب أن تصمد بعد إعادة التشغيل: رابط موقّع لبايتات لم تُحفظ يجعل كل
+  // مسودة تعتمد عليه تفشل لاحقاً بـVIDEO_ASSET_UNAVAILABLE.
+  await Promise.all([persistStateDurable(), persistContentMedia()]);
   res.json({ success: true, url: resolved.url });
 });
 
@@ -19917,7 +19927,12 @@ async function publishWorkspacePostToPlatforms(
     const mediaFields: Record<string, any> = {};
     const mediaUrl = typeof post.mediaUrl === "string" ? post.mediaUrl.trim() : "";
     if (mediaUrl) {
-      if (post.mediaType === "video") mediaFields.videoUrl = mediaUrl;
+      if (post.mediaType === "video") {
+        mediaFields.videoUrl = mediaUrl;
+        // مرجع المادة يُمكّن رفع YouTube من البايتات الحقيقية مباشرةً (لا تنزيل من
+        // الشبكة ولا ادعاء وسيط)، ويخدم بقية المنصات بالرابط العام نفسه.
+        if (typeof post.mediaRef === "string" && post.mediaRef) mediaFields.mediaRef = post.mediaRef;
+      }
       else if (post.mediaType === "image") mediaFields.imageUrl = mediaUrl;
     }
     const result = await executePlatformPublish(platform, { ...extraBody, ...mediaFields, content: perPlatformContent,
@@ -26499,6 +26514,8 @@ function buildCampaignFromProducts(input: {
   createDrafts: boolean; draftStatus: "draft" | "review";
   /** مواعيد النشر المخططة لكل منصة (جدار بغدادي) — تُحفظ على المنشور لتُجدول عند الاعتماد. */
   plannedPublishAt: Record<string, string> | null;
+  /** وسيط كل منصة من قرار خطة الإطلاق (فيديو متحقَّق أو صورة) — لا رابط خام من العميل. */
+  mediaByPlatform?: Record<string, { type: "video" | "image" | "none"; url: string | null; mediaRef: string | null }> | null;
   /** بيانات خطة الإطلاق (للتفسير في الواجهة) — تُحفظ كما هي بلا أسرار. */
   launch: any | null;
 }): CampaignBuildResult {
@@ -26562,12 +26579,20 @@ function buildCampaignFromProducts(input: {
       for (const piece of content) {
         const taskId = workspaceId("task");
         const plannedAt = input.plannedPublishAt?.[piece.platform] || undefined;
+        // وسيط المنصة من قرار الخطة إن وُجد (فيديو/صورة)، وإلا الصورة المسجّلة كما كان.
+        const chosen = input.mediaByPlatform?.[piece.platform];
+        const chosenVideo = chosen?.type === "video" && chosen.url ? chosen : null;
+        const chosenImage = chosen?.type === "image" && chosen.url ? chosen.url : null;
+        const draftMediaUrl = chosenVideo ? chosenVideo.url! : (chosenImage || (hasPublicImage ? productImage : undefined));
+        const draftMediaType = chosenVideo ? "video" as const : (draftMediaUrl ? "image" as const : undefined);
+        const draftMediaRef = chosenVideo?.mediaRef || undefined;
         const post = {
           id: workspaceId("post"), title: piece.headline || `عرض ${product.name}`,
           content: piece.text, platformVersions: { [piece.platform]: piece.text },
           targetPlatforms: [piece.platform],
-          mediaUrl: hasPublicImage ? productImage : undefined,
-          mediaType: hasPublicImage ? "image" as const : undefined,
+          mediaUrl: draftMediaUrl,
+          mediaType: draftMediaType,
+          ...(draftMediaRef ? { mediaRef: draftMediaRef } : {}),
           status: input.draftStatus, createdAt,
           authorId: user.id, authorName: user.name, authorRole: user.role,
           history: [{ id: workspaceId("act"), byUser: user.name, userRole: user.role, action: "create", timestamp: createdAt, note: `أُنشئ ضمن حملة: ${name}` }],
@@ -26701,6 +26726,8 @@ function launchPlatformFacts(): LaunchPlatformFact[] {
       requiresVideo: media.requiresVideo,
       requiresMedia: media.requiresMedia,
       acceptsTextOnly: media.acceptsTextOnly,
+      // قدرة الفيديو من سجل الوسائط (مطابق لموصل النشر) — لا افتراض بأن الاتصال يعني قبول الفيديو.
+      supportsVideo: platformSupportsVideo(p.id),
       // «رفع كمسودة» تُقرأ من مصفوفة قدرات الموصل نفسه ⇒ ليست نشراً عاماً تلقائياً،
       // فلا تُقدَّم على منصة نشر عام ولا تُعدّ وصولاً عضوياً بمجرد نجاح الرفع.
       autoPublic: !platformPublishesAsDraft(p.id),
@@ -26761,12 +26788,13 @@ function productAudienceEvidence(productId: string): { topics: Array<{ topic: st
   };
 }
 
-function buildLaunchPlanForProduct(product: any): ProductLaunchPlan {
+function buildLaunchPlanForProduct(product: any, video: LaunchVideoAsset | null = null): ProductLaunchPlan {
   const audience = productAudienceEvidence(String(product?.id || ""));
   return buildProductLaunchPlan({
     product,
     platforms: launchPlatformFacts(),
     showroom: workspace.showroom || {},
+    video,
     timingObservations: launchTimingObservations(),
     platformQuality: launchPlatformQuality(),
     audienceTopics: audience.topics,
@@ -26775,14 +26803,57 @@ function buildLaunchPlanForProduct(product: any): ProductLaunchPlan {
   });
 }
 
+/**
+ * يتحقق من فيديو الإطلاق على الخادم قبل أي خطة أو مسودة: المرجع يجب أن يكون
+ * أصدره الخادم نفسه (توقيع HMAC) وأن يكون موجوداً ومملوكاً للمستخدم ونوعه وحجمه
+ * صالحين. لا رابط عميل خام يُقبل ولا يُنزَّل من الشبكة.
+ */
+function verifyLaunchVideoRequest(user: ServerUser, rawUrl: unknown): LaunchVideoVerification {
+  return verifyLaunchVideoAsset({
+    videoUrl: rawUrl,
+    requesterId: user.id,
+    isOwner: user.role === "owner",
+    deps: {
+      verifySignature: verifyMediaSignature,
+      lookup: (mediaRef) => {
+        const media = contentMedia.get(mediaRef);
+        if (!media) return null;
+        return { mediaRef, ownerId: media.ownerId ?? null, mimeType: media.mimeType, bytes: media.bytes, createdAt: media.createdAt };
+      },
+      canonicalUrl: publicMediaUrl,
+    },
+  });
+}
+
+/** يبني نتيجة رفض الفيديو بنفس السبب في المعاينة والإطلاق (لا انحراف بينهما). */
+function launchVideoRejection(res: express.Response, verdict: LaunchVideoVerification) {
+  return res.status(422).json({
+    success: false,
+    code: verdict.ok ? "VIDEO_VERIFICATION_FAILED" : verdict.code,
+    error: verdict.ok ? "تعذّر التحقق من فيديو الإطلاق." : verdict.reasonAr,
+    note: "الفيديو يُرفع مرة واحدة عبر مسار الاستضافة الموجود؛ لا تُقبل روابط خارجية ولا تُنشأ مسودات بوسيط غير متحقَّق.",
+  });
+}
+
 // معاينة الخطة (قراءة فقط): ما سيفعله النظام بالضبط قبل أي كتابة.
+// `videoUrl` اختياري: مرجع المادة الذي أعاده مسار الاستضافة — يُعاد حساب جاهزية
+// كل منصة على الخادم، فلا تعتمد الواجهة على أي علم جاهزية من العميل.
 app.get("/api/owner/products/:id/launch-plan", requireOwner, (req, res) => {
+  const user = (req as any).user as ServerUser;
   const product = workspace.products.find((p: any) => String(p.id) === String(req.params.id));
   if (!product) return res.status(404).json({ success: false, error: "المنتج غير موجود في قاعدة بيانات المعرض." });
+  const rawVideo = typeof req.query.videoUrl === "string" ? req.query.videoUrl : "";
+  let video: LaunchVideoAsset | null = null;
+  if (rawVideo) {
+    const verdict = verifyLaunchVideoRequest(user, rawVideo);
+    if (!verdict.ok) return launchVideoRejection(res, verdict);
+    video = verdict.asset;
+  }
   res.json({
     success: true,
-    plan: buildLaunchPlanForProduct(product),
-    note: "خطة قراءة فقط: لا مسودات ولا نشر. كل قرار يحمل دليله أو يعلن نقص العيّنة.",
+    plan: buildLaunchPlanForProduct(product, video),
+    media: video ? { attached: true, mediaRef: video.mediaRef, mimeType: video.mimeType, bytes: video.bytes } : { attached: false },
+    note: "خطة قراءة فقط: لا مسودات ولا نشر. كل قرار يحمل دليله أو يعلن نقص العيّنة، وجاهزية الوسائط تُحسب على الخادم من المادة المتحقَّقة.",
   });
 });
 
@@ -26793,6 +26864,40 @@ app.post("/api/owner/products/:id/launch", requireOwner, (req, res) => {
   if (!rateLimitAI(user.id)) return res.status(429).json({ success: false, error: "تم تفعيل حماية الطلبات: انتظر دقيقة قبل إرسال طلبات إضافية.", generatedBy: "local-guard" });
   const product = workspace.products.find((p: any) => String(p.id) === String(req.params.id));
   if (!product) return res.status(404).json({ success: false, error: "المنتج غير موجود في قاعدة بيانات المعرض." });
+
+  // فيديو الإطلاق: مرجع مادة أصدره الخادم فقط. يُتحقق قبل أي خطة/كتابة، فلا
+  // تُنشأ مسودة بوسيط غير متحقَّق ولا يُعتمد على أي علم جاهزية من العميل.
+  let video: LaunchVideoAsset | null = null;
+  const rawVideo = typeof req.body?.videoUrl === "string" ? req.body.videoUrl : "";
+  if (rawVideo) {
+    const verdict = verifyLaunchVideoRequest(user, rawVideo);
+    if (!verdict.ok) return launchVideoRejection(res, verdict);
+    video = verdict.asset;
+  }
+
+  // معرّف طلب اختياري: إعادة إرسال نفس الطلب (شبكة/نقرة مكررة) تعيد نفس الحملة
+  // بدل إنشاء إطلاق ثانٍ. يُحفظ داخل الحملة نفسها فيصمد بعد إعادة التشغيل.
+  const requestId = typeof req.body?.requestId === "string" ? req.body.requestId.trim() : "";
+  if (requestId && !/^[A-Za-z0-9_-]{8,80}$/.test(requestId)) {
+    return res.status(400).json({ success: false, code: "INVALID_REQUEST_ID", error: "معرّف الطلب غير صالح (8–80 محرفاً: حروف/أرقام/-/_)." });
+  }
+  if (requestId) {
+    const replayed = (((workspace as any).marketingCampaigns || []) as any[]).find((c: any) => String(c?.launch?.requestId || "") === requestId);
+    if (replayed) {
+      return res.status(200).json({
+        success: true,
+        replayed: true,
+        plan: buildLaunchPlanForProduct(product, video),
+        campaign: {
+          ...campaignSummary(replayed),
+          tasks: campaignTasksFor(replayed.briefs || []),
+          platformResources: replayed.platformResources,
+          warnings: replayed.warnings,
+        },
+        note: "نفس الطلب نُفِّذ سابقاً (منع تكرار دائم)؛ أُعيدت الحملة نفسها ولم تُنشأ مسودات جديدة.",
+      });
+    }
+  }
 
   // نقرة مزدوجة أو إعادة إطلاق قبل إنهاء الأول تُنشئ منشورات مكرّرة لنفس المنتج،
   // وتُضاعف الوصول نفسه بلا فائدة. حملة إطلاق مفتوحة (مسودات/معتمدة/مجدولة) تحجب
@@ -26820,7 +26925,7 @@ app.post("/api/owner/products/:id/launch", requireOwner, (req, res) => {
     }
   }
 
-  const plan = buildLaunchPlanForProduct(product);
+  const plan = buildLaunchPlanForProduct(product, video);
   if (plan.status === "blocked") {
     return res.status(409).json({
       success: false,
@@ -26847,6 +26952,10 @@ app.post("/api/owner/products/:id/launch", requireOwner, (req, res) => {
 
   const plannedPublishAt: Record<string, string> = {};
   for (const p of plan.platforms) if (platforms.includes(p.platform)) plannedPublishAt[p.platform] = p.timing.plannedAtWall;
+  // وسيط كل مسودة من قرار الخطة نفسه (فيديو حيث يقبله الموصل، وإلا الصورة) —
+  // فلا يُرسل رابط خام من العميل ولا يُختلق وسيط لمنصة لا تقبله.
+  const mediaByPlatform: Record<string, { type: "video" | "image" | "none"; url: string | null; mediaRef: string | null }> = {};
+  for (const p of plan.platforms) if (platforms.includes(p.platform)) mediaByPlatform[p.platform] = p.media;
 
   const built = buildCampaignFromProducts({
     user,
@@ -26862,12 +26971,15 @@ app.post("/api/owner/products/:id/launch", requireOwner, (req, res) => {
     createDrafts: req.body?.createDrafts !== false,
     draftStatus: "review",
     plannedPublishAt,
+    mediaByPlatform,
     launch: {
       productId: plan.product.id,
       goal: plan.goal,
       goalReasonAr: plan.goalReasonAr,
       selectedPlatforms: platforms,
       plannedPublishAt,
+      media: plan.media,
+      requestId: requestId || null,
       audience: plan.audience,
       geo: plan.geo,
       learning: plan.learning,

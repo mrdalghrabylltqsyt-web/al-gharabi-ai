@@ -120,6 +120,18 @@ export function mediaRequirementFor(platform: PlatformId): PublishMediaRequireme
 }
 
 /**
+ * منصات يقبل موصلها المنفّذ **فيديو حقيقياً** فعلاً (بايتات لـYouTube، أو رابط
+ * عام لفيسبوك/إنستغرام/ثريدز/تيك توك). تُقرأ من كود `executePlatformPublish`
+ * نفسه: Telegram يرسل نصاً فقط، وGoogle Business منشوراً نصياً، وبقية المنصات
+ * بلا موصل نشر. لذلك لا يُوعَد أي منها بفيديو.
+ */
+const VIDEO_CAPABLE_PLATFORMS = new Set<string>(['youtube', 'facebook', 'instagram', 'threads', 'tiktok']);
+
+export function platformSupportsVideo(platform: PlatformId): boolean {
+  return VIDEO_CAPABLE_PLATFORMS.has(platform);
+}
+
+/**
  * يبني صف جاهزية واحداً من حقائق مُمرَّرة. الحكم حتمي وصريح:
  *  - لا READY_NOW إلا باتصال موثق + موصل منفّذ + مسار نشر موجود.
  *  - غياب الاعتماد/العنوان العام ⇒ CONNECT_REQUIRED مع سبب دقيق.

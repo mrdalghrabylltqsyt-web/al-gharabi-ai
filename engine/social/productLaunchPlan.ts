@@ -60,6 +60,8 @@ export interface LaunchPlatformFact {
   requiresVideo: boolean;
   requiresMedia: boolean;
   acceptsTextOnly: boolean;
+  /** هل يقبل موصل المنصة فيديو حقيقياً؟ (من سجل قدرات الوسائط — لا افتراض). */
+  supportsVideo?: boolean;
   /** إجراء الربط/الإعداد الدقيق حين لا تكون المنصة جاهزة (بلا سرّ). */
   setupActionAr: string;
   /**
@@ -68,6 +70,26 @@ export interface LaunchPlatformFact {
    * للمالك صراحةً — لا يُعدّ «وصولاً عضوياً» بمجرد نجاح الرفع.
    */
   autoPublic?: boolean;
+}
+
+/**
+ * فيديو الإطلاق المعتمد — يُبنى فقط بعد تحقّق الخادم من مرجع مادة أصدره هو
+ * (توقيع + وجود + ملكية + نوع + حجم). لا يُمرَّر رابط عميل خام إلى هذه البنية.
+ */
+export interface LaunchVideoAsset {
+  mediaRef: string;
+  url: string;
+  mimeType: string;
+  bytes: number;
+  uploadedAt?: string | null;
+}
+
+/** وسيط المسودة لكل منصة: فيديو حين يقبله الموصل، وإلا الصورة، وإلا نص. */
+export interface LaunchPlatformMediaChoice {
+  type: 'video' | 'image' | 'none';
+  url: string | null;
+  mediaRef: string | null;
+  reasonAr: string;
 }
 
 export interface LaunchPlatformQuality {
@@ -87,6 +109,8 @@ export interface ProductLaunchPlanInput {
   product: any | null;
   platforms: LaunchPlatformFact[];
   showroom?: { name?: string | null; city?: string | null } | null;
+  /** فيديو مرفوع ومتحقَّق منه على الخادم — يفتح المنصات التي تشترط فيديو. */
+  video?: LaunchVideoAsset | null;
   /** ملاحظات أداء حقيقية (منصة/وقت/مؤشر) — التوقيت يتعلّم منها فقط. */
   timingObservations?: TimingObservation[];
   platformQuality?: LaunchPlatformQuality[];
@@ -120,6 +144,8 @@ export interface LaunchPlatformDecision {
   selectionBasis: PlatformSelectionBasis | null;
   evidenceAr: string;
   mediaRequirementAr: string;
+  /** الوسيط الفعلي الذي سيُرفق بمسودة هذه المنصة (فيديو/صورة/نص). */
+  media: LaunchPlatformMediaChoice;
   timing: {
     status: TimingRecommendation['status'];
     basis: TimingBasis;
@@ -155,6 +181,19 @@ export interface ProductLaunchPlan {
   notes: string;
   platforms: LaunchPlatformDecision[];
   selectedPlatforms: string[];
+  /** وسيط الإطلاق الفعلي: الفيديو المرفوع مرة واحدة والصورة المسجّلة للمنتج. */
+  media: {
+    video: {
+      attached: boolean;
+      mediaRef: string | null;
+      mimeType: string | null;
+      bytes: number;
+      url: string | null;
+      reasonAr: string;
+    };
+    imageUrl: string | null;
+    noteAr: string;
+  };
   /** عدّاد صريح لكل حالة منصة — لا رقمان مختلفان لنفس الاسم. */
   platformSummary: {
     total: number;
@@ -242,6 +281,8 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
   const showroom = input.showroom || {};
   const blockers: LaunchBlocker[] = [];
   const imageUrl = isPublicImageUrl(product?.image) ? String(product.image).trim() : null;
+  // الفيديو يُقبل فقط إن كان متحقَّقاً من الخادم (مرجع موقّع موجود ونوعه/حجمه سليم).
+  const video = input.video && input.video.url && input.video.mediaRef ? input.video : null;
   const price: PriceProvenance | null = product ? priceProvenance(product, nowMs) : null;
   const months = (() => {
     for (const candidate of [product?.installmentMonths, product?.durationMonths]) {
@@ -295,7 +336,26 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
       ? 'verified_profit'
       : (q && q.sales > 0 ? 'recorded_sales' : (q && q.inquiries > 0 ? 'recorded_inquiries' : 'connected_only'));
     const score = verifiedProfit !== null ? 3 : basis === 'recorded_sales' ? 2 : basis === 'recorded_inquiries' ? 1 : 0;
-    const mediaOk = p.requiresVideo ? false : (p.requiresMedia ? Boolean(imageUrl) : true);
+    // الفيديو المرفوع يُفعّل المنصات التي تشترطه أو تقبله؛ الصورة تبقى للمنصات
+    // التي لا تقبل فيديو أو حين لا يوجد فيديو. لا ادعاء وسيط غير موجود.
+    const videoCapable = p.supportsVideo === true;
+    const mediaOk = p.requiresVideo
+      ? Boolean(video)
+      : p.requiresMedia
+        ? Boolean((video && videoCapable) || imageUrl)
+        : true;
+    const mediaChoice: LaunchPlatformMediaChoice = video && videoCapable
+      ? {
+        type: 'video',
+        url: video.url,
+        mediaRef: video.mediaRef,
+        reasonAr: p.requiresVideo
+          ? 'يُرفع الفيديو الحقيقي عبر مسار الرفع المخصص لهذه المنصة.'
+          : 'الفيديو المرفوع من الجهاز يُستخدم لهذه المنصة (رابط عام أو رفع فعلي حسب موصلها).',
+      }
+      : imageUrl
+        ? { type: 'image', url: imageUrl, mediaRef: null, reasonAr: 'صورة المنتج المسجّلة (رابط عام) — هذه المنصة لا تقبل الفيديو أو لم يُرفع فيديو.' }
+        : { type: 'none', url: null, mediaRef: null, reasonAr: 'لا وسيط مرفق؛ تُنشر نصاً فقط حيث يسمح الموصل.' };
     const autoPublic = p.autoPublic !== false;
     const readiness: LaunchPlatformReadiness = !p.supportsPublish
       ? 'publish_unsupported'
@@ -308,9 +368,13 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
             : (autoPublic ? 'ready_public' : 'ready_draft_only');
     const publishable = readiness === 'ready_public' || readiness === 'ready_draft_only';
     const mediaRequirementAr = p.requiresVideo
-      ? 'تحتاج فيديو فعلياً — صورة المنتج لا تكفي.'
+      ? (video ? 'فيديو حقيقي مرفوع من الجهاز ومتحقَّق منه — يغطي شرط هذه المنصة.' : 'تحتاج فيديو فعلياً — ارفع فيديو المنتج من الهاتف أو الحاسوب؛ صورة المنتج لا تكفي.')
       : p.requiresMedia
-        ? (imageUrl ? 'تقبل صورة برابط عام (صورة المنتج المسجّلة).' : 'تحتاج رابط صورة عام؛ المنتج بلا صورة مسجّلة.')
+        ? (video && videoCapable
+          ? 'الفيديو المرفوع من الجهاز يُستخدم لهذه المنصة.'
+          : imageUrl
+            ? 'تقبل صورة برابط عام (صورة المنتج المسجّلة) أو فيديو مرفوعاً.'
+            : 'تحتاج رابط صورة عام أو فيديو مرفوعاً؛ المنتج بلا صورة مسجّلة.')
         : 'تقبل نصاً مجرّداً.';
     const readinessReasonAr = readiness === 'publish_unsupported'
       ? 'سجل الموصل لا يعلن قدرة نشر على هذه المنصة — لا تُنشأ لها مسودة ولا يُوعَد بوصول.'
@@ -330,7 +394,7 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
     const reasonAr = autoPublic
       ? readinessReasonAr
       : `${readinessReasonAr} — تُرفع كمسودة داخل تطبيق المنصة ولا تصل الجمهور تلقائياً؛ أكملها يدوياً.`;
-    return { fact: p, order, score, autoPublic, basis, publishable, readiness, reasonAr, mediaRequirementAr };
+    return { fact: p, order, score, autoPublic, basis, publishable, readiness, reasonAr, mediaRequirementAr, mediaChoice };
   });
 
   // الربح/البيع أولاً، ثم النشر العام قبل «الرفع كمسودة»، ثم ترتيب السجل.
@@ -377,6 +441,7 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
         ? 'من سجلات البيع/الاستفسار المحفوظة لهذه المنصة.'
         : 'من حالة الاتصال الموثّقة في سجل المنصات.',
       mediaRequirementAr: c.mediaRequirementAr,
+      media: c.mediaChoice,
       timing: {
         status: timing.status,
         basis: timing.status === 'supported' ? 'learned' : 'default_unverified',
@@ -427,7 +492,12 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
     if (platformDecisions.filter((p) => p.selected).every((p) => p.timing.basis === 'default_unverified')) {
       nextActionsAr.push('المواعيد افتراضية غير مُتعلَّمة؛ بعد أول نشر مقاس سيتعلّم النظام النافذة الأفضل.');
     }
-    if (!imageUrl) nextActionsAr.push('أضف رابط صورة عام للمنتج لتمكين إنستغرام/تيك توك من النشر.');
+    if (video) {
+      nextActionsAr.push(`الفيديو مرفوع مرة واحدة (${Math.ceil(video.bytes / 1024)} كيلوبايت) ويُستخدم على كل منصة يقبل موصلها الفيديو؛ لا رفع مكرر لكل منصة.`);
+    } else if (input.platforms.some((p) => p.requiresVideo && p.connected)) {
+      nextActionsAr.push('ارفع فيديو المنتج من الهاتف أو الحاسوب لتفتح المنصات التي تشترط فيديو (يوتيوب) — الصورة وحدها لا تكفي.');
+    }
+    if (!imageUrl && !video) nextActionsAr.push('أضف رابط صورة عام للمنتج لتمكين إنستغرام/تيك توك من النشر.');
   }
 
   return {
@@ -441,6 +511,29 @@ export function buildProductLaunchPlan(input: ProductLaunchPlanInput): ProductLa
     notes,
     platforms: platformDecisions,
     selectedPlatforms: selected.map((s) => s.fact.platform),
+    media: {
+      video: video
+        ? {
+          attached: true,
+          mediaRef: video.mediaRef,
+          mimeType: video.mimeType,
+          bytes: video.bytes,
+          url: video.url,
+          reasonAr: 'فيديو حقيقي اختاره المالك من جهازه، رُفع مرة واحدة وتحقّق الخادم من مرجعه ونوعه وحجمه وملكيته.',
+        }
+        : {
+          attached: false,
+          mediaRef: null,
+          mimeType: null,
+          bytes: 0,
+          url: null,
+          reasonAr: 'لم يُرفع فيديو؛ تُستخدم صورة المنتج المسجّلة، والمنصات التي تشترط فيديو تبقى مستبعدة بسببها.',
+        },
+      imageUrl,
+      noteAr: video
+        ? 'الفيديو يُرفع مرة واحدة ويُوزَّع على المنصات التي يقبلها موصلها؛ لا مصنع فيديو ولا رفع منفصل لكل منصة. لا نشر قبل اعتماد المالك.'
+        : 'لا فيديو مرفوع. الصورة المسجّلة تُستخدم حيث تكفي، ولا يُختلق وسيط لمنصة تشترط فيديو.',
+    },
     platformSummary,
     audience: {
       status: audienceStatus,

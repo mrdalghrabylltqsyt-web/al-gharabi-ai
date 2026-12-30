@@ -349,11 +349,15 @@ export interface ProductLaunchPlanPlatform {
   providerVerified: boolean;
   supportsPublish: boolean;
   autoPublic: boolean;
+  /** هل يقبل موصل هذه المنصة فيديو حقيقياً؟ (من سجل الوسائط على الخادم). */
+  supportsVideo?: boolean;
   setupActionAr: string;
   reasonAr: string;
   selectionBasis: 'verified_profit' | 'recorded_sales' | 'recorded_inquiries' | 'connected_only' | null;
   evidenceAr: string;
   mediaRequirementAr: string;
+  /** الوسيط الفعلي الذي سيُرفق بمسودة هذه المنصة (فيديو/صورة/نص). */
+  media: { type: 'video' | 'image' | 'none'; url: string | null; mediaRef: string | null; reasonAr: string };
   timing: {
     status: 'supported' | 'insufficient_sample';
     basis: 'learned' | 'default_unverified';
@@ -389,6 +393,12 @@ export interface ProductLaunchPlan {
   notes: string;
   platforms: ProductLaunchPlanPlatform[];
   selectedPlatforms: string[];
+  /** وسيط الإطلاق الفعلي: الفيديو المرفوع مرة واحدة والصورة المسجّلة للمنتج. */
+  media?: {
+    video: { attached: boolean; mediaRef: string | null; mimeType: string | null; bytes: number; url: string | null; reasonAr: string };
+    imageUrl: string | null;
+    noteAr: string;
+  };
   platformSummary: {
     total: number;
     connected: number;

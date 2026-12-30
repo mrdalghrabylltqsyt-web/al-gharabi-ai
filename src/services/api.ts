@@ -1596,26 +1596,42 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
   // الإطلاق بنقرة واحدة: خطة مبنية على الأدلة ثم حملة مسودات للمراجعة.
   // ---------------------------------------------------------------
 
-  /** معاينة خطة إطلاق منتج (قراءة فقط): الهدف، المنصات الجاهزة، التوقيت، والجمهور. */
-  async previewProductLaunch(productId: string): Promise<ProductLaunchPlan> {
-    const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/launch-plan`, { headers: getAuthHeaders() });
+  /**
+   * معاينة خطة إطلاق منتج (قراءة فقط): الهدف، المنصات الجاهزة، التوقيت، والجمهور.
+   * `videoUrl` = مرجع المادة الذي أعاده `hostContentVideo` — يُتحقق منه الخادم
+   * ويُعاد حساب جاهزية المنصات، فلا تُرسَل أي أعلام جاهزية من المتصفح.
+   */
+  async previewProductLaunch(productId: string, options: { videoUrl?: string } = {}): Promise<ProductLaunchPlan> {
+    const query = options.videoUrl ? `?videoUrl=${encodeURIComponent(options.videoUrl)}` : '';
+    const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/launch-plan${query}`, { headers: getAuthHeaders() });
     const data = await res.json();
-    if (!res.ok || !data.success) throw new Error(data.error || 'تعذر بناء خطة الإطلاق');
+    if (!res.ok || !data.success) {
+      const error = new Error(data.error || 'تعذر بناء خطة الإطلاق') as Error & { code?: string };
+      error.code = data.code;
+      throw error;
+    }
     return data.plan as ProductLaunchPlan;
   },
 
-  /** ينشئ حملة إطلاق بمسودات «مراجعة» ومواعيد نشر مخططة. لا ينشر شيئاً بنفسه. */
-  async launchProduct(productId: string, payload: { platforms?: string[] } = {}): Promise<{ plan: ProductLaunchPlan; campaign: MarketingCampaignDetail & { tasks: MarketingCampaignTask[] } }> {
+  /**
+   * ينشئ حملة إطلاق بمسودات «مراجعة» ومواعيد نشر مخططة. لا ينشر شيئاً بنفسه.
+   * `requestId` يمنع تكرار الإطلاق عند إعادة إرسال الطلب نفسه (شبكة/نقرة مكررة).
+   */
+  async launchProduct(
+    productId: string,
+    payload: { platforms?: string[]; videoUrl?: string; requestId?: string; force?: boolean } = {},
+  ): Promise<{ plan: ProductLaunchPlan; campaign: MarketingCampaignDetail & { tasks: MarketingCampaignTask[] }; replayed?: boolean }> {
     const res = await fetch(`/api/owner/products/${encodeURIComponent(productId)}/launch`, {
       method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok || !data.success) {
-      const error = new Error(data.error || 'تعذر إطلاق المنتج') as Error & { plan?: ProductLaunchPlan };
+      const error = new Error(data.error || 'تعذر إطلاق المنتج') as Error & { plan?: ProductLaunchPlan; code?: string };
       error.plan = data.plan;
+      error.code = data.code;
       throw error;
     }
-    return { plan: data.plan as ProductLaunchPlan, campaign: data.campaign };
+    return { plan: data.plan as ProductLaunchPlan, campaign: data.campaign, replayed: data.replayed === true };
   },
 
   // ---------------------------------------------------------------
