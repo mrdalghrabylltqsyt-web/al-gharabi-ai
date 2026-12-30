@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import {
   Database,
@@ -99,6 +99,8 @@ export const ShowroomDatabaseView: React.FC = () => {
   const [launchVideoUploading, setLaunchVideoUploading] = useState<boolean>(false);
   // معرّف الطلب يثبّت النقرة الواحدة: إعادة الإرسال تعيد الحملة نفسها لا نسخة ثانية.
   const [launchRequestId, setLaunchRequestId] = useState<string>('');
+  // تسلسل طلبات الخطة: يمنع رداً قديماً من طمس خطة أحدث بعد رفع/إزالة الفيديو.
+  const launchPlanRequest = useRef(0);
   const [isDeletingProduct, setIsDeletingProduct] = useState<boolean>(false);
 
   // New Product State
@@ -263,7 +265,16 @@ export const ShowroomDatabaseView: React.FC = () => {
   // معاينة خطة الإطلاق: تُعرض الأدلة والسبب قبل أي كتابة. الفيديو المرفوع
   // يُعاد إرساله للخادم ليُعاد حساب جاهزية المنصات على الخادم نفسه.
   const refreshLaunchPlan = async (product: ShowroomProduct, videoUrl?: string) => {
-    setLaunchPlan(await apiService.previewProductLaunch(product.id, videoUrl ? { videoUrl } : {}));
+    const seq = ++launchPlanRequest.current;
+    try {
+      const plan = await apiService.previewProductLaunch(product.id, videoUrl ? { videoUrl } : {});
+      // رد قديم بعد تغيير أحدث (رفع/إزالة الفيديو) لا يطمس الحالة الجديدة.
+      if (seq !== launchPlanRequest.current) return;
+      setLaunchPlan(plan);
+    } catch (err) {
+      if (seq !== launchPlanRequest.current) return;
+      throw err;
+    }
   };
 
   const openLaunchPreview = async (product: ShowroomProduct) => {
