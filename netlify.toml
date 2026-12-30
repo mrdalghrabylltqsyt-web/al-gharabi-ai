@@ -4,7 +4,13 @@
   # الخطة المجانية (رصيد بناء Netlify محدود): الموقع هنا واجهة + proxy فقط، فلا
   # يُعاد البناء إلا إذا تغيّر ما يدخل حزمة الواجهة. أغلب الدمج يمسّ الخادم
   # (server.ts/engine) الذي يعمل على Render وحده. exit 0 = تخطٍّ، 1 = بناء.
-  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- src index.html public vite.config.ts netlify.toml netlify package.json package-lock.json tsconfig.json"
+  #
+  # عقد Netlify: 0 = تخطٍّ، 1 = بناء فقط. `git diff --quiet` يخرج **128** عند
+  # مرجع غير موجود (CACHED_COMMIT_REF قد يشير إلى آخر نشر إنتاجي ناجح وهو commit
+  # لم يُجلَب في النسخة السطحية)، فيُسقط النشر الإنتاجي في ~5ث بلا سجل بناء بينما
+  # تنجح المعاينات (مرجعها commit أساس الـPR الحاضر). لهذا نغلّف الأمر بحيث لا يخرج
+  # إلا 0 أو 1: غياب المرجع أو تعذّر الفرق أو نفس الـcommit (إعادة نشر يدوية) ⇒ بناء.
+  ignore = "if [ -z \"$CACHED_COMMIT_REF\" ] || [ \"$CACHED_COMMIT_REF\" = \"$COMMIT_REF\" ]; then exit 1; fi; git diff --quiet \"$CACHED_COMMIT_REF\" \"$COMMIT_REF\" -- src index.html public vite.config.ts netlify.toml netlify package.json package-lock.json tsconfig.json 2>/dev/null; rc=$?; if [ \"$rc\" -eq 0 ]; then exit 0; fi; exit 1"
 
 # تثبيت نسخة Node على Netlify: الكود والاختبارات مبنية على Node 20+،
 # وتثبيتها يمنع أي انحراف في بيئة البناء بين المحلي والنشر.
