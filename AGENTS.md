@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 265 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2090 فحصاً.
+**الأعداد الحالية:** `npm test` = 267 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة) · `final-audit` = 2096 فحصاً.
 
 **إطلاق المنتج بنقرة واحدة: خطة بأدلة ← محتوى ← اعتماد ← نشر مجدول ← زبون جاد ← المالك (2026-12-28):**
 أربعة انقطاعات مُثبتة في مسار «اختر منتجاً ← انشر ← بِع» أُصلحت بلا بناء نظام جديد:
@@ -70,6 +70,28 @@ Math.max(1, Math.min(5, input.maxPlatforms ?? 3))` في `engine/social/productLa
 `test:product-launch-plan` (2/5/6/8 منصة + الحالات الست + منصة سادسة تُضاف) ورحلة تُثبت كل المنصات العشر مرئية
 وإعادة إقلاع باتصالات جديدة ⇒ ست منصات مختارة، و4 فحوص `launch-plan-no-platform-cap`/
 `launch-plan-all-platforms-visible`/`launch-platform-facts-from-registry`/`launch-selection-gates-preserved`.
+
+**فيديو حقيقي واحد من جهاز المالك يُعاد في كل المنصات القابلة — بلا مصنع فيديو (2026-12-30، Issue #240):**
+كان الإطلاق يبني مسودات بالصورة فقط، فتُستبعد يوتيوب وتيك توك دائماً (`missing_media`) ولا سبيل لرفع فيديو
+حقيقي من هاتف/حاسوب. الآن: (أ) `src/components/content/ProductVideoPicker.tsx` (مكوّن واحد، رفع مرة واحدة
+عبر `apiService.hostContentVideo` القائم) داخل نافذة إطلاق المنتج في `ShowroomDatabaseView.tsx`، بحالات
+`idle|uploading|uploaded|error` + إعادة المحاولة + إزالة الفيديو، وإعادة جلب الخطة عند كل تغيير (لا إطلاق
+أثناء الرفع). (ب) الخادم لا يثق برابط العميل: `engine/social/launchVideoAsset.ts` (`verifyLaunchVideoAsset`)
+يتحقق من **توقيع HMAC + وجود البايتات + ملكية الرفع + نوع الوسيط + الحجم** عبر `contentMedia` المخزّن على
+الخادم (`m-<sha256[0:16]>`)، وأي رابط خارجي ⇒ 422 `VIDEO_NOT_SERVER_HOSTED`، ومادة مزالة/منتهية ⇒
+`VIDEO_ASSET_UNAVAILABLE` — بلا أي جلب شبكي للرابط. مسار الإطلاق (`GET /api/owner/products/:id/launch-plan?videoUrl=`
+و`POST /api/owner/products/:id/launch`) يستخدم نفس التحقق (لا انحراف بين المعاينة والإطلاق). (ج) قبول
+الفيديو لكل منصة من سجل الوسائط (`supportsVideo` من `platformSupportsVideo`) لا من قائمة أسماء: فيسبوك
+(فيديو صفحة)، إنستغرام (ريلز/فيديو)، يوتيوب (رفع حقيقي)، تيك توك (رفع **مسودة فقط** معلن)، تليغرام (نص
+فقط ⇒ لا فيديو)، ثريدز حسب قدراتها — وكل منصة تظهر بحالتها ولا تُخفى. (د) مسودة واحدة لكل منصة: مرجع
+الفيديو (`mediaRef`) يُحفظ على المنشور، و`publishWorkspacePostToPlatforms` يمرّره للموصّل، فرفع واحد لا
+رفع لكل منصة. (هـ) `plannedPublishAt` يُحفظ في التطبيع فيبقى بعد إعادة التشغيل، والاعتماد يحوّله إلى
+`scheduledFor` بموافقة صريحة (`scheduledPublishApproved`) ثم المُشغّل المجدول ينشر عبر المسار نفسه (لا نشر
+بلا موافقة). (و) رفع الفيديو يُحفظ دائماً (`await Promise.all([persistStateDurable(), persistContentMedia()])`)
+فيصمد الرابط بعد إعادة التشغيل، ولا تُبنى مسودة على بايتات مفقودة.
+الاختبارات: `test:product-launch-video` (47) و`test:product-launch-video-server` (64 على خادم حقيقي بمزوّد
+وهمي: رفع/تحقق/جاهزية/مسودات/اعتماد/جدولة/نشر بمعرّف/منع التكرار/إزالة الفيديو/إعادة التشغيل/401-403) و6
+فحوص `launch-video-*` في final-audit.
 
 **حقيقة حالة المنصة — سبعة معانٍ منفصلة ومصدر واحد (2026-12-27، `engine/social/platformStatusTruth.ts`):**
 كانت الشاشات تخلط جاهزية الكود بالإعداد بالتفويض بالاتصال بالقراءة بالنشر بالاستقبال، فتُعلن منصة «متصلة»
@@ -512,7 +534,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2090 فحصاً)
+npm run final-audit    # node final-audit.mjs (2096 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

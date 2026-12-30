@@ -258,10 +258,10 @@ function run(): void {
   const hostRouteSrc = hostRouteStart >= 0 ? serverSource.slice(hostRouteStart, hostRouteStart + 1700) : '';
   check('مسار الاستضافة التلقائية موجود', hostRouteSrc.length > 100);
   check('محمي بمصادقة + صلاحية تحرير المحتوى (لا owner فقط)', hostRouteSrc.includes('authenticateToken') && hostRouteSrc.includes('canEditContent(user.role)'));
-  check('يعيد استخدام resolvePublicVideoUrl الحقيقية (لا رفع مزدوج)', hostRouteSrc.includes('resolvePublicVideoUrl(req.body'));
+  check('يعيد استخدام resolvePublicVideoUrl الحقيقية (لا رفع مزدوج)', hostRouteSrc.includes('resolvePublicVideoUrl(') && hostRouteSrc.includes('ownerId: user.id'));
   check('لا نجاح بلا رابط فعلي', /if \(!resolved\.url\)/.test(hostRouteSrc));
   // Task #25: مهلة إجمالية صريحة حول السلسلة كاملة — لا تعليق بلا نهاية لرفع الفيديو.
-  check('المسار يلفّ السلسلة بمهلة صريحة (لا تعليق بلا نهاية)', hostRouteSrc.includes('settleWithTimeout(resolvePublicVideoUrl(req.body') && hostRouteSrc.includes('HOSTING_TIMEOUT'));
+  check('المسار يلفّ السلسلة بمهلة صريحة (لا تعليق بلا نهاية)', hostRouteSrc.includes('settleWithTimeout(resolvePublicVideoUrl(') && hostRouteSrc.includes('HOSTING_TIMEOUT'));
 
   const apiServiceSrc = readFileSync(join(process.cwd(), 'src/services/api.ts'), 'utf8');
   check('apiService.hostContentVideo موجودة', apiServiceSrc.includes('async hostContentVideo('));

@@ -1568,7 +1568,7 @@ const driveTimeoutsModule = fs.existsSync(path.join(root, 'tools/dr/drive-timeou
 const driveClientSrc = fs.existsSync(path.join(root, 'tools/dr/drive-client.mjs')) ? read('tools/dr/drive-client.mjs') : '';
 add('drive-host-timeout-single-source', driveTimeoutsModule.includes('export function settleWithTimeout') && driveTimeoutsModule.includes('export function resolveRequestTimeoutMs') && driveTimeoutsModule.includes('DRIVE_TRANSFER_TIMEOUT_MS') && /DRIVE_TRANSFER_TIMEOUT_MS\s*=\s*90_000/.test(driveTimeoutsModule) && /DRIVE_METADATA_TIMEOUT_MS\s*=\s*60_000/.test(driveTimeoutsModule) && /DRIVE_PUBLIC_HOST_TIMEOUT_MS\s*=\s*90_000/.test(driveTimeoutsModule), 'مهلات Drive من مصدر واحد في نطاق 60–90s (settleWithTimeout + تصنيف حسب شکل الطلب + مهلة المسار)');
 add('drive-host-timeout-transport', driveClientSrc.includes('timeout: perRequestMs') && driveClientSrc.includes('resolveRequestTimeoutMs(opts)'), 'ناقل gaxios يمرّر مهلة صريحة لكل طلب (لا تعليق بلا نهاية)');
-add('drive-host-timeout-route-guard', server.includes('settleWithTimeout(resolvePublicVideoUrl(req.body') && server.includes('HOSTING_TIMEOUT'), 'المسار العام يلفّ السلسلة كاملة بمهلة ويرد HOSTING_TIMEOUT صريحاً');
+add('drive-host-timeout-route-guard', server.includes('settleWithTimeout(resolvePublicVideoUrl(') && server.includes('HOSTING_TIMEOUT'), 'المسار العام يلفّ السلسلة كاملة بمهلة ويرد HOSTING_TIMEOUT صريحاً');
 add('drive-host-timeout-idempotency', /const mutating = method === 'POST'/.test(driveClientSrc) && /retriableNow/.test(driveClientSrc) && /code === 'server_error'/.test(driveClientSrc), 'إعادة المحاولة لا تُطبَّق على طلب مُغيِّر عند timeout/شبكة (منع نسخة مكرّرة)');
 add('drive-host-timeout-tests', fs.existsSync(path.join(root, 'engine/tests/dr/dr.drive.timeouts.test.ts')) && pkg.scripts['test:dr-drive-timeouts'] && fs.existsSync(path.join(root, 'engine/tests/dr/dr.video.host.timeout.integration.test.ts')) && pkg.scripts['test:dr-video-host-timeout'], 'اختبارا مهلة Drive (وحدة + تكامل) مسجّلان');
 add('drive-host-timeout-tests-in-suite', (pkg.scripts['test:dr'] || '').includes('test:dr-drive-timeouts') && (pkg.scripts['test:dr'] || '').includes('test:dr-video-host-timeout') && pkgTest.includes('test:dr'), 'اختبارا مهلة Drive ضمن سلسلة npm test (عبر test:dr)');
@@ -6959,9 +6959,10 @@ add('watcher-advisory-not-authority',
     'حارس الادعاءات يقرأ حقائق المنتج المسجّل على المنشور (كان يبنيها من null فيحجب كل سعر حقيقي)');
   add('campaign-media-type-propagated',
     /function buildCampaignFromProducts\(/.test(server) &&
-    /mediaType:\s*hasPublicImage\s*\?\s*"image"/.test(server) &&
+    /const draftMediaType = chosenVideo \? "video" as const : \(draftMediaUrl \? "image" as const : undefined\)/.test(server) &&
+    /mediaType:\s*draftMediaType/.test(server) &&
     read('engine/tests/product.launch.journey.test.ts').includes("p.mediaType === 'image'"),
-    'مسودات الحملة تحمل نوع الوسيط فلا تفشل المنصات التي تشترط صورة بـMEDIA_REQUIRED');
+    'مسودات الحملة تحمل نوع الوسيط فلا تفشل المنصات التي تشترط صورة بـMEDIA_REQUIRED (وفيديو حيث يقبله الموصل)');
   add('scheduled-publish-worker-wired',
     server.includes('async function runScheduledPublishCycle(') &&
     server.includes('post?.scheduledPublishApproved !== true') &&
@@ -7034,6 +7035,53 @@ add('watcher-advisory-not-authority',
     read('engine/tests/product.launch.plan.test.ts').includes('لا منصة غير موثّقة مختارة') &&
     read('engine/tests/product.launch.plan.test.ts').includes('[[2, 2], [5, 5], [6, 6], [8, 8]]'),
     'إزالة السقف لا تتجاوز بوابات الجاهزية: غير الموثّقة وغير القادرة على النشر لا تُختار، والاختبار يثبت 2/5/6/8 منصة');
+  // #240: فيديو حقيقي واحد يرفعه المالك من هاتفه/حاسوبه، ويُعاد التحقق منه على الخادم.
+  add('launch-video-from-device-wired',
+    read('src/components/database/ShowroomDatabaseView.tsx').includes('ProductVideoPicker') &&
+    read('src/components/database/ShowroomDatabaseView.tsx').includes('onLaunchVideoChange') &&
+    read('src/components/content/ProductVideoPicker.tsx').includes('type="file"') &&
+    read('src/components/content/ProductVideoPicker.tsx').includes('apiService.hostContentVideo(') &&
+    read('src/components/content/ProductVideoPicker.tsx').includes('إعادة المحاولة') &&
+    read('src/components/content/ProductVideoPicker.tsx').includes('إزالة الفيديو'),
+    'نافذة الإطلاق تتيح اختيار فيديو حقيقي من الجهاز عبر مسار الاستضافة الموجود (رفع/فشل/إعادة/إزالة) بلا مصنع فيديو');
+  add('launch-video-server-verified-not-trusted',
+    server.includes('verifyLaunchVideoAsset(') &&
+    server.includes('verifySignature: verifyMediaSignature') &&
+    server.includes('const rawVideo = typeof req.query.videoUrl === "string"') &&
+    server.includes('const rawVideo = typeof req.body?.videoUrl === "string"') &&
+    server.includes('function launchVideoRejection(') &&
+    read('engine/social/launchVideoAsset.ts').includes('VIDEO_NOT_SERVER_HOSTED') &&
+    !/from ['"]node:http|fetch\(/.test(read('engine/social/launchVideoAsset.ts')),
+    'الخادم لا يثق برابط العميل: توقيع + ملكية + وجود + نوع + حجم، بلا أي جلب شبكي للرابط');
+  add('launch-video-platform-capability-from-registry',
+    read('engine/social/publishReadiness.ts').includes('export function platformSupportsVideo(') &&
+    server.includes('supportsVideo: platformSupportsVideo(p.id)') &&
+    read('engine/social/productLaunchPlan.ts').includes('p.supportsVideo === true') &&
+    !/platform === ['"](facebook|instagram|youtube|tiktok)['"]/.test(read('engine/social/productLaunchPlan.ts')),
+    'قبول الفيديو لكل منصة من سجل الوسائط لا من قائمة أسماء ثابتة؛ والاتصال وحده لا يعني قبول الفيديو');
+  add('launch-video-propagated-to-drafts-and-publish',
+    server.includes('mediaByPlatform') &&
+    server.includes('mediaRef: draftMediaRef') &&
+    server.includes('mediaRef: cleanText(b.mediaRef, 120) || undefined') &&
+    server.includes('mediaFields.mediaRef = post.mediaRef') &&
+    read('engine/tests/product.launch.video.server.test.ts').includes('مسودة يوتيوب تحمل فيديو حقيقياً ومرجع مادة'),
+    'مرجع الفيديو الواحد ينتقل من الخطة إلى المسودة إلى المنفّذ (رفع واحد، لا رفع لكل منصة)');
+  add('launch-video-idempotent-and-durable',
+    server.includes('code: "INVALID_REQUEST_ID"') &&
+    server.includes('String(c?.launch?.requestId || "") === requestId') &&
+    server.includes('requestId: requestId || null') &&
+    server.includes('await Promise.all([persistStateDurable(), persistContentMedia()])') &&
+    read('engine/tests/product.launch.video.server.test.ts').includes('نفس requestId => 200 replayed') &&
+    read('engine/tests/product.launch.video.server.test.ts').includes('الفيديو يبقى متحقَّقاً بعد إعادة التشغيل'),
+    'منع تكرار الإطلاق بمعرّف طلب محفوظ، والمواد تُحفظ فتصمد بعد إعادة التشغيل (لا رابط لبايتات مفقودة)');
+  add('launch-video-regression-tests',
+    pkg.scripts['test:product-launch-video'] === 'tsx engine/tests/product.launch.video.test.ts' &&
+    pkg.scripts['test:product-launch-video-server'] === 'tsx engine/tests/product.launch.video.server.test.ts' &&
+    read('package.json').includes('npm run test:product-launch-video') &&
+    read('package.json').includes('npm run test:product-launch-video-server') &&
+    read('engine/tests/product.launch.video.test.ts').includes('نفس مرجع المادة (رفع واحد)') &&
+    read('engine/tests/product.launch.video.server.test.ts').includes('يوتيوب لم يُنشر بلا اعتماد المالك'),
+    'اختبار منطق الفيديو + رحلة خادم حقيقي (رفع/تحقق/جاهزية/مسودات/اعتماد/نشر بمزوّد وهمي) يمنعان الرجوع');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);
