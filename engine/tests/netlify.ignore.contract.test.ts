@@ -30,10 +30,18 @@ function git(cwd: string, args: string[]): string {
 
 /** يشغّل أمر ignore كما يشغّله Netlify (Bash + متغيّرات Git) ويعيد رمز الخروج. */
 function runIgnore(cmd: string, cwd: string, cached: string, commit: string): number {
+  // بيئة صريحة محدودة (لا وراثة process.env كاملة) — التزاماً بفحص عزل الاختبارات.
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin',
+    HOME: cwd,
+    LANG: 'C',
+    CACHED_COMMIT_REF: cached,
+    COMMIT_REF: commit,
+  };
   try {
     execFileSync('bash', ['-c', cmd], {
       cwd,
-      env: { ...process.env, CACHED_COMMIT_REF: cached, COMMIT_REF: commit },
+      env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     return 0;
