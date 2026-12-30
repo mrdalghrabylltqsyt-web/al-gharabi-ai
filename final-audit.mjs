@@ -104,6 +104,19 @@ add('r1-netlify-dr-source-404-preserved', /from = "\/dr-source\/\*"[\s\S]*?statu
 add('r1-netlify-proxy-test', read('engine/tests/netlify.function.test.ts').includes('al-gharabi-ai\\.onrender\\.com') ||
   read('engine/tests/netlify.coldstart.test.ts').includes('al-gharabi-ai\\.onrender\\.com'),
   'اختبار Netlify يتحقق من هدف الـproxy إلى Render (R1)');
+// #244: أمر ignore في Netlify لا يخرج إلا 0/1. `git diff --quiet` وحده يخرج 128
+// عند مرجع CACHED غير موجود (آخر نشر إنتاجي قديم غير مجلوب في النسخة السطحية)،
+// فيُسقط النشر الإنتاجي بلا سجل بينما تنجح المعاينات. يلزم حارس المرجع والترجمة الصريحة.
+add('netlify-ignore-exit-code-contract',
+  /\[ -z \\"\$CACHED_COMMIT_REF\\" \]/.test(read('netlify.toml')) &&
+  /rc=\$\?/.test(read('netlify.toml')) &&
+  /exit 1/.test(read('netlify.toml')) &&
+  !/ignore = "git diff --quiet [^;"]*"$/.test(read('netlify.toml')),
+  '#244: أمر ignore يضمن 0/1 فقط (حارس مرجع CACHED + ترجمة رمز git) فلا يفشل النشر الإنتاجي بـ128');
+add('netlify-ignore-contract-test-wired',
+  /test:netlify-ignore/.test(read('package.json')) &&
+  fs.existsSync(path.join(root, 'engine/tests/netlify.ignore.contract.test.ts')),
+  '#244: اختبار عقد أمر ignore موصول في npm test');
 
 // فحص أسرار: لا مفاتيح مزودين ولا توكن GitHub في الملفات الإنتاجية.
 const sourceFiles = ['server.ts', 'engine/notifications/owner-email.ts', 'netlify/functions/api.ts'];
