@@ -3695,24 +3695,123 @@ add('watcher-advisory-not-authority',
   })(), 'كلا نقطتي الفحص الحيّتين (/api/health و/api/readiness) تضبطان Cache-Control: no-store و Pragma: no-cache');
 
   // نبضة الإيقاظ محدودة النطاق: خطة Render المجانية 750 ساعة/شهر لكل Workspace
-  // (مشتركة مع مركز التعافي)، فنطاق 24/7 يكسر الحصة ويخالف «مجاني للأبد». لذلك
-  // يجب أن يكون كل جدول cron بالضبط "*/10 3-20 * * *" (06:00→24:00 بغداد = 03:00→21:00 UTC)
-  // ولا يجوز أي جدول يغطّي كل الساعات (حقل الساعة = * أو 0-23).
+  // (مشتركة مع مركز التعافي)، فنطاق 24/7 يكسر الحصة ويخالف «مجاني للأبد». النافذة
+  // المعتمدة 08:00–23:00 بغداد = 05:00–20:00 UTC، مع استيقاظ صباحي واحد 04:45 UTC.
+  // لا يجوز أي جدول يغطّي كل الساعات (حقل الساعة = * أو 0-23).
   add('keep-alive-window-scoped', (() => {
     const wfPath = '.github/workflows/keep-alive.yml';
     if (!fs.existsSync(path.join(root, wfPath))) return false;
     const wf = read(wfPath);
     const crons = [...wf.matchAll(/cron:\s*["']?([^"'\n]+)["']?/g)].map((m) => m[1].trim());
     if (crons.length === 0) return false;
-    const allExpected = crons.every((c) => c === '*/10 5-20 * * *');
+    const allowed = ['*/10 5-19 * * *', '45 4 * * *'];
+    const allExpected = crons.every((c) => allowed.includes(c));
+    const hasDaytime = crons.includes('*/10 5-19 * * *');
+    const hasMorningWake = crons.includes('45 4 * * *');
     const hitsHealth = wf.includes('https://al-gharabi-ai.onrender.com/healthz');
     // منع أي جدول يغطّي كل الساعات: حقل الساعة (الثاني) = * أو 0-23.
     const anyFullDay = crons.some((c) => {
       const hour = (c.split(/\s+/) || [])[1];
       return hour === '*' || hour === '0-23';
     });
-    return allExpected && hitsHealth && !anyFullDay;
-  })(), 'نبضة الإيقاظ محصورة بنافذة العمل 08:00–24:00 بغداد = 05:00–21:00 UTC (كل جدول cron = "*/10 5-20 * * *") وتستهدف /healthz فقط، بلا أي جدول يغطّي 24 ساعة');
+    // لا نبضة في ساعات النوم (20:00–04:59 UTC) إلا استيقاظ الصباح الواحد.
+    // حقل الساعة يجب أن يقع كاملاً داخل 04..19 UTC؛ والدقيقة لا تكون * (كل دقيقة).
+    const hourWithinDay = (spec) => String(spec || '').split(',').every((part) => {
+      const range = /^(\d+)-(\d+)$/.exec(part);
+      if (range) return Number(range[1]) >= 4 && Number(range[2]) <= 19 && Number(range[1]) <= Number(range[2]);
+      const n = Number(part);
+      return Number.isFinite(n) && n >= 4 && n <= 19;
+    });
+    const nightCron = crons.some((c) => {
+      if (c === '45 4 * * *') return false;
+      const [minute, hour] = c.split(/\s+/);
+      return minute === '*' || !hourWithinDay(hour);
+    });
+    return allExpected && hasDaytime && hasMorningWake && hitsHealth && !anyFullDay && !nightCron;
+  })(), 'نبضة الإيقاظ محصورة بنافذة العمل 08:00–23:00 بغداد = 05:00–20:00 UTC (نبضة "*/10 5-19" + استيقاظ صباحي واحد "45 4") وتستهدف /healthz، بلا أي طلب في ساعات النوم أو جدول يغطّي 24 ساعة');
+
+  // الاستيقاظ الصباحي يتحقق فعلياً ولا يدّعي نجاحاً: /healthz ثم /api/health،
+  // إعادة محاولة محدودة، وفشل صريح (::error::) عند عدم التحقق.
+  add('keep-alive-morning-wake-verified', (() => {
+    const wf = read('.github/workflows/keep-alive.yml');
+    return wf.includes('/api/health')
+      && /for attempt in \$\(seq 1 10\)/.test(wf)
+      && wf.includes('::error::فشل الإيقاظ الصباحي')
+      && wf.includes('activeWindow')
+      && wf.includes('dailyCycle');
+  })(), 'الاستيقاظ الصباحي: 10 محاولات، تحقق من /api/health (النافذة وحالة الاستئناف)، وفشل صريح بلا ادعاء نجاح');
+
+  // دورة اليوم (Issue #246): نافذة 08:00–23:00 بغداد + نوم 9 ساعات + استئناف صباحي متحقق.
+  // الفحوص تمنع التراجع: نافذة قديمة، نبضة ليلية، نشر مجدول أثناء الاستئناف، أو استئناف
+  // بلا قفل دائم/بلا checkpoint/بلا تقرير حقيقي.
+  add('daily-cycle-window-2300', (() => {
+    const src = read('engine/ops/activeWindow.ts');
+    return /endUtcHour:\s*20\b/.test(src) && src.includes('08:00–23:00 بغداد');
+  })(), 'النافذة الافتراضية 08:00–23:00 بغداد = 05:00–20:00 UTC (نوم 9 ساعات)');
+
+  add('daily-cycle-state-machine', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const phases = ['QUIESCING', 'SLEEPING', 'WAKING', 'RECONCILING', 'ACTIVE', 'DEGRADED', 'NEEDS_OWNER'];
+    return phases.every((p) => src.includes(`'${p}'`))
+      && src.includes('export function nextPhase')
+      && src.includes('export function tryAcquireRecoveryLease')
+      && src.includes('export function decideMissedPublish')
+      && src.includes('export function buildMorningReport');
+  })(), 'آلة الحالة السبع + قفل دائم + مصالحة نشر + تقرير صباحي في وحدة واحدة');
+
+  add('daily-cycle-checkpoint-durable', (() => {
+    const srv = read('server.ts');
+    return srv.includes('const STORAGE_KEY_DAILY_CYCLE = "dailyCycle"')
+      && srv.includes('normalizeDailyCheckpoint(')
+      && srv.includes('storageAdapter.write(STORAGE_KEY_DAILY_CYCLE')
+      && srv.includes('collectDailyProviderCursors()')
+      && srv.includes('collectDailyPublishReceipts()')
+      && srv.includes('buildDailyQuotaSnapshot()');
+  })(), 'checkpoint دائم في نفس المخزن: مؤشرات المزامنة + إيصالات النشر + الحمل + الحصة');
+
+  add('daily-cycle-publish-no-burst', (() => {
+    const srv = read('server.ts');
+    return /if \(dailyCycleBlocksPublishing\(\)\) return \{ published: 0, failed: 0, skipped: 0, reason: "daily_recovery" \}/.test(srv)
+      && srv.includes("setDailyPhase('RECONCILING'")
+      && srv.includes('reconcileMissedPublishes(Date.now())')
+      && srv.includes('SCHEDULED_DURING_SLEEP_NEEDS_OWNER');
+  })(), 'لا نشر مجدول أثناء الاستئناف: كل منشور فات يُصالح (إيصال/إعادة جدولة/بيد المالك)');
+
+  add('daily-cycle-no-double-publish', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const srv = read('server.ts');
+    return src.includes("action: 'already_published'") && src.includes('providerPostId')
+      && srv.includes('dailyProviderPostIdOfPost(post)')
+      && srv.includes('postHasProviderReceipt(post)');
+  })(), 'إيصال المزوّد يمنع إعادة النشر قبل أي محاولة');
+
+  add('daily-cycle-owner-endpoints-guarded', (() => {
+    const srv = read('server.ts');
+    return /app\.get\("\/api\/owner\/daily-cycle", requireOwner/.test(srv)
+      && /app\.post\("\/api\/owner\/daily-cycle\/recover", requireOwner/.test(srv);
+  })(), 'مساري التقرير والاستئناف للمالك فقط (requireOwner)');
+
+  add('daily-cycle-health-visible', (() => {
+    const srv = read('server.ts');
+    return srv.includes('dailyCycle: (() => {') && srv.includes("phase: view.phase") && srv.includes('blocksPublishing: view.blocksPublishing');
+  })(), '/api/health يعلن حالة دورة اليوم وحجب النشر (تحقق خارجي من الاستيقاظ)');
+
+  add('daily-cycle-morning-report-real', (() => {
+    const srv = read('server.ts');
+    return srv.includes('buildMorningReport({') && srv.includes('pending: collectDailyPendingWork()')
+      && srv.includes('duplicatesPrevented: catchUp.duplicatesPrevented + reconcile.duplicatesPrevented')
+      && srv.includes('morningReportLinesAr(report)');
+  })(), 'التقرير الصباحي يُبنى من عدّادات حقيقية (لا أرقام ثابتة) ويُرسل عبر طابور المالك القائم');
+
+  add('daily-cycle-quiet-hours-no-night-wake', (() => {
+    const ka = read('.github/workflows/keep-alive.yml');
+    const drift = read('.github/workflows/deploy-drift-watchdog.yml');
+    return ka.includes('cron: "*/10 5-19 * * *"')
+      && ka.includes('cron: "45 4 * * *"')
+      && !ka.includes('*/10 5-20')
+      && drift.includes('cron: "*/30 5-19 * * *"')
+      && !drift.includes('*/30 5-20');
+  })(), 'لا نبضة ولا فحص انحراف بين 20:00 و04:59 UTC (نوم Render الحقيقي)');
 
   // حارس انحراف النشر: خطوة إنشاء التذكرة تستخدم gh CLI بلا actions/checkout، فيجب
   // ضبط GH_REPO وإلا يفشل gh ("not a git repository") ويفشل الحارس صامتاً بلا إشعار —

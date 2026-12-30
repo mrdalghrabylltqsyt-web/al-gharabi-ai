@@ -60,6 +60,7 @@ export const PROBE_ROUTES: readonly ProbeRoute[] = Object.freeze([
   { path: '/api/commercial/monthly-report', label: 'التقرير الشهري والإسناد والـcohort', screen: 'صندوق الزبائن' },
   { path: '/api/owner/profit/statement', label: 'قائمة الربح الشهرية', screen: 'صندوق الزبائن' },
   { path: '/api/owner/profit/expenses', label: 'مصروفات التسويق المسجّلة', screen: 'صندوق الزبائن' },
+  { path: '/api/owner/daily-cycle', label: 'نافذة العمل والاستئناف الصباحي', screen: 'غرفة المهندس' },
   { path: '/api/agent/brain/commercial-signals', label: 'الإشارات التجارية (مال/مخزون/سعر)', screen: 'العقل المركزي' },
   { path: '/api/agent/brain/commercial-journey', label: 'حكم الرحلة التجارية بالأدلة', screen: 'العقل المركزي' },
   { path: '/api/agent/brain/campaign-outcomes', label: 'نتائج الحملات والربح والتوقيت', screen: 'العقل المركزي' },

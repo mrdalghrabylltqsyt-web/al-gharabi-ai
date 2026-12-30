@@ -17,7 +17,7 @@
  * في الخادم (Resend القائم). إعادة استخدام كامل بلا نظام تنبيه ثانٍ.
  */
 
-export type OwnerAlertKind = 'commercial_draft' | 'serious_buyer' | 'social_escalation' | 'platform_reauth' | 'backup_stale' | 'backup_recovered' | 'ingest_failing' | 'storage_failing' | 'memory_pressure' | 'quota_pressure';
+export type OwnerAlertKind = 'commercial_draft' | 'serious_buyer' | 'social_escalation' | 'platform_reauth' | 'backup_stale' | 'backup_recovered' | 'ingest_failing' | 'storage_failing' | 'memory_pressure' | 'quota_pressure' | 'morning_report';
 
 export const OWNER_ALERT_KIND_LABELS_AR: Readonly<Record<OwnerAlertKind, string>> = Object.freeze({
   commercial_draft: 'استفسار زبون يحتاج موافقتك',
@@ -30,6 +30,7 @@ export const OWNER_ALERT_KIND_LABELS_AR: Readonly<Record<OwnerAlertKind, string>
   storage_failing: 'حفظ البيانات يفشل',
   memory_pressure: 'ذاكرة الخادم تقترب من الحد',
   quota_pressure: 'ميزانية Neon تقترب من الحد',
+  morning_report: 'تقرير استئناف الغرابي AI الصباحي',
 });
 
 export type OwnerAlertSendResult = 'sent' | 'disabled' | 'no_provider' | 'empty' | 'failed';
@@ -116,7 +117,7 @@ export function normalizeOwnerAlertState(raw: unknown): OwnerAlertState {
         .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
         .map((x) => ({
           key: String(x.key || ''),
-          kind: (['commercial_draft', 'serious_buyer', 'social_escalation', 'platform_reauth', 'backup_stale', 'backup_recovered', 'ingest_failing', 'storage_failing', 'memory_pressure', 'quota_pressure'] as OwnerAlertKind[]).includes(x.kind as OwnerAlertKind)
+          kind: (['commercial_draft', 'serious_buyer', 'social_escalation', 'platform_reauth', 'backup_stale', 'backup_recovered', 'ingest_failing', 'storage_failing', 'memory_pressure', 'quota_pressure', 'morning_report'] as OwnerAlertKind[]).includes(x.kind as OwnerAlertKind)
             ? (x.kind as OwnerAlertKind)
             : 'social_escalation',
           platform: x.platform == null ? null : String(x.platform),
@@ -203,7 +204,7 @@ export function isOwnerAlertDue(state: OwnerAlertState, nowMs: number): boolean 
 
 /** عدد المعلّق لكل نوع — يُعرض في الملخّص بلا بيانات عملاء. */
 export function ownerAlertCountsByKind(state: OwnerAlertState): Record<OwnerAlertKind, number> {
-  const out: Record<OwnerAlertKind, number> = { commercial_draft: 0, serious_buyer: 0, social_escalation: 0, platform_reauth: 0, backup_stale: 0, backup_recovered: 0, ingest_failing: 0, storage_failing: 0, memory_pressure: 0, quota_pressure: 0 };
+  const out: Record<OwnerAlertKind, number> = { commercial_draft: 0, serious_buyer: 0, social_escalation: 0, platform_reauth: 0, backup_stale: 0, backup_recovered: 0, ingest_failing: 0, storage_failing: 0, memory_pressure: 0, quota_pressure: 0, morning_report: 0 };
   for (const p of state.pending) out[p.kind] += 1;
   return out;
 }
@@ -220,6 +221,7 @@ export function ownerAlertTargetTab(kinds: OwnerAlertKind[]): { tab: string; lab
   if (one === 'platform_reauth' || one === 'ingest_failing') return { tab: 'platform_connections', label: 'فتح مركز ربط المنصات' };
   if (one === 'backup_stale' || one === 'backup_recovered') return { tab: 'cloud_backup', label: 'فتح النسخ السحابية' };
   if (one === 'storage_failing' || one === 'memory_pressure' || one === 'quota_pressure') return { tab: 'system', label: 'فتح مراقبة النظام' };
+  if (one === 'morning_report') return { tab: 'system', label: 'فتح تقرير الاستئناف الصباحي' };
   return { tab: 'command_center', label: 'فتح مركز القيادة' };
 }
 

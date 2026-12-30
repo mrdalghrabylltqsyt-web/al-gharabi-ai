@@ -1,8 +1,8 @@
 /**
- * اختبار نافذة العمل 08:00–24:00 بغداد (05:00–21:00 UTC) + محاكاة 30 يوماً.
+ * اختبار نافذة العمل 08:00–23:00 بغداد (05:00–20:00 UTC) + محاكاة 30 يوماً.
  *
  * يثبت:
- *  - الحدود الدقيقة (05:00 تفتح، 20:59 مفتوحة، 21:00 مغلقة) والحد التالي.
+ *  - الحدود الدقيقة (05:00 تفتح، 19:59 مفتوحة، 20:00 مغلقة) والحد التالي.
  *  - الخادم موصول فعلاً: كل مؤقّت دوري يلمس القاعدة/المنصات يمرّ بـperiodicWorkAllowed،
  *    والإغلاق يفرّغ المعلّق ويوقف المؤقّتات، وkeep-alive يطابق النافذة.
  *  - محاكاة 30 يوماً بساعة وهمية: CU-hours في الخمول ومع حركة زبائن، وما يوقظ ليلاً.
@@ -34,20 +34,20 @@ async function main(): Promise<void> {
   const cfg = activeWindowConfig({});
 
   // -------------------------------------------------------------------------
-  group('1) الحدود الدقيقة: 08:00–24:00 بغداد = 05:00–21:00 UTC');
-  check('الوصف العربي صريح', describeActiveWindow(cfg).includes('08:00–24:00') && describeActiveWindow(cfg).includes('05:00–21:00 UTC'), describeActiveWindow(cfg));
+  group('1) الحدود الدقيقة: 08:00–23:00 بغداد = 05:00–20:00 UTC');
+  check('الوصف العربي صريح', describeActiveWindow(cfg).includes('08:00–23:00') && describeActiveWindow(cfg).includes('05:00–20:00 UTC'), describeActiveWindow(cfg));
   check('04:59 UTC مغلقة (07:59 بغداد)', isWithinActiveWindow(at('2026-12-21T04:59:00Z'), cfg) === false);
   check('★ 05:00 UTC تفتح (08:00 بغداد)', isWithinActiveWindow(at('2026-12-21T05:00:00Z'), cfg) === true);
-  check('20:59 UTC مفتوحة (23:59 بغداد)', isWithinActiveWindow(at('2026-12-21T20:59:00Z'), cfg) === true);
-  check('★ 21:00 UTC مغلقة (24:00 بغداد)', isWithinActiveWindow(at('2026-12-21T21:00:00Z'), cfg) === false);
+  check('19:59 UTC مفتوحة (22:59 بغداد)', isWithinActiveWindow(at('2026-12-21T19:59:00Z'), cfg) === true);
+  check('★ 20:00 UTC مغلقة (23:00 بغداد)', isWithinActiveWindow(at('2026-12-21T20:00:00Z'), cfg) === false);
   check('00:00 UTC مغلقة (03:00 بغداد)', isWithinActiveWindow(at('2026-12-21T00:00:00Z'), cfg) === false);
-  check('ساعة بغداد = UTC+3', baghdadClock(at('2026-12-21T05:00:00Z'), cfg) === '08:00' && baghdadClock(at('2026-12-21T21:00:00Z'), cfg) === '00:00');
+  check('ساعة بغداد = UTC+3', baghdadClock(at('2026-12-21T05:00:00Z'), cfg) === '08:00' && baghdadClock(at('2026-12-21T20:00:00Z'), cfg) === '23:00');
   check('تعطيل النافذة = 24/7 (للاختبار فقط)', isWithinActiveWindow(at('2026-12-21T02:00:00Z'), activeWindowConfig({ GHARABI_ACTIVE_WINDOW_ENABLED: 'false' })) === true);
 
   // -------------------------------------------------------------------------
   group('2) الحد التالي (فتح/إغلاق)');
   const mid = nextActiveWindowBoundary(at('2026-12-21T12:00:00Z'), cfg);
-  check('★ من منتصف النهار: الحد التالي إغلاق 21:00 UTC', !!mid && mid.opening === false && iso(mid.atMs) === '2026-12-21T21:00:00.000Z', mid ? iso(mid.atMs) : 'null');
+  check('★ من منتصف النهار: الحد التالي إغلاق 20:00 UTC', !!mid && mid.opening === false && iso(mid.atMs) === '2026-12-21T20:00:00.000Z', mid ? iso(mid.atMs) : 'null');
   const late = nextActiveWindowBoundary(at('2026-12-21T23:00:00Z'), cfg);
   check('★ من الليل: الحد التالي فتح 05:00 UTC غداً', !!late && late.opening === true && iso(late.atMs) === '2026-12-22T05:00:00.000Z', late ? iso(late.atMs) : 'null');
   const atOpen = nextActiveWindowBoundary(at('2026-12-21T05:00:00Z'), cfg);
@@ -108,18 +108,21 @@ async function main(): Promise<void> {
   // -------------------------------------------------------------------------
   group('4) keep-alive يطابق النافذة');
   const ka = read('.github/workflows/keep-alive.yml');
-  check('★ cron بين 05:00 و20:59 UTC', ka.includes('cron: "*/10 5-20 * * *"'));
-  check('لا نبضة بين 21:00 و04:59 UTC', !ka.includes('3-20'));
+  check('★ نبضة نهارية بين 05:00 و19:59 UTC', ka.includes('cron: "*/10 5-19 * * *"'));
+  check('★ استيقاظ صباحي واحد 04:45 UTC', ka.includes('cron: "45 4 * * *"'));
+  check('لا نبضة بين 20:00 و04:59 UTC', !ka.includes('*/10 5-20') && !ka.includes('*/10 5-21') && !ka.includes('*/10 0-23') && !ka.includes('*/10 * * * *'));
+  check('★ حارس وقت التشغيل يمنع النبضة خارج النافذة', ka.includes('"$hour" -lt 8') && ka.includes('"$hour" -ge 23'));
+  check('★ الاستيقاظ يتحقق فعلياً ولا يدّعي نجاحاً', ka.includes('10 محاولات') && ka.includes('/api/health') && ka.includes('::error::فشل الإيقاظ الصباحي'));
 
   // -------------------------------------------------------------------------
   group('5) محاكاة 30 يوماً — الخمول (بلا زبائن)');
   const idle = simulateActiveWindowMonth({ startMs: at('2026-12-01T00:00:00Z'), days: 30, cfg, customerPerDay: 0 });
   console.log(`   idle: windowH/day=${idle.windowHoursPerDay} awakeH=${idle.awakeHours} CU-h=${idle.cuHours} dbIn=${idle.dbTouchesInWindow} dbOut=${idle.dbTouchesOutsideWindow}`);
-  check('النافذة = 16 ساعة/يوم', idle.windowHoursPerDay === 16, String(idle.windowHoursPerDay));
+  check('النافذة = 15 ساعة/يوم', idle.windowHoursPerDay === 15, String(idle.windowHoursPerDay));
   check('★ الخمول: لا لمسة قاعدة خارج النافذة', idle.dbTouchesOutsideWindow === 0, String(idle.dbTouchesOutsideWindow));
   check('★ الخمول: لا موقظ ليلي', idle.nightWakeSources.length === 0, JSON.stringify(idle.nightWakeSources));
   check('★ الخمول: CU-hours أقل من ميزانية 66', idle.cuHours < NEON_BUDGET_DEFAULTS.limitCuHours, `${idle.cuHours}`);
-  check('الخمول: الاستيقاظ ≈ 33% من النافذة (5/15)', Math.abs(idle.awakeRatio - (16 / 24) * (5 / 15)) < 0.03, idle.awakeRatio.toFixed(3));
+  check('الخمول: الاستيقاظ ≈ 21% (15 ساعة × 5/15)', Math.abs(idle.awakeRatio - (15 / 24) * (5 / 15)) < 0.03, idle.awakeRatio.toFixed(3));
 
   // -------------------------------------------------------------------------
   group('6) محاكاة 30 يوماً — حركة زبائن مفترضة (24/يوم موزّعة)');
