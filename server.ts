@@ -713,6 +713,26 @@ import {
 import { driveApiAccountingSnapshot, recordDriveApiCall, type DriveApiCallKind } from "./engine/dr/driveApiAccounting";
 import { neonUsageApiConfig, fetchNeonActualUsage, NEON_USAGE_POLL_MIN_INTERVAL_MS, computeCuHours } from "./engine/ops/neonUsage";
 import { activeWindowConfig, isWithinActiveWindow, nextActiveWindowBoundary, activeWindowSnapshot, baghdadClock, describeActiveWindow, type ActiveWindowConfig } from "./engine/ops/activeWindow";
+import {
+  buildMorningReport,
+  decideMissedPublish,
+  defaultDailyCheckpoint,
+  DAILY_PHASE_LABELS_AR,
+  MIN_OFFLINE_FOR_RECOVERY_MS,
+  morningReportLinesAr,
+  normalizeDailyCheckpoint,
+  phaseBlocksPublishing,
+  RECOVERY_LIMITS,
+  recoveryLeaseHeld,
+  tryAcquireRecoveryLease,
+  type DailyCheckpoint,
+  type DailyPhase,
+  type MissedPublishDecision,
+  type MorningReport,
+  type ProviderCursor,
+  type PublishReceiptRef,
+  type QuotaSnapshot,
+} from "./engine/ops/dailyCycle";
 import { evaluateNeonBudget, neonBudgetLimitCuHours, applyNeonBudgetToPressure, type NeonBudgetDecision } from "./engine/ops/neonBudget";
 import { buildSalesReadiness, sanitizeOAuthFailureMessage, type ReadinessPlatformInput } from "./engine/ops/salesReadiness";
 import { backupFreshness, resolveAutoBackupIntervalMs, isSuccessfulBackupResult, isOwnerActionableBackupFailure } from "./engine/dr/autoBackup";
@@ -1698,6 +1718,8 @@ async function applyActiveWindowState(open: boolean, reason: string): Promise<vo
     try { void refreshNeonActualUsage(); } catch { /* */ }
     // إعادة تقييم الميزانية عند الفتح من الرقم المحفوظ (لا تنتظر دورة القراءة التالية).
     try { checkNeonBudgetAlerts(); } catch { /* */ }
+    // استئناف صباحي متحقق: بعد تشغيل الخدمات، يُقرأ ما فات ويُصالح النشر بلا اندفاع.
+    try { void onDailyWindowOpened(reason); } catch { /* */ }
     return;
   }
   if (changed) console.log(`[window] CLOSED at ${baghdadClock(Date.now(), ACTIVE_WINDOW)} Baghdad (${reason}) — renewing near-expiry tokens, flushing pending writes, then pausing periodic work`);
@@ -1717,6 +1739,8 @@ async function applyActiveWindowState(open: boolean, reason: string): Promise<vo
   try { commercialScheduler?.stop?.(); } catch { /* */ }
   try { stopOwnerAlertDispatcher(); } catch { /* */ }
   try { stopBrainRuntime(); } catch { /* */ }
+  // (4) نقطة تفتيش دائمة قبل السكون: آخر مؤشرات المزامنة والنشر والحصص والقفل.
+  try { await onDailyWindowClosed(reason); } catch (e: any) { console.warn(`[daily-cycle] checkpoint failed: ${String(e?.message || e).slice(0, 120)}`); }
 }
 
 /** يسلّح مؤقّتاً واحداً للحد التالي (فتح أو إغلاق) ثم يعيد التسليح. */
@@ -1735,6 +1759,593 @@ function startActiveWindowScheduler(): void {
   };
   arm();
   console.log(`[window] active window ${describeActiveWindow(ACTIVE_WINDOW)} — scheduler armed (currently ${activeWindowOpen ? 'OPEN' : 'CLOSED'})`);
+}
+
+// ---------------------------------------------------------------------------
+// دورة اليوم — checkpoint ليلي دائم + استئناف صباحي متحقق (Issue #246، 2026-12-30).
+// المنطق الصافي في `engine/ops/dailyCycle.ts`؛ هنا القراءة من الحالة الحقيقية
+// والكتابة في نفس المخزن الدائم، وإعادة استخدام المراقبين القائمين والنشر المجدول
+// والتنبيهات القائمة. لا نظام ثانٍ، ولا نشر بلا موافقة، ولا ادعاء استعادة كاملة.
+// ---------------------------------------------------------------------------
+const STORAGE_KEY_DAILY_CYCLE = "dailyCycle";
+const DAILY_CYCLE_OWNER = `daily-${process.pid}-${Date.now().toString(36)}`;
+let dailyCycleState: DailyCheckpoint = defaultDailyCheckpoint(new Date().toISOString());
+let dailyCycleLoaded = false;
+let dailyCyclePersistChain: Promise<void> = Promise.resolve();
+let dailyRecoveryInFlight = false;
+let dailyRecoveryRetryTimer: ReturnType<typeof setInterval> | null = null;
+
+/** هل النشر الخارجي محجوب بحالة الاستئناف؟ (fail-closed) */
+function dailyCycleBlocksPublishing(): boolean {
+  return phaseBlocksPublishing(dailyCycleState.phase);
+}
+
+function dailyOfflineMinutes(nowMs: number): number | null {
+  const q = dailyCycleState.lastQuiescedAt ? Date.parse(dailyCycleState.lastQuiescedAt) : NaN;
+  const w = dailyCycleState.lastWakeVerifiedAt ? Date.parse(dailyCycleState.lastWakeVerifiedAt) : NaN;
+  if (!Number.isFinite(q)) return null;
+  const end = Number.isFinite(w) && w > q ? w : nowMs;
+  return Math.max(0, Math.round((end - q) / 60000));
+}
+
+/** لقطة للعرض/الصحة (بلا سرّ): الحالة والنافذة وآخر تقرير حقيقي. */
+function dailyCyclePublicView() {
+  const now = Date.now();
+  return {
+    phase: dailyCycleState.phase,
+    phaseLabelAr: DAILY_PHASE_LABELS_AR[dailyCycleState.phase],
+    phaseChangedAt: dailyCycleState.phaseChangedAt,
+    blocksPublishing: dailyCycleBlocksPublishing(),
+    window: activeWindowSnapshot(now, ACTIVE_WINDOW),
+    lastActiveAt: dailyCycleState.lastActiveAt,
+    lastQuiescedAt: dailyCycleState.lastQuiescedAt,
+    lastWakeVerifiedAt: dailyCycleState.lastWakeVerifiedAt,
+    lastReconciledAt: dailyCycleState.lastReconciledAt,
+    offlineMinutes: dailyOfflineMinutes(now),
+    pending: { ...dailyCycleState.pending },
+    cursors: dailyCycleState.cursors,
+    quota: dailyCycleState.quota,
+    leaseHeld: recoveryLeaseHeld(dailyCycleState, now),
+    recovery: {
+      attempt: dailyCycleState.recovery.attempt,
+      startedAt: dailyCycleState.recovery.startedAt,
+      completedAt: dailyCycleState.recovery.completedAt,
+      lastError: dailyCycleState.recovery.lastError,
+      degradedReasonAr: dailyCycleState.recovery.degradedReasonAr,
+      running: dailyRecoveryInFlight,
+    },
+    lastReport: dailyCycleState.recovery.lastReport,
+    reports: dailyCycleState.recovery.reports.slice(-3),
+    limits: RECOVERY_LIMITS,
+  };
+}
+
+/** كتابة checkpoint في المخزن الدائم (تسلسل واحد، لا حجب للطلب). */
+function persistDailyCycle(reason: string): Promise<void> {
+  if (!storageReady) return Promise.resolve();
+  dailyCycleState = { ...dailyCycleState, updatedAt: new Date().toISOString() };
+  const snap = JSON.parse(JSON.stringify(dailyCycleState));
+  dailyCyclePersistChain = dailyCyclePersistChain
+    .then(() => storageAdapter.write(STORAGE_KEY_DAILY_CYCLE, snap))
+    .catch((error: any) => {
+      console.warn(`[daily-cycle] persist failed reason=${reason} code=${String(error?.code || error?.name || "persist_failed").slice(0, 60)}`);
+    });
+  return dailyCyclePersistChain;
+}
+
+async function setDailyPhase(phase: DailyPhase, reasonAr: string): Promise<void> {
+  const changed = dailyCycleState.phase !== phase;
+  const nowIso = new Date().toISOString();
+  dailyCycleState = {
+    ...dailyCycleState,
+    phase,
+    phaseChangedAt: changed ? nowIso : dailyCycleState.phaseChangedAt,
+    lastActiveAt: phase === 'ACTIVE' ? nowIso : dailyCycleState.lastActiveAt,
+  };
+  if (changed) console.log(`[daily-cycle] phase=${phase} at ${nowIso} — ${reasonAr}`);
+  await persistDailyCycle(`phase:${phase}`);
+}
+
+/** حدّ احتفاظ المزوّد — معلن صراحةً، فلا يُدّعى استرجاع ما لم يعد المزوّد يعرضه. */
+function dailyProviderRetentionNote(platform: string): string | null {
+  switch (platform) {
+    case 'facebook':
+    case 'instagram':
+      return 'Meta Graph يعرض أحدث التعليقات ضمن نافذة قراءة محدودة؛ ما حُذف أو تجاوز النافذة لا يُستعاد.';
+    case 'telegram':
+      return 'Telegram يحتفظ بالتحديثات 24 ساعة؛ ما أقدم يُعلن فجوة غير قابلة للاستعادة.';
+    case 'youtube':
+      return 'YouTube يُقرأ للفيديوهات المفحوصة فقط؛ تعليقات فيديوهات خارج نافذة الفحص لا تُقرأ.';
+    case 'tiktok':
+      return 'TikTok لا تعليقات عبر الواجهة الرسمية؛ لا استرجاع وارد معلن.';
+    case 'threads':
+      return 'Threads قراءة ردود ضمن دورة Meta؛ قد تتأخر بعد النوم.';
+    case 'whatsapp':
+      return 'WhatsApp يتطلب نافذة 24 ساعة/قوالب؛ الرسائل الأقدم لا تُستعاد عبر واجهة الرسائل.';
+    default:
+      return 'لا قناة استقبال معلنة لهذه المنصة — لا استرجاع ولا اختراع أحداث.';
+  }
+}
+
+function collectDailyProviderCursors(): ProviderCursor[] {
+  let last: Record<string, string> = {};
+  try {
+    const snap: any = ingestionEngineSnapshot();
+    last = (snap?.summary?.perPlatformLastAt || {}) as Record<string, string>;
+  } catch { last = {}; }
+  const latestCommentId = (platform: string): string | null => {
+    const rows = (((workspace as any).socialComments || []) as any[]).filter((c) => c && c.platform === platform && c.externalId);
+    if (!rows.length) return null;
+    const sorted = rows.slice().sort((a, b) => String(b.at || b.receivedAt || '').localeCompare(String(a.at || a.receivedAt || '')));
+    return String(sorted[0].externalId || '').slice(0, 200) || null;
+  };
+  return SUPPORTED_PLATFORMS.slice(0, RECOVERY_LIMITS.platformsPerRunCap).map((p: any) => ({
+    platform: String(p.id),
+    lastSuccessfulAt: last[p.id] || null,
+    lastExternalId: latestCommentId(String(p.id)),
+    retentionNoteAr: dailyProviderRetentionNote(String(p.id)),
+  }));
+}
+
+function collectDailyPendingWork(): DailyCheckpoint['pending'] {
+  const comments = (() => { try { return customerComments(); } catch { return []; } })();
+  const replies = ((workspace as any).socialReplies || []) as any[];
+  const repliedIds = new Set(replies.map((r) => String(r?.externalId || r?.commentId || '')).filter(Boolean));
+  const unansweredComments = comments.filter((c: any) => c?.externalId && !repliedIds.has(String(c.externalId))).length;
+  const pendingApprovals = (((workspace as any).socialApprovals || []) as any[]).filter((a) => a && a.status === 'pending').length;
+  const approvedDrafts = (workspace.posts || []).filter((p: any) => p?.status === 'approved').length;
+  const scheduledPosts = (workspace.posts || []).filter((p: any) => p?.status === 'scheduled' && p?.scheduledPublishApproved === true).length;
+  const attempts = (((workspace as any).publishAttempts || []) as any[]).filter((a) => a && a.state === 'unknown_needs_reconciliation').length;
+  const jobs = (automationJobs || []).filter((j: any) => j && j.status === 'unknown_needs_reconciliation').length;
+  return {
+    inquiries: pendingApprovals,
+    comments: unansweredComments,
+    approvedDrafts,
+    scheduledPosts,
+    uncertainOperations: attempts + jobs,
+  };
+}
+
+function collectDailyPublishReceipts(): PublishReceiptRef[] {
+  const rows = (((workspace as any).publishRecords || []) as any[])
+    .filter((r) => r && r.postId && !r.simulated && (r.providerPostId || r.externalVideoId))
+    .map((r) => ({
+      postId: String(r.postId),
+      platform: String(r.platform || ''),
+      providerPostId: String(r.providerPostId || r.externalVideoId || ''),
+      at: String(r.at || r.createdAt || new Date().toISOString()),
+    }));
+  return rows.slice(-RECOVERY_LIMITS.receiptsKept);
+}
+
+function buildDailyQuotaSnapshot(): QuotaSnapshot {
+  const measured = Number.isFinite(renderUptimeState.hoursThisMonth) ? Math.round(renderUptimeState.hoursThisMonth * 10) / 10 : null;
+  return {
+    renderHoursThisMonth: measured,
+    renderLimitHours: FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours,
+    renderBasis: 'estimated',
+    noteAr: measured == null
+      ? 'لم يُقس بعد في هذه العملية؛ الرقم الفعلي للحصة المشتركة يُقرأ من لوحة Render للمالك.'
+      : `تقدير من زمن العملية (لا API مجاني من Render): ${measured} ساعة. الحصة 750 مشتركة بين خدمات Workspace، والرقم الفعلي من لوحة Render.`,
+  };
+}
+
+/** هل يملك منشور إيصال مزوّد فعلي (يمنع إعادة النشر)؟ */
+function dailyProviderPostIdOfPost(post: any): string | null {
+  try {
+    if (postHasProviderReceipt(post)) {
+      const results = post?.platformPublishResults && typeof post.platformPublishResults === 'object' ? (Object.values(post.platformPublishResults) as any[]) : [];
+      const hit = results.find((r) => r && (r.providerPostId || r.externalVideoId || r.providerPublishId));
+      if (hit) return String(hit.providerPostId || hit.externalVideoId || hit.providerPublishId);
+      const rec = (((workspace as any).publishRecords || []) as any[]).find((r) => r && r.postId === post?.id && !r.simulated && (r.providerPostId || r.externalVideoId));
+      return rec ? String(rec.providerPostId || rec.externalVideoId) : null;
+    }
+  } catch { /* لا ادعاء إيصال بلا دليل */ }
+  return null;
+}
+
+/** اتصال موثّق فعلاً (نفس قاعدة المشروع: status=connected + providerVerified). */
+function dailyConnectedPlatforms(post: any): string[] {
+  const targets = Array.isArray(post?.targetPlatforms) ? post.targetPlatforms : [];
+  return targets.filter((pf: string) => {
+    const conn: any = effectivePlatformConnection(pf);
+    return Boolean(conn && conn.status === 'connected' && conn.providerVerified === true);
+  });
+}
+
+function dailyMediaAvailable(post: any): boolean {
+  if (post?.mediaRef) return Boolean(contentMediaBytes(String(post.mediaRef)));
+  return true;
+}
+
+/**
+ * مصالحة كل نشر مجدول فات موعده أثناء النوم: لا نشر فوري بالجملة، ولا إعادة نشر
+ * لمن له إيصال، ولا تغيير موعد بلا إجازة المالك، ولا بناء على وسيط مفقود.
+ */
+async function reconcileMissedPublishes(nowMs: number): Promise<{ decisions: MissedPublishDecision[]; duplicatesPrevented: number; uncertain: number }> {
+  const decisions: MissedPublishDecision[] = [];
+  let duplicatesPrevented = 0;
+  let changed = false;
+  const candidates = (workspace.posts || []).filter((p: any) => {
+    if (!p || !p.scheduledFor) return false;
+    if (p.status !== 'scheduled' && p.status !== 'approved') return false;
+    const epoch = wallClockToEpoch(p.scheduledFor);
+    return Number.isFinite(epoch) && epoch <= nowMs;
+  }).slice(0, RECOVERY_LIMITS.maxPublishReconciliations);
+
+  for (const post of candidates) {
+    const decision = decideMissedPublish(
+      {
+        id: String(post.id),
+        title: String(post.title || post.id),
+        status: String(post.status || ''),
+        scheduledFor: post.scheduledFor ? String(post.scheduledFor) : null,
+        approved: post.status === 'scheduled' && post.scheduledPublishApproved === true,
+        allowRescheduleOnMiss: post.allowRescheduleOnMiss === true,
+        providerPostId: dailyProviderPostIdOfPost(post),
+        readyPlatforms: dailyConnectedPlatforms(post),
+        mediaAvailable: dailyMediaAvailable(post),
+      },
+      {
+        nowMs,
+        cfg: ACTIVE_WINDOW,
+        rescheduleWall: ({ scheduledFor, nowMs: at }) => nextFutureWallClock(String(scheduledFor || ''), at).wall,
+        wallToEpoch: (wall) => wallClockToEpoch(wall),
+      },
+    );
+    decisions.push(decision);
+    const atIso = new Date().toISOString();
+    post.history = Array.isArray(post.history) ? post.history : [];
+    if (decision.action === 'already_published') {
+      post.status = 'published';
+      post.publishedAt = post.publishedAt || atIso;
+      post.scheduledPublishLastError = null;
+      post.history.push({ id: workspaceId('recovery'), byUser: 'system', userRole: 'system', action: 'recovery_verified_published', timestamp: atIso, note: decision.reasonAr });
+      duplicatesPrevented += 1;
+      changed = true;
+      continue;
+    }
+    if (decision.action === 'reschedule' && decision.newWall) {
+      post.status = 'scheduled';
+      post.scheduledFor = decision.newWall;
+      post.scheduledPublishApproved = true;
+      post.scheduledPublishLastError = 'RESCHEDULED_AFTER_SLEEP';
+      post.history.push({ id: workspaceId('recovery'), byUser: 'system', userRole: 'system', action: 'recovery_rescheduled', timestamp: atIso, note: `${decision.reasonAr} → ${decision.newWall}` });
+      changed = true;
+      recordOwnerAlert({
+        key: ownerAlertKey('social_escalation', null, `recovery_rescheduled:${post.id}:${decision.newWall}`),
+        kind: 'social_escalation',
+        platform: null,
+        title: 'أُعيدت جدولة منشور فات أثناء النوم',
+        snippet: truncateAlertSnippet(`«${decision.title}» نُقل إلى ${decision.newWall} بإجازة إعادة الجدولة.`),
+        at: atIso,
+      });
+      continue;
+    }
+    if (decision.action === 'hold_for_owner') {
+      if (post.status === 'scheduled') post.status = 'approved';
+      post.scheduledPublishApproved = false;
+      post.scheduledPublishLastError = 'SCHEDULED_DURING_SLEEP_NEEDS_OWNER';
+      post.history.push({ id: workspaceId('recovery'), byUser: 'system', userRole: 'system', action: 'recovery_needs_owner', timestamp: atIso, note: decision.reasonAr });
+      changed = true;
+      recordOwnerAlert({
+        key: ownerAlertKey('social_escalation', null, `recovery_missed_schedule:${post.id}:${String(post.scheduledFor || '')}`),
+        kind: 'social_escalation',
+        platform: null,
+        title: 'نشر مجدول فات أثناء النوم يحتاج قرارك',
+        snippet: truncateAlertSnippet(`«${decision.title}» (${post.scheduledFor || 'بلا موعد'}) لم يُنشر. ${decision.reasonAr}`),
+        at: atIso,
+      });
+      continue;
+    }
+    if (decision.action === 'blocked_media' || decision.action === 'blocked_no_connection') {
+      post.scheduledPublishLastError = decision.action === 'blocked_media' ? 'MEDIA_UNAVAILABLE' : 'NO_VERIFIED_CONNECTION';
+      changed = true;
+      recordOwnerAlert({
+        key: ownerAlertKey('social_escalation', null, `recovery_blocked:${post.id}:${decision.action}`),
+        kind: 'social_escalation',
+        platform: null,
+        title: decision.action === 'blocked_media' ? 'نشر مجدول بوسيط مفقود' : 'نشر مجدول بلا منصة متصلة',
+        snippet: truncateAlertSnippet(`«${decision.title}»: ${decision.reasonAr}`),
+        at: atIso,
+      });
+    }
+  }
+
+  if (changed) { try { await persistStateNowStrict(); } catch { /* الحالة الدائمة تحمي من النشر المزدوج */ } }
+  const uncertain = collectDailyPendingWork().uncertainOperations;
+  return { decisions, duplicatesPrevented, uncertain };
+}
+
+interface MorningCatchUpResult {
+  platforms: MorningReport['platforms'];
+  recovered: MorningReport['recovered'];
+  duplicatesPrevented: number;
+  unrecoverableGaps: MorningReport['unrecoverableGaps'];
+  failedPlatforms: string[];
+}
+
+/**
+ * استرجاع الفترة الماضية: دورة واحدة لكل قناة استقبال قائمة (لا حلقات تستهلك الحصة)،
+ * بترتيب الأولوية (زبون جاد أولاً عبر دورة العقل التجاري إن كانت مفعّلة)، مع إعلان
+ * فشل أي منصة صراحةً بدل ادعاء استعادة كاملة.
+ */
+async function runMorningCatchUp(startedMs: number): Promise<MorningCatchUpResult> {
+  const budgets = { messages: 0, comments: 0, seriousBuyers: 0, processed: 0 };
+  let duplicatesPrevented = 0;
+  const failedPlatforms: string[] = [];
+  const gaps: MorningReport['unrecoverableGaps'] = [];
+  const perPlatform = new Map<string, { catchUp: 'ok' | 'failed' | 'skipped_not_connected' | 'not_attempted'; events: number; noteAr: string }>();
+  const withinBudget = () => Date.now() - startedMs < RECOVERY_LIMITS.maxRuntimeMs;
+  const isConnected = (pf: string): boolean => {
+    const conn: any = effectivePlatformConnection(pf);
+    return Boolean(conn && conn.status === 'connected' && conn.providerVerified === true);
+  };
+
+  const metaPlatforms = ['facebook', 'instagram'];
+  const metaConnected = metaPlatforms.filter(isConnected);
+  if (metaConnected.length && withinBudget()) {
+    const res: any = await runMetaWatcherCycle('morning_recovery').catch((e: any) => ({ ok: false, error: String(e?.message || e) }));
+    const result: any = res?.result || {};
+    const events = Number(result.newDetected || 0);
+    budgets.comments += events;
+    budgets.processed += Number(result.replied || 0) + Number(result.escalated || 0);
+    duplicatesPrevented += Number(result.skipped || 0);
+    for (const pf of metaPlatforms) {
+      if (!metaConnected.includes(pf)) { perPlatform.set(pf, { catchUp: 'skipped_not_connected', events: 0, noteAr: 'غير متصلة/غير موثقة — لا قراءة.' }); continue; }
+      if (res?.ok === false) { perPlatform.set(pf, { catchUp: 'failed', events: 0, noteAr: `تعذّرت القراءة: ${String(res?.error || 'provider_error').slice(0, 120)}` }); failedPlatforms.push(pf); }
+      else perPlatform.set(pf, { catchUp: 'ok', events, noteAr: `دورة Meta واحدة تغطي فيسبوك وإنستغرام (${events} حدثاً جديداً).` });
+    }
+  } else if (metaConnected.length) {
+    for (const pf of metaConnected) { perPlatform.set(pf, { catchUp: 'failed', events: 0, noteAr: 'تجاوز الاستئناف سقفه الزمني قبل هذه المنصة.' }); failedPlatforms.push(pf); }
+  }
+
+  if (isConnected('telegram') && withinBudget()) {
+    const res: any = await runTelegramWatcherCycle('morning_recovery').catch((e: any) => ({ ok: false, error: String(e?.message || e) }));
+    const result: any = res?.result || {};
+    const events = Number(result.newDetected || 0);
+    budgets.messages += events;
+    budgets.processed += Number(result.replied || 0) + Number(result.escalated || 0);
+    duplicatesPrevented += Number(result.skipped || 0);
+    if (res?.ok === false) { perPlatform.set('telegram', { catchUp: 'failed', events: 0, noteAr: `تعذّرت المعالجة: ${String(res?.error || 'error').slice(0, 120)}` }); failedPlatforms.push('telegram'); }
+    else perPlatform.set('telegram', { catchUp: 'ok', events, noteAr: `رسائل تيليغرام المعالجة: ${events}.` });
+  } else if (isConnected('telegram')) {
+    perPlatform.set('telegram', { catchUp: 'failed', events: 0, noteAr: 'تجاوز الاستئناف سقفه الزمني.' });
+    failedPlatforms.push('telegram');
+  }
+
+  if (isConnected('youtube') && withinBudget()) {
+    const r: any = await runYouTubeWatcherCycle('schedule').catch((e: any) => ({ ok: false, error: String(e?.message || e) }));
+    const events = Number(r?.newDetected || 0);
+    budgets.comments += events;
+    budgets.processed += Number(r?.replied || 0) + Number(r?.escalated || 0) + Number(r?.verified || 0);
+    duplicatesPrevented += Number(r?.skipped || 0);
+    if (r?.ok === false) { perPlatform.set('youtube', { catchUp: 'failed', events: 0, noteAr: `تعذّرت القراءة: ${String(r?.error || 'error').slice(0, 120)}` }); failedPlatforms.push('youtube'); }
+    else perPlatform.set('youtube', { catchUp: 'ok', events, noteAr: `تعليقات يوتيوب المعالجة: ${events}${r?.skippedPoll ? ' (تخطّى القراءة لحارس الحصة)' : ''}.` });
+  } else if (isConnected('youtube')) {
+    perPlatform.set('youtube', { catchUp: 'failed', events: 0, noteAr: 'تجاوز الاستئناف سقفه الزمني.' });
+    failedPlatforms.push('youtube');
+  }
+
+  // الزبائن الجادّون أولاً: دورة واحدة من العقل التجاري القائم إن كان مفعّلاً (لا نظام جديد).
+  if (commercialKillSwitchEnabled() && withinBudget()) {
+    try {
+      const seriousBefore = ownerAlertState.pending.filter((p) => p.kind === 'serious_buyer').length;
+      await runCommercialBrainCycle('morning_recovery');
+      const seriousAfter = ownerAlertState.pending.filter((p) => p.kind === 'serious_buyer').length;
+      budgets.seriousBuyers = Math.max(0, seriousAfter - seriousBefore);
+    } catch { /* لا يُسقط الاستئناف */ }
+  }
+
+  const platforms: MorningReport['platforms'] = SUPPORTED_PLATFORMS.slice(0, RECOVERY_LIMITS.platformsPerRunCap).map((p: any) => {
+    const id = String(p.id);
+    const connected = isConnected(id);
+    const state = perPlatform.get(id);
+    const cursor = dailyCycleState.cursors.find((c) => c.platform === id) || null;
+    const catchUp = state?.catchUp || (connected ? 'not_attempted' : 'skipped_not_connected');
+    const noteAr = state?.noteAr || (connected ? (dailyProviderRetentionNote(id) || 'لا دورة استرجاع معلنة لهذه المنصة.') : 'غير متصلة — لا استرجاع.');
+    if (catchUp === 'failed') gaps.push({ platform: id, reasonAr: noteAr });
+    else if (connected && catchUp === 'not_attempted') gaps.push({ platform: id, reasonAr: `لا استرجاع وارد معلن لهذه المنصة: ${noteAr}` });
+    return {
+      platform: id,
+      connected,
+      providerVerified: isConnected(id),
+      lastInboundAt: cursor?.lastSuccessfulAt || null,
+      catchUp,
+      recoveredEvents: state?.events || 0,
+      noteAr,
+    };
+  });
+
+  return {
+    platforms,
+    recovered: { ...budgets },
+    duplicatesPrevented,
+    unrecoverableGaps: gaps,
+    failedPlatforms: [...new Set(failedPlatforms)],
+  };
+}
+
+/**
+ * الاستئناف الصباحي: قفل دائم ← تحقق قاعدة ← استرجاع ← مصالحة نشر ← تقرير ← إشعار.
+ * لا ينشر شيئاً بلا موافقة، ولا يعلن نجاحاً بلا دليل، ويصمد بعد التعطّل (القفل ينتهي).
+ */
+async function runMorningRecovery(trigger: string): Promise<{ ok: boolean; report: MorningReport | null; error?: string }> {
+  if (dailyRecoveryInFlight) return { ok: false, report: null, error: 'RECOVERY_IN_FLIGHT' };
+  if (!isWithinActiveWindow(Date.now(), ACTIVE_WINDOW)) return { ok: false, report: null, error: 'OUTSIDE_ACTIVE_WINDOW' };
+  if (!dailyCycleLoaded) return { ok: false, report: null, error: 'STATE_NOT_LOADED' };
+  dailyRecoveryInFlight = true;
+  const startedMs = Date.now();
+  let acquired = false;
+  try {
+    const lease = tryAcquireRecoveryLease(dailyCycleState, { owner: DAILY_CYCLE_OWNER, nowMs: startedMs });
+    dailyCycleState = lease.checkpoint;
+    if (!lease.acquired) {
+      console.log(`[daily-cycle] recovery skipped (${trigger}): ${lease.reasonAr}`);
+      return { ok: false, report: null, error: 'LEASE_HELD' };
+    }
+    acquired = true;
+    dailyCycleState = {
+      ...dailyCycleState,
+      recovery: { ...dailyCycleState.recovery, attempt: dailyCycleState.recovery.attempt + 1, startedAt: new Date().toISOString(), lastError: null },
+    };
+    await persistDailyCycle('recovery:lease');
+
+    const dbReady = storageReady && storageStatus().healthy && persistStats.failStreak === 0;
+    if (!dbReady) {
+      await setDailyPhase('NEEDS_OWNER', 'القاعدة غير متاحة للكتابة عند الاستئناف: لا نشر خارجي حتى تعود.');
+      dailyCycleState = { ...dailyCycleState, recovery: { ...dailyCycleState.recovery, lastError: 'DATABASE_NOT_READY' } };
+      await persistDailyCycle('recovery:db_blocked');
+      return { ok: false, report: null, error: 'DATABASE_NOT_READY' };
+    }
+
+    dailyCycleState = { ...dailyCycleState, lastWakeVerifiedAt: new Date().toISOString(), cursors: collectDailyProviderCursors() };
+    await setDailyPhase('WAKING', `تحقق سليم: القاعدة متاحة والنافذة مفتوحة (${trigger}).`);
+    await setDailyPhase('RECONCILING', 'بدء استرجاع الفترة الماضية ضمن سقوف الحصة المجانية.');
+
+    const catchUp = await runMorningCatchUp(startedMs);
+    const reconcile = await reconcileMissedPublishes(Date.now());
+    const nowMs = Date.now();
+    const quota = buildDailyQuotaSnapshot();
+    const quotaMonthReset = (() => {
+      const q = dailyCycleState.lastQuiescedAt ? new Date(dailyCycleState.lastQuiescedAt) : null;
+      const w = dailyCycleState.lastWakeVerifiedAt ? new Date(dailyCycleState.lastWakeVerifiedAt) : null;
+      if (!q || !w) return false;
+      return q.getUTCFullYear() !== w.getUTCFullYear() || q.getUTCMonth() !== w.getUTCMonth();
+    })();
+    const ownerActions: string[] = [];
+    if (reconcile.decisions.some((d) => d.action === 'hold_for_owner' || d.action === 'blocked_media' || d.action === 'blocked_no_connection')) {
+      ownerActions.push('مراجعة المنشورات المجدولة التي فاتت أثناء النوم (إعادة جدولة أو إلغاء).');
+    }
+    if (catchUp.failedPlatforms.length) ownerActions.push(`تحقق من المنصات المتعذّرة: ${catchUp.failedPlatforms.join('، ')}.`);
+    if (quotaMonthReset) ownerActions.push('تغيّر شهر الحصة أثناء الانقطاع: راجع أرقام Render/Neon من لوحة المزود.');
+
+    const report = buildMorningReport({
+      nowMs,
+      checkpoint: dailyCycleState,
+      platforms: catchUp.platforms,
+      recovered: catchUp.recovered,
+      pending: collectDailyPendingWork(),
+      duplicatesPrevented: catchUp.duplicatesPrevented + reconcile.duplicatesPrevented,
+      publishDecisions: reconcile.decisions,
+      uncertainPublishing: reconcile.uncertain,
+      unrecoverableGaps: catchUp.unrecoverableGaps,
+      quota,
+      quotaMonthReset,
+      ownerActions,
+    });
+
+    const reports = [...dailyCycleState.recovery.reports, report].slice(-RECOVERY_LIMITS.reportsKept);
+    dailyCycleState = {
+      ...dailyCycleState,
+      lastReconciledAt: new Date(nowMs).toISOString(),
+      receipts: collectDailyPublishReceipts(),
+      pending: collectDailyPendingWork(),
+      quota,
+      recovery: {
+        ...dailyCycleState.recovery,
+        completedAt: new Date(nowMs).toISOString(),
+        lastReport: report,
+        reports,
+        lastError: null,
+        degradedReasonAr: catchUp.failedPlatforms.length ? `منصات متعذّرة: ${catchUp.failedPlatforms.join('، ')}` : null,
+      },
+    };
+    await persistDailyCycle('recovery:report');
+
+    // إشعار المالك عبر القناة القائمة (طابور واحد + Telegram فوري)، بلا نظام تنبيه ثانٍ.
+    const lines = morningReportLinesAr(report);
+    recordOwnerAlert({
+      key: ownerAlertKey('morning_report', null, report.id),
+      kind: 'morning_report',
+      platform: null,
+      title: 'تقرير استئناف الغرابي AI الصباحي',
+      snippet: truncateAlertSnippet(lines.slice(1, 7).join(' · ')),
+      at: new Date(nowMs).toISOString(),
+    });
+
+    const degraded = catchUp.failedPlatforms.length > 0 || reconcile.uncertain > 0;
+    await setDailyPhase(degraded ? 'DEGRADED' : 'ACTIVE', degraded ? 'اكتمل الاستئناف مع نقص معلن (لا ادعاء استعادة كاملة).' : 'اكتمل الاستئناف الصباحي بنجاح متحقق.');
+    audit('system', 'daily_morning_recovery', `${trigger}:messages=${report.recovered.messages}:comments=${report.recovered.comments}:missed=${report.missedSchedules}:held=${report.heldForOwner}:dupes=${report.duplicatesPrevented}`);
+    return { ok: true, report };
+  } catch (error: any) {
+    const code = String(error?.code || error?.message || 'recovery_failed').slice(0, 120);
+    dailyCycleState = { ...dailyCycleState, recovery: { ...dailyCycleState.recovery, lastError: code } };
+    await setDailyPhase('DEGRADED', `فشل غير متوقع في الاستئناف (${code}) — تُعاد المحاولة تلقائياً.`).catch(() => { /* */ });
+    return { ok: false, report: null, error: code };
+  } finally {
+    dailyRecoveryInFlight = false;
+    if (acquired) {
+      const rel = releaseLease(dailyCycleState.lease, DAILY_CYCLE_OWNER);
+      dailyCycleState = { ...dailyCycleState, lease: rel.lease };
+      await persistDailyCycle('recovery:release').catch(() => { /* */ });
+    }
+  }
+}
+
+/** إغلاق النافذة: بعد تجديد الرموز وتفريغ الكتابات، احفظ كل ما يلزم للاستئناف. */
+async function onDailyWindowClosed(reason: string): Promise<void> {
+  if (!dailyCycleLoaded) return;
+  if (dailyRecoveryRetryTimer) { clearInterval(dailyRecoveryRetryTimer); dailyRecoveryRetryTimer = null; }
+  const nowIso = new Date().toISOString();
+  dailyCycleState = {
+    ...dailyCycleState,
+    cursors: collectDailyProviderCursors(),
+    pending: collectDailyPendingWork(),
+    receipts: collectDailyPublishReceipts(),
+    quota: buildDailyQuotaSnapshot(),
+    lastQuiescedAt: nowIso,
+  };
+  await setDailyPhase('QUIESCING', `إغلاق النافذة (${reason}): كتابة checkpoint قبل السكون.`);
+  await persistDailyCycle(`checkpoint:${reason}`);
+  await setDailyPhase('SLEEPING', 'نقطة التفتيش محفوظة — تُترك الخدمة تنام طبيعياً.');
+  audit('system', 'daily_checkpoint_saved', `${reason}:scheduled=${dailyCycleState.pending.scheduledPosts}:pending=${dailyCycleState.pending.inquiries}`);
+}
+
+/** فتح النافذة: استئناف صباحي إن كانت هناك نومة لم تُصالح بعد. */
+async function onDailyWindowOpened(reason: string): Promise<void> {
+  if (!dailyCycleLoaded) return;
+  const quiescedMs = dailyCycleState.lastQuiescedAt ? Date.parse(dailyCycleState.lastQuiescedAt) : NaN;
+  const reconciledMs = dailyCycleState.lastReconciledAt ? Date.parse(dailyCycleState.lastReconciledAt) : NaN;
+  const needsRecovery = Number.isFinite(quiescedMs)
+    && Date.now() - quiescedMs >= MIN_OFFLINE_FOR_RECOVERY_MS
+    && (!Number.isFinite(reconciledMs) || reconciledMs < quiescedMs);
+  if (!needsRecovery) {
+    await setDailyPhase('ACTIVE', `داخل النافذة (${reason}) بلا نومة تستحق استئنافاً.`);
+    return;
+  }
+  await setDailyPhase('WAKING', `استيقاظ بعد انقطاع ${Math.round((Date.now() - quiescedMs) / 60000)} دقيقة (${reason}).`);
+  const res = await runMorningRecovery(reason);
+  if (!res.ok) console.warn(`[daily-cycle] morning recovery not completed: ${res.error}`);
+}
+
+/**
+ * تحميل الحالة وبدء الدورة عند الإقلاع. داخل النافذة بلا نومة معلّقة ⇒ ACTIVE،
+ * وخارجها ⇒ checkpoint ثم SLEEPING. لا تعمل مرتين في العملية الواحدة.
+ */
+async function initializeDailyCycle(reason: string): Promise<void> {
+  if (dailyCycleLoaded) return;
+  try {
+    const raw = await storageAdapter.read<any>(STORAGE_KEY_DAILY_CYCLE);
+    dailyCycleState = normalizeDailyCheckpoint(raw, new Date().toISOString());
+  } catch {
+    dailyCycleState = defaultDailyCheckpoint(new Date().toISOString());
+  }
+  dailyCycleLoaded = true;
+  console.log(`[daily-cycle] loaded phase=${dailyCycleState.phase} lastQuiescedAt=${dailyCycleState.lastQuiescedAt || '-'} lastReconciledAt=${dailyCycleState.lastReconciledAt || '-'}`);
+  if (!dailyRecoveryRetryTimer) {
+    dailyRecoveryRetryTimer = setInterval(() => {
+      if (!periodicWorkAllowed()) return;
+      if (dailyCycleState.phase !== 'DEGRADED') return;
+      void runMorningRecovery('retry');
+    }, 10 * 60 * 1000);
+    (dailyRecoveryRetryTimer as any).unref?.();
+  }
+  if (!isWithinActiveWindow(Date.now(), ACTIVE_WINDOW)) {
+    await onDailyWindowClosed(reason);
+    return;
+  }
+  await onDailyWindowOpened(reason);
 }
 
 /** يقرأ تراكم الاستهلاك المحفوظ (يصمد بعد restart) — قيمة عرض لا حكم. */
@@ -16414,6 +17025,8 @@ function scheduledPublishIntervalMs(): number {
 
 async function runScheduledPublishCycle(trigger: string): Promise<{ published: number; failed: number; skipped: number; reason?: string }> {
   if (!scheduledPublishEnabled()) return { published: 0, failed: 0, skipped: 0, reason: "disabled" };
+  // أثناء الاستئناف لا نشر مجدول: كل منشور فات يُصالح أولاً (إيصال/إعادة جدولة/بيد المالك).
+  if (dailyCycleBlocksPublishing()) return { published: 0, failed: 0, skipped: 0, reason: "daily_recovery" };
   const now = Date.now();
   const due = workspace.posts.filter((post: any) => {
     if (post?.status !== "scheduled" || post?.scheduledPublishApproved !== true) return false;
@@ -18590,6 +19203,31 @@ app.get("/api/owner/products/price-provenance", requireOwner, (_req, res) => {
     products: rows,
   });
 });
+/** دورة اليوم للمالك: الحالة، آخر checkpoint، آخر تقرير صباحي بأرقامه الحقيقية. */
+app.get("/api/owner/daily-cycle", requireOwner, (_req, res) => {
+  const report = dailyCycleState.recovery.lastReport;
+  res.json({
+    success: true,
+    dailyCycle: dailyCyclePublicView(),
+    reportLinesAr: report ? morningReportLinesAr(report) : [],
+    note: "الأرقام من سجلات الخادم الحقيقية فقط. غياب مزوّد أو فجوة احتفاظ يُعلن صراحةً ولا يُخترع.",
+  });
+});
+
+/** «استأنف الآن»: نفس مسار الاستئناف الصباحي بقفل دائم (لا تشغيل مزدوج). */
+app.post("/api/owner/daily-cycle/recover", requireOwner, async (req, res) => {
+  const user = (req as any).user as ServerUser;
+  const result = await runMorningRecovery('manual');
+  audit(user.id, 'daily_cycle_recover', result.ok ? 'ok' : String(result.error || 'failed'));
+  res.status(result.ok ? 200 : 409).json({
+    success: result.ok,
+    error: result.error || null,
+    report: result.report,
+    reportLinesAr: result.report ? morningReportLinesAr(result.report) : [],
+    dailyCycle: dailyCyclePublicView(),
+  });
+});
+
 app.get("/api/owner/neon-budget", requireOwner, (_req, res) => {
   const decision = neonBudgetDecision();
   res.json({
@@ -24917,6 +25555,33 @@ app.get("/api/health", (_req, res) => {
     platformTokenKey: { state: tokenKey.state, envName: "PLATFORM_TOKEN_ENCRYPTION_KEY", acceptedBytes: 32, reason: tokenKey.reason },
     // حالة عزل أسطح ERP/CRM/المالية القديمة (منطقي فقط بلا قيمة سرّية): تُعلن ما إذا
     // كانت هذه الأسطح معزولة برد 404 SCOPE_DISABLED افتراضياً، ومتغيّر الإعادة.
+    // نافذة العمل + دورة اليوم (Issue #246): النافذة 08:00–23:00 بغداد، وحالة الاستئناف
+    // الصباحي. لا سرّ هنا؛ تكفي أي مراقبة خارجية للتحقق من أن الاستيقاظ وقع فعلاً.
+    activeWindow: activeWindowSnapshot(Date.now(), ACTIVE_WINDOW),
+    dailyCycle: (() => {
+      const view = dailyCyclePublicView();
+      return {
+        phase: view.phase,
+        phaseLabelAr: view.phaseLabelAr,
+        blocksPublishing: view.blocksPublishing,
+        lastQuiescedAt: view.lastQuiescedAt,
+        lastWakeVerifiedAt: view.lastWakeVerifiedAt,
+        lastReconciledAt: view.lastReconciledAt,
+        offlineMinutes: view.offlineMinutes,
+        pending: view.pending,
+        quota: view.quota,
+        lastReport: view.lastReport ? {
+          id: view.lastReport.id,
+          generatedAt: view.lastReport.generatedAt,
+          recovered: view.lastReport.recovered,
+          missedSchedules: view.lastReport.missedSchedules,
+          rescheduled: view.lastReport.rescheduled,
+          heldForOwner: view.lastReport.heldForOwner,
+          duplicatesPrevented: view.lastReport.duplicatesPrevented,
+          ownerActions: view.lastReport.ownerActions,
+        } : null,
+      };
+    })(),
     legacyErpScope: {
       enabled: legacyErpScopeEnabled(),
       isolated: !legacyErpScopeEnabled(),
@@ -28073,6 +28738,8 @@ function startBackgroundServices(): void {
   // ونترك الوارد فقط، ثم نسلّح مؤقّت الحد التالي (فتح 05:00 / إغلاق 21:00 UTC).
   void applyActiveWindowState(isWithinActiveWindow(Date.now(), ACTIVE_WINDOW), 'boot').catch(() => { /* */ });
   startActiveWindowScheduler();
+  // دورة اليوم: تحميل checkpoint ثم SLEEPING أو استئناف صباحي متحقق (Issue #246).
+  void initializeDailyCycle('boot').catch((e: any) => console.warn(`[daily-cycle] init failed: ${String(e?.message || e).slice(0, 120)}`));
 }
 
 /**

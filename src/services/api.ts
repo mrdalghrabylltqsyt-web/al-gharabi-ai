@@ -1878,6 +1878,20 @@ ${payload.topic || payload.productName || 'أنظمة وحلول التقسيط 
     if (!res.ok || !data.success) throw new Error(data.error || 'تعذّر فحص الحارس');
     return data;
   },
+  /** دورة اليوم: نافذة العمل وحالة الاستئناف الصباحي وآخر تقرير حقيقي (للمالك). */
+  async getDailyCycle(): Promise<any> {
+    const res = await fetch('/api/owner/daily-cycle', { headers: getAuthHeaders(), cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذّر جلب حالة دورة اليوم');
+    return data;
+  },
+  /** «استأنف الآن»: نفس مسار الاستئناف الصباحي بقفل دائم (للمالك). */
+  async runDailyRecovery(): Promise<any> {
+    const res = await fetch('/api/owner/daily-cycle/recover', { method: 'POST', headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' } });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) throw new Error(data.error || 'تعذّر تنفيذ الاستئناف');
+    return data;
+  },
   /** الحارس: رفع كل الحظر المؤقت (قرار المالك). */
   async unblockEngineerGuardian(): Promise<any> {
     const res = await fetch('/api/engineer/guardian/unblock', { method: 'POST', headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' } });

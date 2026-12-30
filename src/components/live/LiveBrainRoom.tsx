@@ -5,6 +5,7 @@ import { LiveAlertStrip, LiveControlCenter, type ControlIntent } from './LiveCon
 import { goToDestination, platformDestination, cycleDestination, patrolModuleDestination } from '../common/destinations';
 import { SpiderPatrol, SPIDER_CSS } from './SpiderPatrol';
 import { GuardianPanel } from './GuardianPanel';
+import { DailyCyclePanel } from './DailyCyclePanel';
 import { getSoundtrack, SOUND_MODES, type SoundMode, type SoundState, type PingLevel } from './liveSoundtrack';
 
 /**
@@ -751,6 +752,30 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
   const [patrolTab, setPatrolTab] = useState<'defects' | 'proactive' | 'guard' | 'gaps' | 'reports' | 'diagnosis' | 'knowledge' | 'v3' | 'sections'>('defects');
   const guardian: any = eng?.guardian || null;
   const guardianAlerts = (guardian?.guards?.failed || 0) + ((guardian?.security?.activeBlocks || []).length) + (guardian?.edge && !['ok', 'slow'].includes(guardian.edge.worst) ? 1 : 0);
+  // دورة اليوم (Issue #246): تُقرأ عند فتح تبويب الحارس فقط، كل دقيقة، بلا استطلاع دائم.
+  const [dailyCycle, setDailyCycle] = useState<any>(null);
+  useEffect(() => {
+    if (patrolTab !== 'guard') return;
+    let alive = true;
+    const load = async () => { try { const r = await apiService.getDailyCycle(); if (alive) setDailyCycle(r?.dailyCycle || null); } catch { /* يبقى آخر ما قُرئ */ } };
+    void load();
+    const t = window.setInterval(load, 60000);
+    return () => { alive = false; window.clearInterval(t); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [patrolTab]);
+  const dailyRecover = async () => {
+    setEngBusy(true);
+    try {
+      const r = await apiService.runDailyRecovery();
+      setDailyCycle(r?.dailyCycle || null);
+      const rep = r?.report;
+      showToast(rep
+        ? `اكتمل الاستئناف: ${rep.recovered?.messages ?? 0} رسالة، ${rep.recovered?.comments ?? 0} تعليق، ${rep.heldForOwner ?? 0} بانتظارك`
+        : 'اكتمل الاستئناف');
+      void poll();
+    } catch (e: any) { showToast(e?.message || 'تعذّر تنفيذ الاستئناف'); }
+    finally { setEngBusy(false); }
+  };
   const guardianAct = async (kind: 'run' | 'unblock') => {
     setEngBusy(true);
     try { const r = kind === 'run' ? await apiService.runEngineerGuardian() : await apiService.unblockEngineerGuardian(); showToast(kind === 'run' ? 'اكتمل فحص الحارس: الحرّاس والوصول من الإنترنت والخزن' : `رُفع الحظر عن ${r?.unblocked ?? 0} مصدراً`); void poll(); }
@@ -1374,7 +1399,12 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                           );
                         })
                     )}
-                    {patrolTab === 'guard' && <GuardianPanel g={guardian} now={now} busy={engBusy} onRun={() => void guardianAct('run')} onUnblock={() => void guardianAct('unblock')} />}
+                    {patrolTab === 'guard' && (
+                      <>
+                        <DailyCyclePanel dc={dailyCycle} now={now} busy={engBusy} onRecover={() => void dailyRecover()} />
+                        <GuardianPanel g={guardian} now={now} busy={engBusy} onRun={() => void guardianAct('run')} onUnblock={() => void guardianAct('unblock')} />
+                      </>
+                    )}
                     {patrolTab === 'proactive' && (
                       <div aria-label="الفحص الاستباقي والتوقعات" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                         <div style={{ fontSize: 11.5, color: '#C9D3EA', lineHeight: 1.7 }}>

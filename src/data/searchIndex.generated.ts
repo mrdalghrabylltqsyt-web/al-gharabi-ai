@@ -1,6 +1,6 @@
 /**
  * مُولَّد آلياً بواسطة scripts/build-search-index.mjs — لا تعدّله يدوياً.
- * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (274 عنصراً).
+ * كل عنوان لوحة/قسم ظاهر في شاشات المشروع مع التبويب الذي يعرضه (276 عنصراً).
  */
 export interface GeneratedSearchEntry { title: string; tab: string; kind: 'panel' | 'tab'; file: string }
 export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
@@ -677,6 +677,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "file": "src/components/live/LiveBrainRoom.tsx"
  },
  {
+  "title": "🌙 نافذة العمل والاستئناف الصباحي",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/DailyCyclePanel.tsx"
+ },
+ {
   "title": "🛡 الحارس الأمني والحرّاس",
   "tab": "live_room",
   "kind": "panel",
@@ -1053,6 +1059,12 @@ export const GENERATED_SEARCH_INDEX: GeneratedSearchEntry[] = [
   "tab": "live_room",
   "kind": "panel",
   "file": "src/components/live/LiveBrainRoom.tsx"
+ },
+ {
+  "title": "نافذة العمل والاستئناف الصباحي",
+  "tab": "live_room",
+  "kind": "panel",
+  "file": "src/components/live/DailyCyclePanel.tsx"
  },
  {
   "title": "نبض الدورات 24/7",

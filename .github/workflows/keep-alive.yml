@@ -1,44 +1,126 @@
-# نبضة إيقاظ محدودة النطاق الزمني للخدمة الرئيسية al-gharabi-ai.
+# نبضة إيقاظ نهارية + استيقاظ صباحي متحقق — نافذة المالك 08:00–23:00 بتوقيت بغداد.
 #
-# سبب القرار (لا يُوسَّع لـ24/7 أبداً):
-#   خطة Render المجانية تمنح 750 ساعة تشغيل شهرياً لكل Workspace كاملة، مشتركة بين
-#   al-gharabi-ai وgharabi-recovery-center معاً. نبضة 24/7 تستهلك ~744 ساعة بمفردها
-#   وتعرّض كل الخدمات المجانية للتعليق عند تجاوز الحصة — وهذا يخالف مبدأ «المشروع
-#   يبقى مجانياً للأبد» المُقرَّر صراحة. لذلك النبضة محصورة بنافذة العمل (16 ساعة) فقط يومياً.
+# قرار المالك (Issue #246، 2026-12-30): الموظف الرقمي يعمل 08:00 → 23:00 بغداد
+# (UTC+3 ثابت = 05:00 → 20:00 UTC) وينام 23:00 → 08:00. الحصة المجانية 750 ساعة
+# شهرياً لكل Workspace كاملة ومشتركة بين al-gharabi-ai وgharabi-recovery-center،
+# فالنبضة محصورة بالنافذة وحدها (15 ساعة/يوم ≈ 450 ساعة/شهر بدل 744 لـ24/7).
 #
-# النطاق المعتمد (2026-12-21، نافذة العمل):
-#   - 08:00 → 24:00 بتوقيت بغداد (UTC+3 ثابت) = 05:00 → 21:00 UTC.
-#   - خارج هذا النطاق (منتصف الليل حتى 8 صباحاً بغداد) لا نبضة إطلاقاً؛ تُترك
-#     الخدمة تنام طبيعياً. آخر نبضة 20:50 UTC تُبقي الصحو حتى إغلاق النافذة 21:00
-#     UTC (= منتصف الليل بغداد) تقريباً، ثم ينام Render.
-#   - نفس النطاق مطبَّق داخل الخادم (`engine/ops/activeWindow.ts`): خارج النافذة
-#     تتوقف كل المهام الدورية التي تلمس القاعدة/المنصات، ويُعالَج الوارد فقط.
-#   - مركز التعافي gharabi-recovery-center بلا أي تغيير (نادر الزيارة، ساعات ضئيلة).
+# حقائق Render المجانية التي يعتمدها التصميم (لا افتراض):
+#   - الخدمة المجانية تنام تلقائياً بعد 15 دقيقة بلا **حركة واردة**، وتستيقظ عند أول
+#     طلب. فحوص الصحة الداخلية من Render لا تُبقيها صاحية.
+#   - GitHub Actions مجانية لهذا الريبو العام، لكن cron المجدول قد يتأخر دقائق
+#     (وأحياناً أكثر عند الضغط) — لذلك لا يجوز ادّعاء توفر 08:00 بالضبط.
 #
-# الطلب خفيف عمداً: GET واحد على /healthz فقط — لا يستدعي Gemini ولا أي منطق ثقيل،
-# وغرضه الوحيد إبقاء عملية الخدمة صاحية.
+# لذلك هناك وظيفتان:
+#   1) daytime-ping: نبضة كل 10 دقائق بين 05:00 و19:59 UTC فقط (= 08:00–22:59 بغداد)،
+#      بلا أي طلب بين 20:00 و04:59 UTC كي ينام Render فعلاً.
+#   2) morning-wake: تشغيل واحد 04:45 UTC (= 07:45 بغداد) ينتظر حتى 08:00 بغداد ثم
+#      يعيد المحاولة حتى يتحقق فعلياً أن الخدمة استيقظت (200 + النافذة مفتوحة)، ويكتب
+#      حكماً صريحاً في ملخّص التشغيل. لا يدّعي نجاحاً عند فشل التحقق.
 #
-# GitHub Actions مجانية بلا حدود هنا لأن الريبو عام — فلا تكلفة إضافية، ولا خدمة خارجية.
-name: Keep-Alive Ping (16h window)
+# الطلب خفيف: GET /healthz ثم GET /api/health للتحقق فقط — لا Gemini ولا منطق ثقيل.
+name: Keep-Alive Ping (08:00-23:00 Baghdad)
 
 on:
-  # كل 10 دقائق بين 05:00 و20:59 UTC فقط (= 08:00 → 23:59 بتوقيت بغداد UTC+3).
-  # لا تشغيل بين 21:00 و04:59 UTC (نوم طبيعي — منتصف الليل حتى 8 صباحاً بغداد).
   schedule:
-    - cron: "*/10 5-20 * * *"
-  # للاختبار اليدوي فقط (لا يغيّر النطاق المجدول أعلاه).
+    # النبضة النهارية: 05:00–19:59 UTC = 08:00–22:59 بتوقيت بغداد.
+    - cron: "*/10 5-19 * * *"
+    # الاستيقاظ الصباحي: 04:45 UTC = 07:45 بغداد (قبل الهدف بـ15 د لامتصاص تأخير cron).
+    - cron: "45 4 * * *"
   workflow_dispatch:
+    inputs:
+      force_wake:
+        description: "تشغيل يدوي للاستيقاظ الآن (يتجاوز انتظار 08:00)"
+        type: boolean
+        default: true
 
 permissions: {}
 
+concurrency:
+  # لا تشغيلان متزامنان لنفس الوظيفة (إعادة محاولة متداخلة = طلبات مكررة بلا فائدة).
+  group: keep-alive-${{ github.event.schedule || 'manual' }}
+  cancel-in-progress: false
+
 jobs:
-  ping:
+  daytime-ping:
+    if: github.event.schedule == '*/10 5-19 * * *'
     runs-on: ubuntu-latest
     steps:
-      - name: Ping /healthz (best-effort)
-        # best-effort: فشل الطلب لا يُفشل الـworkflow (قد تكون الخدمة في أول ثانية إيقاظ).
+      - name: Ping /healthz (daytime only)
+        env:
+          TZ: Asia/Baghdad
         run: |
+          hour=$(date +%H)
+          echo "Baghdad now: $(date +%Y-%m-%dT%H:%M:%S%z) (UTC $(date -u +%H:%M))"
+          if [ "$hour" -lt 8 ] || [ "$hour" -ge 23 ]; then
+            echo "خارج نافذة 08:00–23:00 بغداد: لا نبضة (تُترك الخدمة تنام)."
+            exit 0
+          fi
           code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 60 https://al-gharabi-ai.onrender.com/healthz || echo "000")
-          echo "UTC now: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           echo "HTTP status: ${code}"
-          # ملاحظة: لا نستخدم exit 1 عند الفشل — النبضة best-effort فقط.
+          # best-effort: النبضة ليست تحققاً من الاستئناف الصباحي (ذاك في morning-wake).
+          if [ "$code" != "200" ]; then
+            echo "::warning::النبضة النهارية لم تُرجع 200 (قد تكون الخدمة في أول ثانية إيقاظ)."
+          fi
+
+  morning-wake:
+    if: github.event.schedule == '45 4 * * *' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Wait for 08:00 Baghdad then wake with verified retries
+        env:
+          TZ: Asia/Baghdad
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && (inputs.force_wake || 'true') || 'false' }}
+        run: |
+          set -u
+          echo "بدأ التشغيل: $(date +%Y-%m-%dT%H:%M:%S%z) (UTC $(date -u +%FT%TZ))"
+
+          # انتظر حتى 08:00 بغداد (بحد أقصى 20 دقيقة) إلا في التشغيل اليدوي.
+          if [ "$FORCE" != "true" ]; then
+            for i in $(seq 1 80); do
+              hour=$(date +%H); minute=$(date +%M)
+              now=$((10#$hour * 60 + 10#$minute))
+              if [ "$now" -ge 480 ]; then break; fi
+              sleep 15
+            done
+          fi
+          echo "محاولة الإيقاظ عند: $(date +%Y-%m-%dT%H:%M:%S%z)"
+
+          # 10 محاولات × 30 ث = 5 دقائق: تكفي لإقلاع Render البارد (غالباً 30–60 ث).
+          ok=0
+          for attempt in $(seq 1 10); do
+            code=$(curl -s -o /tmp/healthz.json -w "%{http_code}" --max-time 90 https://al-gharabi-ai.onrender.com/healthz || echo "000")
+            echo "attempt=$attempt healthz=$code"
+            if [ "$code" = "200" ]; then ok=1; break; fi
+            sleep 30
+          done
+
+          if [ "$ok" != "1" ]; then
+            echo "::error::فشل الإيقاظ الصباحي: /healthz لم يُرجع 200 بعد 10 محاولات. لا ادعاء نجاح."
+            exit 1
+          fi
+
+          # تحقق أعمق (readiness): هل الخادم جاهز، وهل النافذة مفتوحة، وما حالة الاستئناف؟
+          api=$(curl -s --max-time 90 https://al-gharabi-ai.onrender.com/api/health || echo '{}')
+          echo "$api" > /tmp/api-health.json
+          python3 - <<'PY'
+          import json, sys
+          try:
+              d = json.load(open('/tmp/api-health.json'))
+          except Exception as e:
+              print(f"::warning::تعذّر قراءة /api/health: {e}")
+              sys.exit(0)
+          win = d.get('activeWindow') or {}
+          dc = d.get('dailyCycle') or {}
+          print(f"activeWindow.active={win.get('active')} window={win.get('labelAr')}")
+          print(f"dailyCycle.phase={dc.get('phase')} blocksPublishing={dc.get('blocksPublishing')}")
+          print(f"storageReady={d.get('storageReady')} status={d.get('status')}")
+          if win.get('active') is not True:
+              print("::warning::الخدمة استجابت لكن النافذة ليست مفتوحة وفق توقيتها — تحقّق من إعداد GHARABI_ACTIVE_WINDOW_*.")
+          if dc.get('phase') in ('WAKING', 'RECONCILING'):
+              print("الاستئناف الصباحي جارٍ (WAKING/RECONCILING) — التقرير سيصل بعد اكتماله.")
+          PY
+
+          echo "تم الإيقاظ والتحقق عند: $(date +%Y-%m-%dT%H:%M:%S%z)"
+          echo "ملاحظة: GitHub cron قد يتأخر؛ هذا السجل هو دليل زمن الاستيقاظ الفعلي، لا موعده النظري."
