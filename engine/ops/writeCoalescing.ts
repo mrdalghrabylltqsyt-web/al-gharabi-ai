@@ -82,4 +82,6 @@ export function decideCoalescedWrite(
 export const USAGE_INDICATOR_VOLATILE_PATHS: readonly string[] = Object.freeze([
   'updatedAt', 'egressBytesMonth', 'egressBytesSinceBoot',
   'renderUptime.hoursThisMonth', 'renderUptime.lastAccruedAt', 'renderUptime.updatedAt',
+  // فجوات عدم اليقين ونسخة الاحتساب تتحرّك مع التراكم نفسه — ليست حدثاً يستحق كتابةً.
+  'renderUptime.unobservedMsThisMonth', 'renderUptime.accrualVersion',
 ]);

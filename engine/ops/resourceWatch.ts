@@ -15,6 +15,8 @@ export interface PlanQuota {
   usedPercent: number | null;
   /** مدة الحصة: تُوزَّع عليها (قاعدة المالك 2026-10-29) — أو سعة ثابتة. */
   period: PacePeriod;
+  /** درجة يقين الرقم (مقيس/رسمي/تقدير) — تُعرض للمالك فلا يُقدَّم التقدير كقياس. */
+  basis?: 'measured' | 'verified' | 'estimated' | 'unknown';
 }
 export interface PlanVerdict extends PlanQuota { projectedPercent: number | null; allowedPercent: number | null; paceState: string; status: 'ok' | 'warn' | 'fail' | 'skip'; detail: string }
 
@@ -40,7 +42,9 @@ export function judgePlan(q: PlanQuota, nowMs: number): PlanVerdict {
   if (v.state === 'unknown') return { ...q, projectedPercent: null, allowedPercent: null, paceState: v.state, status: 'skip', detail: `${q.label}: غير مقيس بعد` };
   const status: PlanVerdict['status'] = v.level === 'critical' ? 'fail' : v.level === 'watch' ? 'warn' : 'ok';
   const proj = v.projectedPercent != null && q.period !== 'capacity' ? ` · بهذا الإيقاع ${v.projectedPercent}% آخر المدة` : '';
-  return { ...q, usedPercent: v.usedPercent, projectedPercent: v.projectedPercent, allowedPercent: v.allowedPercent, paceState: v.state, status, detail: `${q.label}: ${v.detail}${proj}` };
+  // الرقم التقديري يُعلن تقديرياً في نفس السطر — لا يُقدَّم كقياس للمالك.
+  const certainty = q.basis === 'estimated' ? ' (تقدير غير متحقق)' : q.basis === 'verified' ? ' (قراءة رسمية)' : '';
+  return { ...q, usedPercent: v.usedPercent, projectedPercent: v.projectedPercent, allowedPercent: v.allowedPercent, paceState: v.state, status, detail: `${q.label}: ${v.detail}${proj}${certainty}` };
 }
 
 export function judgePlans(quotas: PlanQuota[], nowMs: number): { status: 'ok' | 'warn' | 'fail' | 'skip'; verdicts: PlanVerdict[]; worst: PlanVerdict | null } {

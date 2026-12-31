@@ -13,6 +13,7 @@
 import {
   FREE_TIER_QUOTAS,
   RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS,
+  RENDER_UPTIME_OBSERVED_STEP_MS,
   accrueRenderUptime,
   buildDriveApiIndicator,
   buildRenderUptimeIndicator,
@@ -73,10 +74,17 @@ function run(): void {
     check('watch => slowDown but not defer', watch.slowDown === true && watch.deferNonCritical === false && watch.deferCriticalTick === false);
     check('watch multiplier = 2', usagePressureIntervalMultiplier('watch') === 2);
 
-    const critical = resolveUsagePressure([{ usedPercent: 96, provider: 'neon' }]);
+    // 2026-12-31: التأجيل الحاسم يحتاج دليلاً (قياس فعلي أو قراءة رسمية). إشارة بلا
+    // درجة يقين = unknown ⇒ تُبطّئ ولا توقف (لا إيقاف بلا دليل).
+    const criticalUnknown = resolveUsagePressure([{ usedPercent: 96, provider: 'render' }]);
+    check('critical without basis only throttles', criticalUnknown.level === 'critical' && criticalUnknown.slowDown === true && criticalUnknown.deferNonCritical === false, `${criticalUnknown.level}/${criticalUnknown.deferNonCritical}`);
+    const criticalEstimated = resolveUsagePressure([{ usedPercent: 96, provider: 'render', basis: 'estimated' }]);
+    check('critical estimated only throttles', criticalEstimated.deferNonCritical === false && criticalEstimated.estimateOnlyCritical === true);
+
+    const critical = resolveUsagePressure([{ usedPercent: 96, provider: 'neon', basis: 'measured' }]);
     check('at critical threshold => critical', critical.level === 'critical', critical.level);
-    check('critical => slowDown + deferNonCritical', critical.slowDown === true && critical.deferNonCritical === true);
-    check('critical => deferCriticalTick (backup tick deferred, not disabled)', critical.deferCriticalTick === true);
+    check('critical measured => slowDown + deferNonCritical', critical.slowDown === true && critical.deferNonCritical === true);
+    check('critical measured => deferCriticalTick (backup tick deferred, not disabled)', critical.deferCriticalTick === true);
     check('critical multiplier = 1 (deferred anyway)', usagePressureIntervalMultiplier('critical') === 1);
     // إصلاح 2026-10-20: دورات الاستقبال الخفيفة **لا تُؤجَّل** عند critical.
     check('critical => ingest NOT deferred (light ingest keeps running)', critical.deferIngest === false);
@@ -111,14 +119,17 @@ function run(): void {
     s = accrueRenderUptime(s, '2026-10-13T00:30:00.000Z');
     check('accrues 0.5h', Math.abs(s.hoursThisMonth - 0.5) < 1e-9, String(s.hoursThisMonth));
 
-    // فجوة 10 ساعات (توقّف/نوم) ⇒ خطوة واحدة فقط ساعة (لا تضخّم).
+    // فجوة 10 ساعات (توقّف/نوم) ⇒ يُحتسب **الملاحَظ فقط** (خطوة 20 دقيقة)، والباقي
+    // يُعلن «غير ملاحَظ» ولا يُنسب تشغيلاً. (2026-12-31: كان السقف ساعة كاملة فيتضخّم
+    // العدّاد بلا دليل ويبلغ 98% — العطل الإنتاجي الذي أوقف العقل المركزي.)
     s = accrueRenderUptime(s, '2026-10-13T10:30:00.000Z');
-    check('gap capped to 1h step', Math.abs(s.hoursThisMonth - 1.5) < 1e-9, String(s.hoursThisMonth));
+    check('gap credits only observation step', Math.abs(s.hoursThisMonth - (0.5 + RENDER_UPTIME_OBSERVED_STEP_MS / 3600000)) < 1e-9, String(s.hoursThisMonth));
+    check('gap beyond observation declared unobserved', Math.abs((s.unobservedMsThisMonth || 0) / 3600000 - (10 - RENDER_UPTIME_OBSERVED_STEP_MS / 3600000)) < 1e-9, String(s.unobservedMsThisMonth));
 
     // صمود بعد restart: نُعيد بناء الحالة من المحفوظ (نفس الشهر).
-    const restored: RenderUptimeState = { month: s.month, hoursThisMonth: s.hoursThisMonth, lastAccruedAt: s.lastAccruedAt, firstSeenAt: s.firstSeenAt, updatedAt: s.updatedAt };
+    const restored: RenderUptimeState = { month: s.month, hoursThisMonth: s.hoursThisMonth, lastAccruedAt: s.lastAccruedAt, firstSeenAt: s.firstSeenAt, updatedAt: s.updatedAt, unobservedMsThisMonth: s.unobservedMsThisMonth, accrualVersion: s.accrualVersion };
     const afterRestart = accrueRenderUptime(restored, '2026-10-13T10:45:00.000Z');
-    check('survives restart (+0.25h)', Math.abs(afterRestart.hoursThisMonth - 1.75) < 1e-9, String(afterRestart.hoursThisMonth));
+    check('survives restart (+0.25h)', Math.abs(afterRestart.hoursThisMonth - (0.5 + RENDER_UPTIME_OBSERVED_STEP_MS / 3600000 + 0.25)) < 1e-9, String(afterRestart.hoursThisMonth));
 
     // شهر جديد ⇒ تصفير.
     const nextMonth = accrueRenderUptime(afterRestart, '2026-11-01T00:00:00.000Z');

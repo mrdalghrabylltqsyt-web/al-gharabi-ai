@@ -690,8 +690,11 @@ import {
   buildDriveQuotaIndicator,
   buildNeonTransferIndicator,
   buildRenderUptimeIndicator,
+  migrateRenderUptime,
+  monthKey,
   FREE_TIER_QUOTAS,
   RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS,
+  RENDER_UPTIME_ACCRUAL_VERSION,
   resolveUsageAlertThreshold,
   USAGE_ACCOUNTING_VERSION,
   type FreeTierUsageState,
@@ -767,6 +770,7 @@ import {
 import { TOKEN_KEEPER_POLICY, isPermanentRefreshError, backoffMs, decideRenewal, ownerTokenNeeds, autoRenewable, shouldMarkReauth, keeperSummary, leadFor, fmtDur, type TokenState, type RenewalKind, type KeeperRun } from "./engine/ops/tokenKeeper";
 import { recoveryGate, blockedRecoveryNotes, clearedEvidenceFromGates, waitingAgeText, type RecoveryFacts } from "./engine/ops/engineerRecoveryGate";
 import { installAsyncRouteSafety } from "./engine/ops/asyncRoutes";
+import { deriveReadEvidence } from "./engine/ops/readEvidence";
 import { PROBE_ROUTES, PROACTIVE_POLICY, evaluateProbe, summarizeRound, deployVerdict, RouteLatency, slowRoutes, isSpiking, buildForecasts, notificationHygiene, reauthPlatformOf, notificationFamilyKey, type ProbeRound, type Forecast } from "./engine/ops/engineerProactive";
 import { buildOwnIdentity, customerVoices, isOwnVoice, type OwnIdentity } from "./engine/social/ownVoice";
 import { memoryPressureAlert, baselineSlopePerHour } from "./engine/ops/memoryWatch";
@@ -1622,6 +1626,9 @@ const watcherStateFlushQueue = new PendingFlushQueue<unknown>((key, value) => st
 // الإقلاع، فتُنتج فجوة ~90 ثانية عن flush المركزي تكسر خمول Neon. تُؤجَّل إلى نفس flush.
 const brainControlFlushQueue = new PendingFlushQueue<true>((_key, _value) => storageAdapter.write(STORAGE_KEY_CONTROL, buildControlState()));
 const renderUptimeState: RenderUptimeState = { month: null, hoursThisMonth: 0, lastAccruedAt: null, firstSeenAt: null, updatedAt: null };
+// قراءة رسمية اختيارية يسجّلها المالك من لوحة Render (لا API مجاني). لا تُختلق:
+// بلا تسجيل يبقى الرقم تقديرياً موسوماً `verification=estimated` ولا يُقدَّم كقياس.
+let renderOfficialReading: { month: string; hours: number; recordedAt: string } | null = null;
 let usagePersistQueued = false;
 // إصلاح 2026-10-20: قياس Neon الفعلي (اختياري) — آخر رقم مقروء من Neon API ووقته.
 // بلا اعتماد لا نداء شبكة إطلاقاً، ويبقى التقدير من الصادر الفعلي (egress).
@@ -1933,15 +1940,14 @@ function collectDailyPublishReceipts(): PublishReceiptRef[] {
 }
 
 function buildDailyQuotaSnapshot(): QuotaSnapshot {
+  const render = renderUptimeIndicatorNow();
   const measured = Number.isFinite(renderUptimeState.hoursThisMonth) ? Math.round(renderUptimeState.hoursThisMonth * 10) / 10 : null;
   return {
     renderHoursThisMonth: measured,
     renderLimitHours: FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours,
-    renderBasis: 'estimated',
-    noteAr: measured == null
-      ? 'لم يُقس بعد في هذه العملية؛ الرقم الفعلي للحصة المشتركة يُقرأ من لوحة Render للمالك.'
-      : `تقدير من زمن العملية (لا API مجاني من Render): ${measured} ساعة. الحصة 750 مشتركة بين خدمات Workspace، والرقم الفعلي من لوحة Render.`,
-  };
+    renderBasis: render.basis === 'measured' ? 'measured' : 'estimated',
+    noteAr: render.note,
+  } as QuotaSnapshot;
 }
 
 /** هل يملك منشور إيصال مزوّد فعلي (يمنع إعادة النشر)؟ */
@@ -2377,13 +2383,24 @@ function applyFreeTierUsageSnapshot(raw: any): void {
   freeTierUsageState.month = migrated.month;
   freeTierUsageState.updatedAt = migrated.updatedAt;
   // عدّاد ساعات التشغيل: يُستعاد المتراكم الشهري + آخر لحظة محسوبة (يصمد بعد restart).
+  // 2026-12-31: الترحيل يُهمل ساعات محسوبة بالطريقة المبالغة القديمة (فجوات النوم) ويعلنها
+  // في legacyHoursDiscarded — لا تُستبدل بصمت ولا تُستخدم حكماً.
   const ru = raw.renderUptime;
   if (ru && typeof ru === "object") {
-    renderUptimeState.month = typeof ru.month === "string" ? ru.month : null;
-    renderUptimeState.hoursThisMonth = Number.isFinite(Number(ru.hoursThisMonth)) ? Number(ru.hoursThisMonth) : 0;
-    renderUptimeState.lastAccruedAt = typeof ru.lastAccruedAt === "string" ? ru.lastAccruedAt : null;
-    renderUptimeState.firstSeenAt = typeof ru.firstSeenAt === "string" ? ru.firstSeenAt : null;
-    renderUptimeState.updatedAt = typeof ru.updatedAt === "string" ? ru.updatedAt : null;
+    const migratedRu = migrateRenderUptime(ru);
+    renderUptimeState.month = migratedRu.month;
+    renderUptimeState.hoursThisMonth = migratedRu.hoursThisMonth;
+    renderUptimeState.lastAccruedAt = migratedRu.lastAccruedAt;
+    renderUptimeState.firstSeenAt = migratedRu.firstSeenAt;
+    renderUptimeState.updatedAt = migratedRu.updatedAt;
+    renderUptimeState.unobservedMsThisMonth = migratedRu.unobservedMsThisMonth;
+    renderUptimeState.accrualVersion = migratedRu.accrualVersion;
+    renderUptimeState.legacyHoursDiscarded = migratedRu.legacyHoursDiscarded;
+  }
+  // الرقم الرسمي (إن سجّله المالك) — يُقبل لنفس الشهر فقط؛ شهر جديد = لا رقم رسمي.
+  const ro = raw.renderOfficial;
+  if (ro && typeof ro === "object" && typeof ro.month === "string" && Number.isFinite(Number(ro.hours)) && typeof ro.recordedAt === "string") {
+    renderOfficialReading = { month: ro.month, hours: Math.max(0, Number(ro.hours)), recordedAt: ro.recordedAt };
   }
   // إصلاح 2026-10-20: القياس الفعلي لـNeon (إن كان مقروءاً سابقاً) يصمد بعد restart.
   const na = raw.neonActual;
@@ -2415,12 +2432,15 @@ function refreshFreeTierUsage(): void {
   renderUptimeState.lastAccruedAt = uptime.lastAccruedAt;
   renderUptimeState.firstSeenAt = uptime.firstSeenAt;
   renderUptimeState.updatedAt = uptime.updatedAt;
+  renderUptimeState.unobservedMsThisMonth = uptime.unobservedMsThisMonth;
+  renderUptimeState.accrualVersion = uptime.accrualVersion;
+  renderUptimeState.legacyHoursDiscarded = uptime.legacyHoursDiscarded;
   if (!usagePersistQueued && storageReady) {
     usagePersistQueued = true;
     const t = setTimeout(() => {
       usagePersistQueued = false;
       // كل طلب /api/health كان يكتب هنا (الطوابع تتغير دائماً)؛ الآن حتى كل 30 دقيقة.
-      void writeWatcherStateCoalesced(STORAGE_KEY_USAGE_INDICATORS, { ...freeTierUsageState, renderUptime: { ...renderUptimeState }, neonActual: neonActualUsage }, false, USAGE_INDICATOR_VOLATILE_PATHS).catch(() => { /* مؤشر عرض: فشل الحفظ لا يُسقط الخدمة */ });
+      void writeWatcherStateCoalesced(STORAGE_KEY_USAGE_INDICATORS, { ...freeTierUsageState, renderUptime: { ...renderUptimeState }, renderOfficial: renderOfficialReading, neonActual: neonActualUsage }, false, USAGE_INDICATOR_VOLATILE_PATHS).catch(() => { /* مؤشر عرض: فشل الحفظ لا يُسقط الخدمة */ });
     }, 5000);
     (t as any).unref?.();
   }
@@ -2449,7 +2469,7 @@ async function refreshNeonActualUsage(): Promise<void> {
   checkNeonBudgetAlerts();
   // حفظ مؤجّل (نفس نمط مؤشرات الحصص) فلا يضيف كتابةً لكل قراءة.
   if (storageReady) {
-    void storageAdapter.write(STORAGE_KEY_USAGE_INDICATORS, { ...freeTierUsageState, renderUptime: { ...renderUptimeState }, neonActual: neonActualUsage }).catch(() => { /* مؤشر عرض */ });
+    void storageAdapter.write(STORAGE_KEY_USAGE_INDICATORS, { ...freeTierUsageState, renderUptime: { ...renderUptimeState }, renderOfficial: renderOfficialReading, neonActual: neonActualUsage }).catch(() => { /* مؤشر عرض */ });
   }
 }
 
@@ -2459,7 +2479,7 @@ function neonActualTransferBytes(): number | null {
 }
 
 /** يجمع إشارات ضغط الاستهلاك من المؤشرات المُقاسة فقط (بلا سرّ). */
-function usagePressureSignals(): { usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean }[] {
+function usagePressureSignals(): { usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean; basis?: 'measured' | 'verified' | 'estimated' | 'unknown' }[] {
   const backend = storageAdapter.backend;
   const neonEgressBytes = backend === "postgres" ? freeTierUsageState.egressBytesMonth : 0;
   const neon = buildNeonTransferIndicator({ egressBytesMonth: neonEgressBytes, alertThresholdPercent: USAGE_ALERT_THRESHOLD, backend, actualTransferBytes: backend === "postgres" ? neonActualTransferBytes() : null });
@@ -2472,23 +2492,22 @@ function usagePressureSignals(): { usedPercent: number | null; provider?: string
   });
   const dapi = driveApiAccountingSnapshot();
   const driveApi = buildDriveApiIndicator({ callsToday: dapi.callsToday, unitsToday: dapi.unitsToday, limitUnits: FREE_TIER_QUOTAS.driveApiDailyQuotaUnits, alertThresholdPercent: USAGE_ALERT_THRESHOLD });
-  // ساعات Render: ساعات خدمتنا المقيسة + هامش موثّق لخدمة مركز الاستعادة (الحصّة مشتركة).
-  const measuredHours = renderUptimeState.hoursThisMonth;
-  const worstCase = measuredHours + RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS;
-  const render = buildRenderUptimeIndicator({ measuredHoursThisMonth: measuredHours, worstCaseWorkspaceHours: worstCase, limitHours: FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours, alertThresholdPercent: USAGE_ALERT_THRESHOLD });
-  // قاعدة المالك (2026-10-29): كل حصة موزّعة على مدتها — المدة تُمرَّر فيُحكم بالإيقاع لا بعتبة ثابتة.
-  // ساعات Render: تُقاس على ما يتبقى بعد هامش مركز الاستعادة (الحصة مشتركة)، فإيقاع خدمتنا وحدها هو المقيس.
-  const renderPaced = measuredHours / Math.max(1, FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours - RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS) * 100;
-  const out: { usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean }[] = [
-    { usedPercent: neon.usedPercent, provider: 'neon', period: 'month_utc' },
-    { usedPercent: drive.usedPercent, provider: 'drive', period: 'capacity' },
-    { usedPercent: driveApi.usedPercent, provider: 'driveApi', period: 'day_pacific' },
-    { usedPercent: render.usedPercent == null ? null : Math.round(renderPaced * 10) / 10, provider: 'render', period: 'month_utc' },
+  // ساعات Render: رقم واحد (ملاحَظ + هامش، أو قراءة رسمية) بنفس المقام 750 في العرض
+  // والحكم — كان الحكم يقسم على (750−60) بينما العرض يقسم على 750 فيظهر رقمان متناقضان.
+  const render = renderUptimeIndicatorNow();
+  // درجة اليقين تُمرَّر مع كل إشارة: تقدير غير متحقق لا يوقف العمل (engine/ops/usagePressure).
+  const basisOf = (b: string | undefined): 'measured' | 'verified' | 'estimated' | 'unknown' =>
+    b === 'measured' ? 'measured' : b === 'verified' ? 'verified' : b === 'estimated' ? 'estimated' : 'unknown';
+  const out: { usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean; basis?: 'measured' | 'verified' | 'estimated' | 'unknown' }[] = [
+    { usedPercent: neon.usedPercent, provider: 'neon', period: 'month_utc', basis: basisOf(neon.basis) },
+    { usedPercent: drive.usedPercent, provider: 'drive', period: 'capacity', basis: basisOf(drive.basis) },
+    { usedPercent: driveApi.usedPercent, provider: 'driveApi', period: 'day_pacific', basis: basisOf(driveApi.basis) },
+    { usedPercent: render.usedPercent, provider: 'render', period: 'month_utc', basis: basisOf(render.verification) },
   ];
   // حوسبة Neon (100 CU-ساعة/شهر) — أشد حصص Neon المجانية؛ تُقاس حين يُضبط NEON_API_KEY.
-  if (backend === "postgres" && neonActualUsage) out.push({ usedPercent: Math.round((computeCuHours(neonActualUsage.computeSeconds) / FREE_TIER_QUOTAS.neonMonthlyComputeCuHours) * 1000) / 10, provider: 'neonCompute', period: 'month_utc' });
+  if (backend === "postgres" && neonActualUsage) out.push({ usedPercent: Math.round((computeCuHours(neonActualUsage.computeSeconds) / FREE_TIER_QUOTAS.neonMonthlyComputeCuHours) * 1000) / 10, provider: 'neonCompute', period: 'month_utc', basis: 'measured' });
   // بلا اعتماد Neon لا تُقاس الحوسبة: نُعلنها صراحةً «غير مقاسة» (لا سليمة)، ولا تدخل حكم المستوى.
-  if (backend === "postgres" && !neonActualUsage) out.push({ usedPercent: null, provider: 'neonCompute', period: 'month_utc', unmeasured: true });
+  if (backend === "postgres" && !neonActualUsage) out.push({ usedPercent: null, provider: 'neonCompute', period: 'month_utc', unmeasured: true, basis: 'unknown' });
   return out;
 }
 
@@ -2525,6 +2544,28 @@ function recordDriveApiCallFromRequest(opts: { method?: string; url?: string }):
   recordDriveApiCall(kind, new Date().toISOString());
 }
 
+/**
+ * المؤشّر الواحد لساعات Render: ملاحَظ + هامش موثّق، أو قراءة رسمية إن سجّلها المالك.
+ * مصدر واحد للعرض (`/api/health`، الدورية، لوحة الدورة اليومية) وللحكم (ضغط الاستهلاك)
+ * فلا يُحسب رقمان مختلفان لنفس الحصة.
+ */
+function renderUptimeIndicatorNow() {
+  const measuredHours = Number.isFinite(renderUptimeState.hoursThisMonth) ? renderUptimeState.hoursThisMonth : 0;
+  const unobservedHours = (Number(renderUptimeState.unobservedMsThisMonth) || 0) / 3_600_000;
+  const currentMonth = monthKey(new Date().toISOString());
+  const official = renderOfficialReading && renderOfficialReading.month === currentMonth ? renderOfficialReading : null;
+  return buildRenderUptimeIndicator({
+    measuredHoursThisMonth: measuredHours,
+    unobservedHoursThisMonth: unobservedHours,
+    allowanceHours: RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS,
+    verifiedHoursThisMonth: official?.hours ?? null,
+    verifiedAt: official?.recordedAt ?? null,
+    legacyHoursDiscarded: renderUptimeState.legacyHoursDiscarded ?? null,
+    limitHours: FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours,
+    alertThresholdPercent: USAGE_ALERT_THRESHOLD,
+  });
+}
+
 /** كتلة مؤشرات الحصص المجانية العامة (بلا سرّ) — عرض فقط في /api/health. */
 function freeTierUsageHealthBlock(): any {
   refreshFreeTierUsage();
@@ -2541,9 +2582,7 @@ function freeTierUsageHealthBlock(): any {
   });
   const dapi = driveApiAccountingSnapshot();
   const driveApi = buildDriveApiIndicator({ callsToday: dapi.callsToday, unitsToday: dapi.unitsToday, limitUnits: FREE_TIER_QUOTAS.driveApiDailyQuotaUnits, alertThresholdPercent: USAGE_ALERT_THRESHOLD });
-  const measuredHours = renderUptimeState.hoursThisMonth;
-  const worstCase = measuredHours + RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS;
-  const render = buildRenderUptimeIndicator({ measuredHoursThisMonth: measuredHours, worstCaseWorkspaceHours: worstCase, limitHours: FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours, alertThresholdPercent: USAGE_ALERT_THRESHOLD });
+  const render = renderUptimeIndicatorNow();
   const pressure = currentUsagePressure();
   return {
     scope: "free-tier-only",
@@ -8771,6 +8810,10 @@ interface WatcherState {
   opportunities: WatcherOpportunity[];
   audit: any[];
   lastPollAt: string | null;
+  /** آخر قراءة **نجحت فعلاً** من مزوّد YouTube (دليل الاستقبال — لا يُحدَّث بالتخطّي). */
+  lastReadOkAt: string | null;
+  /** نتيجة آخر محاولة: read_ok | skipped_gate | skipped_quota_low | skipped_quota_paced | outside_window | error. */
+  lastPollOutcome: string | null;
   lastCommentId: string | null;
   lastCommentAt: string | null;
   lastError: string | null;
@@ -8792,6 +8835,8 @@ let watcherState: WatcherState = {
   opportunities: [],
   audit: [],
   lastPollAt: null,
+  lastReadOkAt: null,
+  lastPollOutcome: null,
   lastCommentId: null,
   lastCommentAt: null,
   lastError: null,
@@ -9265,6 +9310,8 @@ async function persistWatcherState(opts: { force?: boolean } = {}): Promise<void
       opportunities: watcherState.opportunities.slice(0, 200),
       audit: watcherState.audit.slice(0, WATCHER_MAX_AUDIT),
       lastPollAt: watcherState.lastPollAt,
+      lastReadOkAt: watcherState.lastReadOkAt,
+      lastPollOutcome: watcherState.lastPollOutcome,
       lastCommentId: watcherState.lastCommentId,
       lastCommentAt: watcherState.lastCommentAt,
       lastError: watcherState.lastError,
@@ -9302,6 +9349,9 @@ function applyWatcherStateSnapshot(raw: any): void {
   watcherState.opportunities = Array.isArray(raw.opportunities) ? raw.opportunities.slice(0, 200) : [];
   watcherState.audit = Array.isArray(raw.audit) ? raw.audit.slice(0, WATCHER_MAX_AUDIT) : [];
   watcherState.lastPollAt = typeof raw.lastPollAt === "string" ? raw.lastPollAt : null;
+  // لا نستنتج قراءة ناجحة من lastPollAt القديم (قد يكون محاولة متخطّاة): غياب الدليل = null.
+  watcherState.lastReadOkAt = typeof raw.lastReadOkAt === "string" ? raw.lastReadOkAt : null;
+  watcherState.lastPollOutcome = typeof raw.lastPollOutcome === "string" ? raw.lastPollOutcome : null;
   watcherState.lastCommentId = typeof raw.lastCommentId === "string" ? raw.lastCommentId : null;
   watcherState.lastCommentAt = typeof raw.lastCommentAt === "string" ? raw.lastCommentAt : null;
   watcherState.lastError = typeof raw.lastError === "string" ? raw.lastError : null;
@@ -9437,6 +9487,7 @@ async function runYouTubeWatcherCycle(trigger: "schedule" | "manual" = "schedule
     const readGate = watcherGate(controls, "read");
     if (!readGate.allowed) {
       watcherState.lastPollAt = new Date(now).toISOString();
+      watcherState.lastPollOutcome = 'skipped_gate';
       watcherAudit({ action: "poll_skipped", reason: readGate.reason, decision: readGate.code });
       await persistWatcherState();
       return { ok: true, skippedPoll: true, gate: readGate.code, newDetected, replied, escalated, skipped, verified, failed };
@@ -9446,6 +9497,7 @@ async function runYouTubeWatcherCycle(trigger: "schedule" | "manual" = "schedule
       watcherState.lastError = guard.code || "CONNECTOR_NOT_READY";
       watcherState.consecutiveErrors += 1;
       watcherState.lastPollAt = new Date(now).toISOString();
+      watcherState.lastPollOutcome = 'error';
       watcherAudit({ action: "poll_error", error: watcherState.lastError, reason: guard.error });
       maybeAlertWatcherFailure();
       await persistWatcherState();
@@ -9461,6 +9513,9 @@ async function runYouTubeWatcherCycle(trigger: "schedule" | "manual" = "schedule
       const reserve = YOUTUBE_QUOTA_PUBLISH_RESERVE_UNITS + unitsPerPoll;
       if (YOUTUBE_QUOTA_PROTECTION && shouldSkipPollForQuota(remaining, reserve)) {
         watcherState.lastPollAt = new Date(now).toISOString();
+        watcherState.lastPollOutcome = 'skipped_quota_low';
+        // تخطّي الحصة ليس «قراءة سليمة»: يُسجَّل سبب صريح يظهر في حالة المراقب والغرفة الحية.
+        recordYouTubeWatcherDeferral(`لم تُقرأ يوتيوب: الحصة المتبقية منخفضة (${remaining} وحدة) وأُعطيت الأولوية للنشر.`);
         watcherAudit({ action: "poll_skipped", reason: `quota_low_prioritize_publish (remaining=${remaining}, reserve=${reserve})`, decision: "QUOTA_LOW" });
         await persistWatcherState();
         return { ok: true, skippedPoll: true, gate: "QUOTA_LOW", reason: "الحصة المتبقية منخفضة؛ أُعطيت الأولوية للنشر الفعلي.", newDetected, replied, escalated, skipped, verified, failed };
@@ -9471,6 +9526,8 @@ async function runYouTubeWatcherCycle(trigger: "schedule" | "manual" = "schedule
       const readBudget = Math.max(0, YOUTUBE_DAILY_QUOTA - YOUTUBE_QUOTA_PUBLISH_RESERVE_UNITS);
       if (YOUTUBE_QUOTA_PROTECTION && !pacedAllows(quotaSnap.unitsUsed, readBudget, unitsPerPoll, "day_pacific", now)) {
         watcherState.lastPollAt = new Date(now).toISOString();
+        watcherState.lastPollOutcome = 'skipped_quota_paced';
+        recordYouTubeWatcherDeferral('لم تُقرأ يوتيوب: قراءات اليوم سبقت إيقاع الحصة (تُستأنف تلقائياً).');
         const resumeMin = Math.ceil(catchUpInMs(((quotaSnap.unitsUsed + unitsPerPoll) / Math.max(1, readBudget)) * 100, "day_pacific", now) / 60000);
         watcherAudit({ action: "poll_skipped", reason: `quota_paced (used=${quotaSnap.unitsUsed}, allowed_now=${Math.floor(readBudget * paceAllowedPercent(now, "day_pacific") / 100)}, resume_in_min=${resumeMin})`, decision: "QUOTA_PACED" });
         await persistWatcherState();
@@ -9484,6 +9541,7 @@ async function runYouTubeWatcherCycle(trigger: "schedule" | "manual" = "schedule
       watcherState.lastError = String(videosRes.code || "VIDEO_LIST_FAILED");
       watcherState.consecutiveErrors += 1;
       watcherState.lastPollAt = new Date(now).toISOString();
+      watcherState.lastPollOutcome = 'error';
       watcherAudit({ action: "poll_error", error: watcherState.lastError, reason: videosRes.error });
       maybeAlertWatcherFailure();
       await persistWatcherState();
@@ -9495,12 +9553,17 @@ async function runYouTubeWatcherCycle(trigger: "schedule" | "manual" = "schedule
       watcherState.lastError = String(commentsRes.code || "COMMENTS_FETCH_FAILED");
       watcherState.consecutiveErrors += 1;
       watcherState.lastPollAt = new Date(now).toISOString();
+      watcherState.lastPollOutcome = 'error';
       watcherAudit({ action: "poll_error", error: watcherState.lastError, reason: commentsRes.error });
       maybeAlertWatcherFailure();
       await persistWatcherState();
       return { ok: false, error: commentsRes.error, code: commentsRes.code, newDetected, replied, escalated, skipped, verified, failed };
     }
     const comments: any[] = commentsRes.comments || [];
+    // دليل القراءة الحقيقي: وصول نتيجة من المزوّد (فيديوهات + تعليقات) — لا مجرد محاولة.
+    // لا يُحدَّث عند التخطّي أو الفشل، فلا تُعلن الشاشات «صفر تفاعل» كنتيجة مؤكدة بلا قراءة.
+    watcherState.lastReadOkAt = new Date(now).toISOString();
+    watcherState.lastPollOutcome = 'read_ok';
     const replyReady = watcherReplyExecutionReady();
     const storedYt = youtubeStoredCredentials();
     const expectedChannelId = String(storedYt?.channelId || "");
@@ -9761,6 +9824,7 @@ async function runYouTubeWatcherCycle(trigger: "schedule" | "manual" = "schedule
     watcherState.lastError = String(error?.code || error?.message || "watcher_cycle_failed").slice(0, 120);
     watcherState.consecutiveErrors += 1;
     watcherState.lastPollAt = new Date(now).toISOString();
+    watcherState.lastPollOutcome = 'error';
     watcherAudit({ action: "poll_error", error: watcherState.lastError });
     maybeAlertWatcherFailure();
     await persistWatcherState();
@@ -9963,6 +10027,7 @@ function watcherPublicError(err: unknown): string | null {
  */
 function watcherStatusBlockPublic() {
   const full = watcherStatusBlock();
+  const ytEvidence = deriveReadEvidence(watcherState);
   const deferral = normalizeDeferralState(watcherState.deferral);
   // إصلاح 2026-10-20: كشف «دورة فائتة» — أكثر من دورتين متتاليتين بلا دورة فعلية.
   const cadence = full.cadenceMs && full.cadenceMs > 0 ? full.cadenceMs : watcherCadenceMs();
@@ -9999,6 +10064,12 @@ function watcherStatusBlockPublic() {
     missedCycles: stale.missedCycles,
     lastError: watcherPublicError(full.lastError),
     consecutiveErrors: consecutive,
+    // دليل القراءة (2026-12-31): آخر قراءة ناجحة فعلاً + نتيجة آخر محاولة، فلا يُقرأ
+    // تخطّي الحصة أو نافذة النوم كـ«قراءة سليمة» أو كصفر تفاعلات مؤكد.
+    lastReadOkAt: ytEvidence.lastReadAt,
+    lastPollOutcome: ytEvidence.outcome,
+    readOk: ytEvidence.ok,
+    readReason: ytEvidence.reasonAr,
     note: "حالة عامة فقط؛ العدّادات التفصيلية وبيانات التعليقات/الردود متاحة للمالك عبر /api/agent/youtube/watcher.",
   };
 }
@@ -12608,7 +12679,8 @@ function fivePlatformReadinessReport() {
     const caps = (['publish', 'comments', 'comment_reply', 'messages', 'message_reply', 'analytics'] as const).filter((c) => hasCapability(platform, c));
     let read: FivePlatformInput['read'] = { attempted: false, ok: null, lastIngestAt: null, errorCode: null, error: null };
     if (platform === 'youtube') {
-      read = { attempted: Boolean(watcherState.lastPollAt), ok: watcherState.lastError ? false : (watcherState.lastPollAt ? true : null), lastIngestAt: (watcherState.processed[0] as any)?.at || null, errorCode: null, error: watcherState.lastError || null };
+      const ytEvidence = deriveReadEvidence(watcherState);
+      read = { attempted: ytEvidence.attempted, ok: ytEvidence.ok, lastIngestAt: (watcherState.processed[0] as any)?.at || null, errorCode: ytEvidence.outcome === 'error' ? 'READ_FAILED' : null, error: ytEvidence.ok === true ? null : ytEvidence.reasonAr };
     } else if (platform === 'facebook' || platform === 'instagram') {
       const st: any = (metaPollingState.platformStats as any)?.[platform] || {};
       read = { attempted: Boolean(st.lastOkAt || st.lastError || metaPollingState.lastPollAt), ok: st.consecutiveErrors > 0 ? false : (st.lastOkAt ? true : null), lastIngestAt: st.lastIngestAt || null, errorCode: st.lastErrorCode || null, error: st.lastError || null };
@@ -12711,7 +12783,8 @@ function platformReadEvidence(platform: string): PlatformTruthInput['read'] {
   })();
   const lastAt = per[platform] || null;
   if (platform === 'youtube') {
-    return { attempted: Boolean(watcherState.lastPollAt), ok: watcherState.lastError ? false : (watcherState.lastPollAt ? true : null), lastAt, errorCode: null, error: watcherState.lastError ? String(watcherState.lastError).slice(0, 200) : null };
+    const ytEvidence = deriveReadEvidence(watcherState);
+    return { attempted: ytEvidence.attempted, ok: ytEvidence.ok, lastAt: ytEvidence.lastReadAt || lastAt, errorCode: ytEvidence.outcome === 'error' ? 'READ_FAILED' : null, error: ytEvidence.ok === true ? null : ytEvidence.reasonAr.slice(0, 200) };
   }
   if (platform === 'facebook' || platform === 'instagram') {
     const st: any = (metaPollingState.platformStats as any)?.[platform] || {};
@@ -17531,7 +17604,9 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
             rows.push({ platform: p, connected: c?.status === 'connected', providerVerified: c?.providerVerified === true, watcherActive: metaControls.enabled !== false && metaControls.paused !== true, lastReadAt: s.lastOkAt || null, lastNewEventAt: s.lastIngestAt || null, lastErrorCode: s.lastErrorCode || null });
           }
           const yc = conn('youtube');
-          rows.push({ platform: 'youtube', connected: yc?.status === 'connected', providerVerified: yc?.providerVerified === true, watcherActive: ytControls.enabled !== false && ytControls.paused !== true, lastReadAt: (watcherState as any).lastPollAt || null, lastNewEventAt: ((watcherState as any).processed?.[0]?.at) || null, lastErrorCode: Number((watcherState as any).consecutiveErrors || 0) > 0 ? 'POLL_ERROR' : null });
+          // آخر قراءة ناجحة فعلية (لا آخر محاولة): تخطّي الحصة/البوابة لا يُعلن «قراءة سليمة».
+          const ytEv = deriveReadEvidence(watcherState, nowMs);
+          rows.push({ platform: 'youtube', connected: yc?.status === 'connected', providerVerified: yc?.providerVerified === true, watcherActive: ytControls.enabled !== false && ytControls.paused !== true, lastReadAt: ytEv.lastReadAt, lastNewEventAt: ((watcherState as any).processed?.[0]?.at) || null, lastErrorCode: ytEv.outcome === 'error' ? 'POLL_ERROR' : null });
           const thc = conn('threads');
           rows.push({ platform: 'threads', connected: thc?.status === 'connected', providerVerified: thc?.providerVerified === true, watcherActive: true, lastReadAt: threadsReadStatus.ok === false ? null : (threadsReadStatus.lastAttemptAt || null), lastNewEventAt: threadsReadStatus.lastIngestAt || null, lastErrorCode: threadsReadStatus.ok === false ? (threadsReadStatus.code || 'READ_FAILED') : null });
           const tgc = conn('telegram');
@@ -18935,9 +19010,9 @@ function storageVerdictNow() {
 }
 function freePlanQuotas(ext: { geminiUsed: number; geminiLimit: number; youtubePercent: number | null }): PlanQuota[] {
   const out: PlanQuota[] = [];
-  let sig: Array<{ usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean }> = [];
+  let sig: Array<{ usedPercent: number | null; provider?: string; period?: PacePeriod; unmeasured?: boolean; basis?: 'measured' | 'verified' | 'estimated' | 'unknown' }> = [];
   try { sig = usagePressureSignals(); } catch { /* */ }
-  for (const x of sig) { const meta = PLAN_LABELS[String(x.provider)]; if (meta) out.push({ provider: String(x.provider), label: meta.label, period: x.period || meta.period, usedPercent: x.usedPercent }); }
+  for (const x of sig) { const meta = PLAN_LABELS[String(x.provider)]; if (meta) out.push({ provider: String(x.provider), label: meta.label, period: x.period || meta.period, usedPercent: x.usedPercent, basis: x.basis }); }
   if (ext.geminiLimit > 0) out.push({ provider: "gemini", label: PLAN_LABELS.gemini.label, period: "day_utc", usedPercent: (ext.geminiUsed / ext.geminiLimit) * 100 });
   if (ext.youtubePercent != null) out.push({ provider: "youtube", label: PLAN_LABELS.youtube.label, period: "day_pacific", usedPercent: ext.youtubePercent });
   const sv = storageVerdictNow();
@@ -19028,6 +19103,37 @@ app.get("/api/engineer/guardian", requireOwner, (_req, res) => {
 });
 /** حارس ميزانية Neon (للمالك): الرقم الفعلي أو «غير مقاس» بصراحة، ونافذة العمل الحالية. */
 /** مصروف مسجّل من المالك: يُحفظ قبل الرد، والكسر والحملة غير المحفوظة مرفوضان. */
+/**
+ * تسجيل القراءة الرسمية لساعات Render من لوحة المالك (لا API مجاني للموارد).
+ * بدونها يبقى الرقم تقديرياً موسوماً `estimated`؛ لا يُختلق قياس ولا يُقدَّم كرسمي.
+ */
+app.post("/api/owner/render-usage", requireOwner, async (req, res) => {
+  const hours = Number(req.body?.hours);
+  if (!Number.isFinite(hours) || hours < 0 || hours > 100_000) {
+    return res.status(400).json({ success: false, code: 'RENDER_HOURS_INVALID', error: 'ساعات غير صالحة: مرّر عدد ساعات الشهر الحالي كما يظهر في لوحة Render (0 أو أكثر).' });
+  }
+  const month = typeof req.body?.month === 'string' && /^\d{4}-\d{2}$/.test(req.body.month) ? req.body.month : monthKey(new Date().toISOString());
+  const currentMonth = monthKey(new Date().toISOString());
+  if (month !== currentMonth) {
+    return res.status(400).json({ success: false, code: 'RENDER_MONTH_NOT_CURRENT', error: `تُسجَّل قراءة الشهر الحالي فقط (${currentMonth}); لا نستبدل تاريخ شهر سابق.` });
+  }
+  const recordedAt = new Date().toISOString();
+  renderOfficialReading = { month, hours: Math.round(hours * 10) / 10, recordedAt };
+  if (storageReady) {
+    await storageAdapter.write(STORAGE_KEY_USAGE_INDICATORS, { ...freeTierUsageState, renderUptime: { ...renderUptimeState }, renderOfficial: renderOfficialReading, neonActual: neonActualUsage });
+  }
+  audit('owner', 'render_usage_recorded', `month=${month} hours=${renderOfficialReading.hours}`);
+  const indicator = renderUptimeIndicatorNow();
+  const pressure = currentUsagePressure();
+  return res.json({
+    success: true,
+    recorded: renderOfficialReading,
+    render: indicator,
+    pressure: { level: pressure.level, provider: pressure.provider, gateBasis: pressure.gateBasis ?? null, note: pressure.note },
+    noteAr: 'حُفظت القراءة الرسمية وصارت أساس الحكم لهذا الشهر (basis=measured، verification=verified). تُصفَّر تلقائياً مع بداية شهر جديد حتى لا يُستخدم رقم قديم.',
+  });
+});
+
 app.post("/api/owner/profit/expenses", requireOwner, async (req, res) => {
   const user = (req as any).user as ServerUser;
   const amount = normalizeIqdAmount(req.body?.amount);

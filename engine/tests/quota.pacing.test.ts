@@ -63,8 +63,11 @@ const H = 3600000;
   const t = Date.parse('2026-10-16T00:00:00Z');
   const ahead = resolveUsagePressure([{ provider: 'render', usedPercent: 60, period: 'month_utc' }], { nowMs: t });
   check('★ Render 60% منتصف الشهر ⇒ مراقبة (تُضاعف الفواصل)', ahead.level === 'watch' && ahead.slowDown && !ahead.deferNonCritical && ahead.pace?.length === 1);
-  const far = resolveUsagePressure([{ provider: 'neonCompute', usedPercent: 75, period: 'month_utc' }], { nowMs: t });
+  // الحوسبة مقاسة من Neon API ⇒ قياس فعلي يسمح بالإيقاف الحاسم (تقدير غير متحقق لا يسمح).
+  const far = resolveUsagePressure([{ provider: 'neonCompute', usedPercent: 75, period: 'month_utc', basis: 'measured' }], { nowMs: t });
   check('★ حوسبة Neon 75% منتصف الشهر ⇒ حرج: يُؤجَّل الثقيل والاستقبال مستمر', far.level === 'critical' && far.deferNonCritical && far.deferIngest === false);
+  const farEstimate = resolveUsagePressure([{ provider: 'render', usedPercent: 75, period: 'month_utc', basis: 'estimated' }], { nowMs: t });
+  check('★ تقدير 75% منتصف الشهر ⇒ حرج يُبطّئ ولا يوقف الثقيل', farEstimate.level === 'critical' && farEstimate.slowDown && !farEstimate.deferNonCritical && farEstimate.estimateOnlyCritical === true);
   const fine = resolveUsagePressure([{ provider: 'render', usedPercent: 86, period: 'month_utc' }, { provider: 'drive', usedPercent: 40, period: 'capacity' }], { nowMs: Date.parse('2026-10-31T06:00:00Z') });
   check('★ 86% آخر الشهر ⇒ عادي (كانت العتبة الثابتة 80% تبطئ المشروع بلا داعٍ)', fine.level === 'normal' && !fine.slowDown);
   check('بلا مدة: السلوك السابق كما هو (توافق)', resolveUsagePressure([{ provider: 'x', usedPercent: 85 }]).level === 'watch' && resolveUsagePressure([{ provider: 'x', usedPercent: 96 }]).level === 'critical');
@@ -74,7 +77,7 @@ const H = 3600000;
 // 5) الخادم موصول فعلاً
 {
   const srv = read('server.ts');
-  check('★ كل إشارة حصة تحمل مدتها، والحارس يُحسم بالوقت', srv.includes("{ usedPercent: neon.usedPercent, provider: 'neon', period: 'month_utc' }") && srv.includes("provider: 'driveApi', period: 'day_pacific'") && srv.includes("provider: 'drive', period: 'capacity'") && srv.includes('resolveUsagePressure(usagePressureSignals(), { nowMs: Date.now() })'));
+  check('★ كل إشارة حصة تحمل مدتها ودرجة يقينها، والحارس يُحسم بالوقت', srv.includes("{ usedPercent: neon.usedPercent, provider: 'neon', period: 'month_utc', basis: basisOf(neon.basis) }") && srv.includes("provider: 'driveApi', period: 'day_pacific'") && srv.includes("provider: 'drive', period: 'capacity'") && srv.includes("basis: basisOf(render.verification)") && srv.includes('resolveUsagePressure(usagePressureSignals(), { nowMs: Date.now() })'));
   check('★ حوسبة Neon (100 CU-ساعة) صارت إشارة ضغط', srv.includes("provider: 'neonCompute', period: 'month_utc'"));
   check('★ Gemini: العمل الخلفي موزّع على اليوم وطلب المالك حتى السقف', srv.includes('canConsume: (meta) => canUseGemini() && geminiBackgroundPaced(meta)') && srv.includes('const GEMINI_BACKGROUND_OPERATIONS = new Set(["comment_reply", "message_reply", "meta_clarification", "message_classification", "job_execute"])') && !srv.match(/GEMINI_BACKGROUND_OPERATIONS = new Set\([^)]*agent_/));
   check('★ محرك الذكاء يمرّر نوع العملية للحارس', read('engine/ai/engine.ts').includes('this.guard.canConsume(meta)'));
