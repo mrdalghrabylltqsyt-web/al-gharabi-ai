@@ -71,7 +71,7 @@ const PORT = Number.parseInt(process.env.PORT || process.env.RECOVERY_CENTER_POR
  * بين «إصلاح منشور» و«خدمة ما زالت تخدم نسخة قديمة» — وهو بالضبط ما أخفى سابقاً
  * أن مركز الاستعادة لم يستلم إصلاح قراءة رمز التجديد من قاعدة الحالة.
  */
-export const RECOVERY_CENTER_BUILD = 'points-structure-2';
+export const RECOVERY_CENTER_BUILD = 'points-structure-3';
 
 /** الحالات الصادقة للاستعادة (تُعرض للمالك كما هي؛ لا ادّعاء نجاح غير مُثبت). */
 export const RECOVERY_HONEST_STATES = [
@@ -550,7 +550,10 @@ export function createRecoveryCenterServer(options = {}) {
         const driveAuthStatus = !readiness.drive.configured ? 'not_configured'
           : !readiness.drive.refreshTokenStored ? 'no_token'
             : healthBinding.status === 'client_changed' ? 'client_changed'
-              : 'unverified';
+              // بصمة العميل محفوظة ومطابقة للعميل الفعلي: هذا **تحقق** لا «غير مُثبت».
+              // كان `match` يُقرأ «unverified» فيبقى تحذير إعادة الربط قائماً حتى بعد ربط صحيح.
+              : healthBinding.status === 'match' ? 'verified'
+                : 'unverified';
         return json(res, 200, {
           ok: true, service: 'gharabi-recovery-center', standalone: true,
           build: RECOVERY_CENTER_BUILD,
@@ -565,6 +568,9 @@ export function createRecoveryCenterServer(options = {}) {
             // صحة تفويض Drive للمراقبة الخارجية: لا تفترض النجاح ولا تنادي Google.
             // حالة فقط: التاريخ والبصمات في /api/drive/diagnostics (بيد المالك) — لا في نقطة عامة.
             authStatus: driveAuthStatus,
+            // حكم ربط العميل الخام (بدون بصمات): match/recorded يجعل الحالة «verified»،
+            // وunrecorded يعني تفويضاً سابقاً لتسجيل البصمة (يُثبته التطبيق الرئيسي بنسخة متحققة).
+            tokenBindingStatus: healthBinding.status,
             tokenBindingRecorded: readiness.drive.tokenBindingRecorded === true,
           },
           // قناة تنبيه المالك من المركز: صادقة (configured=false يعني لا تنبيه تلقائي).

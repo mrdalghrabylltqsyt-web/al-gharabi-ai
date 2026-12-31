@@ -9805,7 +9805,7 @@ function recordTelegramWatcherDeferral(reason: string): void {
  * فعلية أكثر من دورتين متتاليتين (نفس منطق `cycleStaleWarning`). يكشف التوقّف
  * الصامت الذي كان يبدو «ok» في /api/health. بلا أي بيانات عميل ولا سرّ.
  */
-function cycleHealthWarning() {
+function cycleHealthWarning(workAllowed = periodicWorkAllowed()) {
   const nowMs = Date.now();
   const rows: { name: string; cadenceMs: number; lastRunAt: string | null; deferred: boolean; deferredReason: string | null; active: boolean }[] = [
     // PR-A: Kill Switch يوقف الإرسال لا القراءة، فالدورة تبقى نشطة عند paused.
@@ -9820,10 +9820,15 @@ function cycleHealthWarning() {
     const w = cycleStaleWarning(r.lastRunAt, r.cadenceMs, nowMs);
     return w.stale ? { name: r.name, missedCycles: w.missedCycles, hoursSince: w.hoursSince, reason: w.reason, deferred: r.deferred, deferredReason: r.deferredReason } : null;
   }).filter(Boolean) as any[];
+  // نافذة النوم (23:00–08:00 بغداد) توقف الدورات الدورية عمداً (Issue #246): تأخّرها الآن **متوقّع**
+  // لا عطل — كان يُعلن «النظام غير سليم» كل ليلة. تُعلن الدورات المتأخرة `expectedDuringSleep` وتُستأنف صباحاً.
+  const sleeping = !workAllowed;
+  const unexpected = sleeping ? [] : staleCycles;
   return {
-    healthy: staleCycles.length === 0,
+    healthy: unexpected.length === 0,
+    sleeping,
     staleCycleCount: staleCycles.length,
-    staleCycles,
+    staleCycles: staleCycles.map((c: any) => ({ ...c, expectedDuringSleep: sleeping })),
     // إصلاح 2026-10-20: تأجيل المؤقّتات المساعدة (إعادة محاولة حصة YouTube + مصالحة
     // TikTok) — عمل ثقيل يُؤجَّل عند critical، ويُعلن هنا صراحةً بدل التخطّي الصامت.
     auxiliaryDeferrals: Object.entries(auxiliaryDeferrals).map(([name, d]) => ({
@@ -9832,9 +9837,11 @@ function cycleHealthWarning() {
       deferredReason: normalizeDeferralState(d).deferredReason,
       lastDeferredAt: normalizeDeferralState(d).lastDeferredAt,
     })).filter((r) => r.deferred),
-    note: staleCycles.length === 0
-      ? 'كل الدورات النشطة نُفِّذت خلال آخر دورتين — لا توقّف صامت.'
-      : 'توجد دورات نشطة تأخّرت أكثر من دورتين متتاليتين (انظر staleCycles) — لا يُعلن النظام سليماً.',
+    note: sleeping
+      ? 'نائم خارج نافذة العمل (08:00–23:00 بغداد): الدورات الدورية موقوفة عمداً وتُستأنف في الاستئناف الصباحي — تأخّرها الآن متوقّع وليس عطلاً.'
+      : unexpected.length === 0
+        ? 'كل الدورات النشطة نُفِّذت خلال آخر دورتين — لا توقّف صامت.'
+        : 'توجد دورات نشطة تأخّرت أكثر من دورتين متتاليتين (انظر staleCycles) — لا يُعلن النظام سليماً.',
   };
 }
 
@@ -18655,6 +18662,8 @@ let edgeRunning = false;
 let centerLast: CenterProbeResult | null = null;
 let centerRunning = false;
 let centerSkippedIdle = 0;
+// جولات متتالية انتهت بمهلة (نوم/إقلاع بارد) — تُصفَّر بأول رد، وتُصعّد انقطاعاً بعد تكرارها.
+let centerSleepingRounds = 0;
 let edgeSkippedIdle = 0;
 let storageSizeLast: (StorageSizeReport & { growthPerDay: number | null }) | null = null;
 let dbSamples: Array<{ t: number; v: number }> = [];
@@ -18804,12 +18813,67 @@ async function runCenterRound(opts: { manual?: boolean } = {}): Promise<CenterPr
         return Boolean(email || ownerTelegramConfigured());
       } catch { return false; }
     })();
-    const r = await probeCenterHealth({ url, ownerChannelReachable });
-    centerLast = r;
-    const line = centerProbeFailureLine(r);
+    // المفتاح نفسه يقرأه المركز من صفّ التحكّم: نسخة Drive متحققة حديثاً هنا تُثبت صلاحية التفويض
+    // في المركز ولو غابت بصمة العميل التاريخية (لا ادّعاء صلاحية بلا دليل، ولا إعادة ربط بلا سبب).
+    const driveProof = ownerDriveProofNow();
+    const r = await probeCenterHealth({ url, ownerChannelReachable, ownerDriveProven: driveProof.proven, ownerDriveProvenDetail: driveProof.detail });
+    // النوم/الإقلاع البارد ليس انقطاعاً: يُسجَّل «نائماً» ولا يُنشئ عطلاً، ويُصعَّد انقطاعاً فقط إن تكرّر جولاتٍ متتالية.
+    if (r.verdict === "sleeping") centerSleepingRounds += 1; else centerSleepingRounds = 0;
+    const effective: CenterProbeResult = (r.verdict === "sleeping" && centerSleepingRounds >= CENTER_PROBE_POLICY.escalateSleepingRounds)
+      ? { ...r, verdict: "down", state: "unreachable", detail: `${r.detail} — تكرّر عدم الرد ${centerSleepingRounds} جولات متتالية في نافذة العمل: يُعدّ انقطاعاً.` }
+      : r;
+    centerLast = effective;
+    const line = centerProbeFailureLine(effective);
     if (line) console.warn(line);
-    return r;
+    else if (effective.verdict === "ok") reconcileCenterDefects(effective);
+    return effective;
   } finally { centerRunning = false; }
+}
+
+/**
+ * إغلاق أعطال المركز المفتوحة عند عودته يعلن ok:true — دليل تحقّق حقيقي (فحص حي)، لا إغلاق صامت بالهدوء.
+ * يُصلح حالات كـ`center:unverified` التي كانت تبقى مفتوحة للأبد لأن خطة إصلاحها «بيد المالك» ولا تُغلق آلياً.
+ */
+function reconcileCenterDefects(r: CenterProbeResult): void {
+  try {
+    const open = openDefects(defectLedger).filter((g) => String(g.rule || "").startsWith("center:"));
+    for (const g of open) {
+      recordRepair(defectLedger, g.fp, {
+        outcome: "fixed",
+        summary: `تحقّقتُ حياً من عودة المركز: ${r.detail}`.slice(0, 300),
+        steps: [`✓ فحص حي: المركز يعلن ok:true (build=${r.build || "غير معلن"})`, `✓ تفويض Drive: ${r.driveAuthStatus || "غير معلن"}`, `✓ الحالة: ${r.state}`],
+        nowMs: Date.now(),
+        rootCause: g.repair?.rootCause || g.diagnosis || g.title,
+        action: "إعادة فحص صحة المركز من التطبيق الرئيسي (verify_center)",
+        verification: `المركز يعلن ok:true خلال ${(r.ms / 1000).toFixed(1)} ث (build=${r.build || "غير معلن"}، Drive=${r.driveAuthStatus || "غير معلن"})`,
+      });
+      console.log(`[center-probe] resolved fp=${g.fp} rule=${g.rule}`);
+    }
+  } catch { /* الإغلاق المتحقق لا يُسقط الدورة */ }
+}
+
+/**
+ * هل يطلب آخر سبب فشل/تخطٍّ إعادة ربط Drive؟ مصدر واحد تستخدمه كتلة `/api/health` ودليل المركز.
+ * (منع سياسة ثانية: كان النمط مكرَّراً في موضعين.)
+ */
+function driveBackupReauthRequired(): boolean {
+  const f = backupFreshness(drControl.driveAutoBackup, Date.now());
+  const reason = String((drControl as any).driveBackup?.reason || f.lastError || "");
+  return /drive_reauth_required|invalid_grant|REAUTHORIZATION_NEEDED|unauthorized|no_refresh_token|refresh_token_undecryptable/i.test(reason);
+}
+
+/**
+ * هل يملك التطبيق الرئيسي دليلاً حديثاً على صلاحية مفتاح Drive؟ (نسخة متحققة وليست قديمة، وبلا طلب إعادة ربط).
+ * المركز يقرأ المفتاح نفسه من صفّ التحكّم، فالدليل هنا يسري عليه بلا نداء Google من المركز.
+ */
+function ownerDriveProofNow(nowMs = Date.now()): { proven: boolean; detail: string | null } {
+  try {
+    const f = backupFreshness(drControl.driveAutoBackup, nowMs);
+    const verified = (drControl as any).driveBackup?.lastSuccessVerified === true;
+    const fresh = f.level === "ok" && (f.ageHours == null || f.ageHours <= CENTER_PROBE_POLICY.ownerProofMaxAgeHours);
+    const proven = fresh && verified && !driveBackupReauthRequired();
+    return { proven, detail: proven ? `آخر نسخة Drive متحققة قبل ${f.ageHours ?? "?"} ساعة (${f.lastSuccessAt})` : null };
+  } catch { return { proven: false, detail: null }; }
 }
 
 /** حجم الخزن الحقيقي (قراءة فقط) — يُؤجَّل عند ضغط الخطة الحرج كي لا يوقظ القاعدة بلا داعٍ. */
@@ -25512,7 +25576,6 @@ app.get("/api/health", (_req, res) => {
     // «ok» من الصحة كدليل سلامة نسخ، وتكشف التوقف مبكراً لأي مراقب.
     backup: (() => {
       const f = backupFreshness(drControl.driveAutoBackup, Date.now());
-      const reason = String(drControl.driveBackup?.reason || f.lastError || "");
       const auto = drControl.driveAutoBackup as any;
       return {
         configured: Boolean((drControl as any).driveRefreshToken || auto),
@@ -25520,7 +25583,7 @@ app.get("/api/health", (_req, res) => {
         lastSuccessAt: f.lastSuccessAt,
         ageHours: f.ageHours,
         lastError: f.lastError,
-        reauthRequired: /drive_reauth_required|invalid_grant|REAUTHORIZATION_NEEDED|unauthorized|no_refresh_token|refresh_token_undecryptable/i.test(reason),
+        reauthRequired: driveBackupReauthRequired(),
         lastSuccessVerified: drControl.driveBackup?.lastSuccessVerified === true,
         consecutiveFailures: Number(auto?.consecutiveFailures || 0),
         note: "نسخ Drive حالة مستقلة: /healthz يثبت حياة العملية فقط. الحكم الكامل في /api/dr/health.",

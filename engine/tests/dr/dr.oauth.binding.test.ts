@@ -203,6 +203,33 @@ async function main() {
     }
   }
 
+  // ---------- 4ب) بصمة مطابقة ⇒ المركز يعلن «verified» لا «unverified» ----------
+  {
+    const encrypted = encryptDriveSecret(REFRESH_TOKEN, ENV_A);
+    const bindingA = buildTokenBinding({ env: ENV_A, plainToken: REFRESH_TOKEN, at: '2026-12-01T00:00:00.000Z' });
+    const controlValue = {
+      driveRefreshToken: encrypted,
+      driveTokenClientFingerprint: bindingA.clientFingerprint,
+      driveTokenFingerprint: bindingA.tokenFingerprint,
+      driveAuthorizedAt: bindingA.authorizedAt,
+    };
+    const env: any = { ...ENV_A, RECOVERY_CENTER_OWNER_TOKEN: OWNER_TOKEN, DR_STATE_DATABASE_URL: '' };
+    const server = createRecoveryCenterServer({
+      env,
+      tokenOptions: { controlValue },
+      clientFactory: () => new DriveClient({ transport: makeFakeTransport(createFakeDriveState()), tokenProvider: () => 'tok' }),
+      alerter: { status: () => ({ channel: 'none', configured: false, reason: 'test' }), notify: async () => ({ delivered: false, channel: 'none', error: 'alert_channel_not_configured', deduped: false }) },
+    });
+    const { base, close } = await listen(server as any);
+    try {
+      const health = await (await fetch(`${base}/api/health`)).json();
+      // كان `match` يُقرأ «unverified» فيبقى تحذير إعادة الربط قائماً بعد ربط صحيح.
+      check('center: matched binding => verified (not unverified)', health.drive?.authStatus === 'verified', JSON.stringify(health.drive));
+      check('center: raw binding status exposed (match) without fingerprint', health.drive?.tokenBindingStatus === 'match', String(health.drive?.tokenBindingStatus));
+      check('center: verified health carries no secret', noSecret(JSON.stringify(health)));
+    } finally { await close(); }
+  }
+
   // ---------- 5) قناة التنبيه: لا ادّعاء بلا قناة، وتسليم واحد مع قناة ----------
   {
     check('alert: no channel => configured false', alertChannelStatus({}).configured === false && alertChannelStatus({}).channel === 'none');
