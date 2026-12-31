@@ -718,6 +718,7 @@ import {
   decideMissedPublish,
   defaultDailyCheckpoint,
   DAILY_PHASE_LABELS_AR,
+  lastQuietInterval,
   MIN_OFFLINE_FOR_RECOVERY_MS,
   morningReportLinesAr,
   normalizeDailyCheckpoint,
@@ -1791,17 +1792,30 @@ function dailyOfflineMinutes(nowMs: number): number | null {
 /** لقطة للعرض/الصحة (بلا سرّ): الحالة والنافذة وآخر تقرير حقيقي. */
 function dailyCyclePublicView() {
   const now = Date.now();
+  const quiet = lastQuietInterval(now, ACTIVE_WINDOW);
+  const plannedQuietMinutes = quiet ? Math.round((quiet.endMs - quiet.startMs) / 60000) : 0;
+  const unprocessedIntervalMinutes = (() => {
+    const q = dailyCycleState.lastQuiescedAt ? Date.parse(dailyCycleState.lastQuiescedAt) : NaN;
+    const r = dailyCycleState.recovery.startedAt ? Date.parse(dailyCycleState.recovery.startedAt) : NaN;
+    return Number.isFinite(q) && Number.isFinite(r) && r > q ? Math.round((r - q) / 60000) : null;
+  })();
   return {
     phase: dailyCycleState.phase,
     phaseLabelAr: DAILY_PHASE_LABELS_AR[dailyCycleState.phase],
     phaseChangedAt: dailyCycleState.phaseChangedAt,
     blocksPublishing: dailyCycleBlocksPublishing(),
     window: activeWindowSnapshot(now, ACTIVE_WINDOW),
-    lastActiveAt: dailyCycleState.lastActiveAt,
+    // النافذة الهادئة المخطّطة (من الجدول) — منفصلة عن فجوة آخر نقطة تفتيش.
+    quietWindow: quiet ? { startAt: new Date(quiet.startMs).toISOString(), endAt: new Date(quiet.endMs).toISOString(), ongoing: quiet.ongoing } : null,
+    plannedQuietMinutes,
+    lastActivityAt: dailyCycleState.lastActiveAt,
     lastQuiescedAt: dailyCycleState.lastQuiescedAt,
     lastWakeVerifiedAt: dailyCycleState.lastWakeVerifiedAt,
     lastReconciledAt: dailyCycleState.lastReconciledAt,
     offlineMinutes: dailyOfflineMinutes(now),
+    unprocessedIntervalMinutes,
+    recoveryStartedAt: dailyCycleState.recovery.startedAt,
+    recoveryCompletedAt: dailyCycleState.recovery.completedAt,
     pending: { ...dailyCycleState.pending },
     cursors: dailyCycleState.cursors,
     quota: dailyCycleState.quota,
@@ -2233,6 +2247,7 @@ async function runMorningRecovery(trigger: string): Promise<{ ok: boolean; repor
       quota,
       quotaMonthReset,
       ownerActions,
+      quiet: lastQuietInterval(nowMs, ACTIVE_WINDOW),
     });
 
     const reports = [...dailyCycleState.recovery.reports, report].slice(-RECOVERY_LIMITS.reportsKept);
@@ -17503,6 +17518,27 @@ app.get("/api/live/room", requireOwner, async (req, res) => {
         comments: inbound as any[],
         leads: commercialLeads as any[],
         publishRecords: (((workspace as any).publishRecords || []) as any[]),
+        // Phase 14: تفسير «0 تفاعل» بحالة مراقبة كل منصة من أدلة حقيقية (بلا اختراع).
+        monitoring: (() => {
+          const conn = (p: string) => { try { return effectivePlatformConnection(p); } catch { return null; } };
+          const mstats = (p: 'facebook' | 'instagram') => (metaPollingState.platformStats as any)[p] || {};
+          const metaControls: any = (metaPollingState as any).controls || {};
+          const ytControls: any = (watcherState as any).controls || {};
+          const tgControls: any = (telegramPollingState as any).controls || {};
+          const rows = [] as Array<{ platform: string; connected: boolean; providerVerified: boolean; watcherActive: boolean; lastReadAt: string | null; lastNewEventAt: string | null; lastErrorCode?: string | number | null }>;
+          for (const p of ['facebook', 'instagram'] as const) {
+            const c = conn(p); const s = mstats(p);
+            rows.push({ platform: p, connected: c?.status === 'connected', providerVerified: c?.providerVerified === true, watcherActive: metaControls.enabled !== false && metaControls.paused !== true, lastReadAt: s.lastOkAt || null, lastNewEventAt: s.lastIngestAt || null, lastErrorCode: s.lastErrorCode || null });
+          }
+          const yc = conn('youtube');
+          rows.push({ platform: 'youtube', connected: yc?.status === 'connected', providerVerified: yc?.providerVerified === true, watcherActive: ytControls.enabled !== false && ytControls.paused !== true, lastReadAt: (watcherState as any).lastPollAt || null, lastNewEventAt: ((watcherState as any).processed?.[0]?.at) || null, lastErrorCode: Number((watcherState as any).consecutiveErrors || 0) > 0 ? 'POLL_ERROR' : null });
+          const thc = conn('threads');
+          rows.push({ platform: 'threads', connected: thc?.status === 'connected', providerVerified: thc?.providerVerified === true, watcherActive: true, lastReadAt: threadsReadStatus.ok === false ? null : (threadsReadStatus.lastAttemptAt || null), lastNewEventAt: threadsReadStatus.lastIngestAt || null, lastErrorCode: threadsReadStatus.ok === false ? (threadsReadStatus.code || 'READ_FAILED') : null });
+          const tgc = conn('telegram');
+          rows.push({ platform: 'telegram', connected: tgc?.status === 'connected', providerVerified: tgc?.providerVerified === true, watcherActive: tgControls.enabled !== false && tgControls.paused !== true, lastReadAt: (telegramPollingState as any).lastPollAt || null, lastNewEventAt: ((telegramPollingState as any).processed?.[0]?.at) || null, lastErrorCode: Number((telegramPollingState as any).consecutiveErrors || 0) > 0 ? 'POLL_ERROR' : null });
+          return rows;
+        })(),
+        sleeping: dailyCycleState.phase === 'SLEEPING',
       }),
     }),
     // دورات 24/7 من مصدرها: الإيقاع الفعلي (مع مضاعف ضغط الخطة)، العدد، التأجيل، التأخّر.

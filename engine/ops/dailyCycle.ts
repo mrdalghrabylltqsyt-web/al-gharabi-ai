@@ -205,7 +205,17 @@ export interface MorningReport {
   generatedAt: string;
   shutdownAt: string | null;
   startupAt: string | null;
+  /** الفجوة بين آخر نقطة تفتيش واستيقاظ العملية (ليست كامل النافذة الهادئة). */
   offlineMinutes: number | null;
+  /** مدة النافذة الهادئة المخططة من الجدول (مثلاً 540 = 9 ساعات). */
+  plannedQuietMinutes?: number;
+  quietWindowStartAt?: string | null;
+  quietWindowEndAt?: string | null;
+  /** الفترة بين آخر نقطة تفتيش وبدء الاستئناف (بلا معالجة). */
+  unprocessedIntervalMinutes?: number | null;
+  recoveryStartedAt?: string | null;
+  recoveryCompletedAt?: string | null;
+  lastActivityAt?: string | null;
   platforms: Array<{
     platform: string;
     connected: boolean;
@@ -522,6 +532,8 @@ export interface MorningReportInput {
   quotaMonthReset: boolean;
   /** إجراءات المالك المطلوبة من أنظمة قائمة (تصعيدات/إعادة ربط…). */
   ownerActions: string[];
+  /** النافذة الهادئة المخطّطة (تُحسب من الجدول في الخادم) — لفصلها عن فجوة آخر نقطة تفتيش. */
+  quiet?: QuietInterval | null;
 }
 
 export function buildMorningReport(input: MorningReportInput): MorningReport {
@@ -529,6 +541,14 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
   const startupMs = input.checkpoint.lastWakeVerifiedAt ? Date.parse(input.checkpoint.lastWakeVerifiedAt) : NaN;
   const offlineMinutes = Number.isFinite(shutdownMs) && Number.isFinite(startupMs) && startupMs > shutdownMs
     ? Math.round((startupMs - shutdownMs) / MIN_MS)
+    : null;
+  // النافذة الهادئة المخطّطة من الجدول — منفصلة تماماً عن فجوة «آخر نقطة تفتيش → الاستيقاظ»
+  // (قد يكون آخر checkpoint متأخراً عن بداية النافذة بسبب نشر/إعادة تشغيل أثناء النوم).
+  const quiet = input.quiet ?? lastQuietInterval(input.nowMs, DEFAULT_ACTIVE_WINDOW);
+  const plannedQuietMinutes = quiet ? Math.round((quiet.endMs - quiet.startMs) / MIN_MS) : 0;
+  const recoveryStartMs = input.checkpoint.recovery.startedAt ? Date.parse(input.checkpoint.recovery.startedAt) : NaN;
+  const unprocessedIntervalMinutes = Number.isFinite(shutdownMs) && Number.isFinite(recoveryStartMs) && recoveryStartMs > shutdownMs
+    ? Math.round((recoveryStartMs - shutdownMs) / MIN_MS)
     : null;
   const decisions = input.publishDecisions.slice(0, RECOVERY_LIMITS.maxPublishReconciliations);
   const missed = decisions.filter((d) => d.action !== 'not_due' && d.action !== 'already_published').length;
@@ -547,6 +567,13 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
     shutdownAt: input.checkpoint.lastQuiescedAt,
     startupAt: input.checkpoint.lastWakeVerifiedAt,
     offlineMinutes,
+    plannedQuietMinutes,
+    quietWindowStartAt: quiet ? new Date(quiet.startMs).toISOString() : null,
+    quietWindowEndAt: quiet ? new Date(quiet.endMs).toISOString() : null,
+    unprocessedIntervalMinutes,
+    recoveryStartedAt: input.checkpoint.recovery.startedAt ?? null,
+    recoveryCompletedAt: input.checkpoint.recovery.completedAt ?? null,
+    lastActivityAt: input.checkpoint.lastActiveAt ?? null,
     platforms: input.platforms,
     recovered: input.recovered,
     pending: input.pending,
@@ -566,10 +593,25 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
 /** سطور التقرير العربية (لعرض المالك/Telegram) — من أرقام التقرير نفسها. */
 export function morningReportLinesAr(report: MorningReport): string[] {
   const lines: string[] = [];
+  const stamp = (v: string | null | undefined) => (v ? v.replace('T', ' ').slice(0, 16) + ' UTC' : 'غير مسجّل');
   lines.push('تقرير استئناف الغرابي AI الصباحي');
-  lines.push(`آخر توقف: ${report.shutdownAt ? report.shutdownAt.replace('T', ' ').slice(0, 16) + ' UTC' : 'غير مسجّل'}`);
-  lines.push(`البدء الفعلي: ${report.startupAt ? report.startupAt.replace('T', ' ').slice(0, 16) + ' UTC' : 'غير متحقق'}`);
-  lines.push(`مدة الانقطاع: ${report.offlineMinutes == null ? 'غير معروفة' : `${report.offlineMinutes} دقيقة`}`);
+  lines.push(`آخر نقطة تفتيش: ${stamp(report.shutdownAt)}`);
+  lines.push(`البدء الفعلي: ${report.startupAt ? stamp(report.startupAt) : 'غير متحقق'}`);
+  const pq = Number(report.plannedQuietMinutes);
+  if (Number.isFinite(pq) && pq > 0) {
+    const qs = report.quietWindowStartAt ? stamp(report.quietWindowStartAt) : null;
+    const qe = report.quietWindowEndAt ? stamp(report.quietWindowEndAt) : null;
+    lines.push(`النافذة الهادئة المخطّطة: ${pq} دقيقة${qs && qe ? ` (${qs} → ${qe})` : ''}`);
+  }
+  // الصدق: هذه فجوة آخر نقطة تفتيش → الاستيقاظ، وقد تكون أقصر من النافذة المخطّطة
+  // إن حدث نشر/إعادة تشغيل أثناء النوم. لا تُقدَّم على أنها كامل الانقطاع المخطّط.
+  lines.push(`آخر نقطة تفتيش ← الاستيقاظ: ${report.offlineMinutes == null ? 'غير معروفة' : `${report.offlineMinutes} دقيقة`} (ليست كامل النافذة الهادئة)`);
+  if (report.recoveryStartedAt || report.recoveryCompletedAt) {
+    lines.push(`بدأ الاستئناف: ${stamp(report.recoveryStartedAt)} · اكتمل: ${stamp(report.recoveryCompletedAt)}`);
+  }
+  if (report.unprocessedIntervalMinutes != null) {
+    lines.push(`الفترة غير المعالجة (آخر نقطة تفتيش → بدء الاستئناف): ${report.unprocessedIntervalMinutes} دقيقة`);
+  }
   const connected = report.platforms.filter((p) => p.connected && p.providerVerified).length;
   lines.push(`المنصات: ${connected}/${report.platforms.length} متصلة وموثقة`);
   lines.push(`استُعيد: ${report.recovered.messages} رسالة، ${report.recovered.comments} تعليق، ${report.recovered.seriousBuyers} زبون جاد`);

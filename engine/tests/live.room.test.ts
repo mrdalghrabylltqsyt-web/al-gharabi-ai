@@ -9,7 +9,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { classifyLogLine, auditToLiveEvent, LiveEventBuffer, buildLiveModules, LIVE_MODULE_KEYS, buildLiveInsights, buildLiveCycles, describeMetricsIssue } from '../ops/liveRoom';
+import { classifyLogLine, auditToLiveEvent, LiveEventBuffer, buildLiveModules, LIVE_MODULE_KEYS, buildLiveInsights, buildLiveCycles, describeMetricsIssue, deriveMonitoringState, MONITORING_STALE_READ_MS } from '../ops/liveRoom';
 
 const ROOT = process.cwd();
 const read = (p: string) => readFileSync(join(ROOT, p), 'utf8');
@@ -225,6 +225,35 @@ check('لا تشغيل بلا نقرة (سياسة المتصفح) والاخت�
   check('★ تخطيط الشاشة الحية: ملاءمة كاملة للشاشات الواسعة فقط + أعمدة قابلة للتمرير', ui.includes('wallBox.w >= 1500 && wallBox.h >= 820') && ui.includes('const dense = wall && fitMode') && ui.includes('overflow-y:auto;overflow-x:hidden') && ui.includes('scrollbar-gutter:stable'));
   check('★ أكبر مقياس يملأ الشاشة بدل فراغ كبير (مسح تنازلي لا بحث ثنائي)', ui.includes('for (let s = hi; s >= 0.6; s -= 0.03)') && !ui.includes('for (let i = 0; i < 10; i++) { const m = (lo + hi) / 2'));
   check('★ صفوف التبويبات تلتف فلا تنضغط الحروف عمودياً', ui.includes("gap: 6, margin: '6px 0', flexWrap: 'wrap'") && ui.includes('white-space:nowrap'));
+}
+
+// 13) حقيقة المراقبة (Phase 14): تمييز «صفر حقيقي» عن «قراءة متوقفة/صلاحية/تعطّل».
+{
+  const now = Date.parse('2026-12-31T10:00:00Z');
+  const base = { platform: 'facebook', connected: true, providerVerified: true, watcherActive: true, lastReadAt: '2026-12-31T09:58:00Z', lastNewEventAt: '2026-12-22T05:10:00Z', lastErrorCode: null as any };
+  check('★ منقطع ⇒ disconnected (لا صفر مضلّل)', deriveMonitoringState({ ...base, connected: false }, now).state === 'disconnected');
+  check('★ غير موثّق ⇒ disconnected', deriveMonitoringState({ ...base, providerVerified: false }, now).state === 'disconnected');
+  check('★ مراقب معطّل ⇒ watcher_disabled', deriveMonitoringState({ ...base, watcherActive: false }, now).state === 'watcher_disabled');
+  check('★ صلاحية مرفوضة (190) ⇒ read_permission_missing', deriveMonitoringState({ ...base, lastErrorCode: 190 }, now).state === 'read_permission_missing');
+  check('★ رمز فشل غير صلاحي ⇒ stale_read (لا ندّعي قراءة سليمة)', deriveMonitoringState({ ...base, lastErrorCode: 'POLL_ERROR' }, now).state === 'stale_read');
+  check('★ لا قراءة ناجحة ⇒ no_data', deriveMonitoringState({ ...base, lastReadAt: null }, now).state === 'no_data');
+  check('★ قراءة قديمة (ساعتان) ⇒ stale_read', deriveMonitoringState({ ...base, lastReadAt: '2026-12-31T08:00:00Z' }, now).state === 'stale_read');
+  check('★ قراءة حديثة بلا حدث جديد ⇒ healthy (صفر حقيقي)', deriveMonitoringState(base, now).state === 'healthy' && deriveMonitoringState(base, now).reasonAr.includes('آخر حدث جديد'));
+  check('★ نائم + قراءة قديمة ⇒ healthy لا stale (النوم ليس عطلاً)', deriveMonitoringState({ ...base, lastReadAt: '2026-12-31T08:00:00Z' }, now, { sleeping: true }).state === 'healthy');
+  check('★ عتبة قدم القراءة 30 دقيقة', MONITORING_STALE_READ_MS === 1800000);
+  const ins = buildLiveInsights({
+    nowMs: now, comments: [], leads: [], publishRecords: [],
+    monitoring: [
+      { ...base },
+      { ...base, platform: 'instagram', lastReadAt: '2026-12-31T08:00:00Z' },
+      { ...base, platform: 'youtube', connected: false },
+      { ...base, platform: 'threads', watcherActive: false },
+      { ...base, platform: 'telegram', lastErrorCode: 190 },
+    ],
+  });
+  check('★ الرؤى تحمل صفّ مراقبة لكل منصة', ins.monitoring.length === 5 && ins.monitoring[0].state === 'healthy' && ins.monitoring[2].state === 'disconnected' && ins.monitoring[4].state === 'read_permission_missing');
+  check('★ الواجهة تعرض سبب المراقبة عند صفر تفاعل', ui.includes('حالة المراقبة لكل منصة') && ui.includes('ins.monitoring'));
+  check('★ الخادم يمرّر المراقبة والنوم إلى الرؤى', server.includes('monitoring: (() => {') && server.includes("sleeping: dailyCycleState.phase === 'SLEEPING'"));
 }
 
 console.log('\n' + '='.repeat(60));

@@ -1171,6 +1171,19 @@ export const LiveBrainRoom: React.FC<{ variant?: 'page' | 'wall'; onClose?: () =
                         : 'لم يصل أي تفاعل حقيقي بعد.'}
                       {' '}يظهر كل تعليق أو رسالة هنا لحظة وصوله.
                     </div>
+                    {(ins.monitoring || []).length ? (
+                      <div style={{ marginTop: 8, borderTop: '1px dashed #27325F', paddingTop: 6 }}>
+                        <div style={{ fontWeight: 700, color: '#C9D3EA', marginBottom: 2 }}>حالة المراقبة لكل منصة — لماذا لا توجد تفاعلات؟</div>
+                        {(ins.monitoring || []).map((m: any) => {
+                          const col = m.state === 'healthy' ? '#6EE7B7' : (m.state === 'disconnected' || m.state === 'watcher_disabled' || m.state === 'read_permission_missing') ? '#FCA5A5' : '#FBBF24';
+                          return (
+                            <div key={m.platform} style={{ fontSize: 11.5, color: col, lineHeight: 1.7 }}>
+                              ● {m.reasonAr}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
                   </div>
                 ) : <>
                 <div style={{ display: 'flex', alignItems: 'flex-end', gap: 3, height: 120 }}>

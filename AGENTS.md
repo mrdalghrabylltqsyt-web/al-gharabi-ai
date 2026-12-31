@@ -47,7 +47,23 @@
 تُعلن كفجوات غير قابلة للاستعادة ولا تُخترع أحداث. ساعات Render **تقدير** من زمن العملية (لا API مجاني).
 **عند إضافة منصة/قناة استقبال: أضف ملاحظة احتفاظها في `dailyProviderRetentionNote` ودورتها في
 `runMorningCatchUp`. وعند إضافة مؤقّت: احترم `activeWindow` وإلا أيقظ الخدمة ليلاً وأهدر الحصة.**
-الاختبار: `test:daily-cycle` (88 فحصاً) + 9 فحوص `daily-cycle-*` في final-audit.
+الاختبار: `test:daily-cycle` (94 فحصاً) + 9 فحوص `daily-cycle-*` في final-audit.
+
+**صدق قياس الاستئناف + تفسير «0 تفاعل» (2026-12-31):** عطلان مثبتان من الإنتاج، أُصلحا بلا بناء نظام جديد.
+(أ) **`offlineMinutes` كان يُعرض كأنه كامل الانقطاع:** التقرير الصباحي واللوحة كانا يطبعان «مدة الانقطاع: 247 دقيقة»
+بينما النافذة الهادئة المخطّطة 540 دقيقة (20:00→05:00 UTC)، لأن نشراً أثناء النوم أعاد كتابة `lastQuiescedAt` عند
+00:52 فصار الفرق بينه وبين الاستيقاظ 247 لا 540. الآن `buildMorningReport` يفصل صراحةً: `plannedQuietMinutes`
+(من `lastQuietInterval` عبر `quiet` في المدخل)، `quietWindowStartAt/EndAt`، `offlineMinutes` (آخر نقطة تفتيش ←
+الاستيقاظ، موسوم «ليست كامل النافذة الهادئة»)، `unprocessedIntervalMinutes` (نقطة التفتيش ← بدء الاستئناف)،
+`recoveryStartedAt/CompletedAt`، و`lastActivityAt`؛ وتُعرض في `dailyCyclePublicView` و`DailyCyclePanel` بنفس الفصل.
+**القاعدة: لا تُقدَّم فجوة «آخر نقطة تفتيش ← الاستيقاظ» على أنها الانقطاع المخطّط؛ المخطّط من الجدول والفجوة من السجل.**
+(ب) **«0 تفاعل» كان بلا سبب:** لوحة «تفاعلات 24 ساعة» تعرض صفراً بلا تمييز «صفر حقيقي» عن «قراءة متوقفة/صلاحية
+ناقصة/مراقب معطّل/منقطع». الآن `engine/ops/liveRoom.ts` يحمل `deriveMonitoringState` (منطق صافٍ واحد) و`buildMonitoring`،
+ويُغذّى من الحالة الحقيقية (`metaPollingState.platformStats[*].lastOkAt/lastIngestAt/lastErrorCode`، `watcherState`،
+`threadsReadStatus`، `telegramPollingState`، `effectivePlatformConnection`) في `buildLiveInsights({ monitoring, sleeping })`،
+وتعرضه `LiveBrainRoom` تحت الصفر بسبب لكل منصة. حالات: `healthy|stale_read|no_data|read_permission_missing|
+watcher_disabled|disconnected`؛ رمز فشل غير صلاحي ⇒ `stale_read` (لا ادعاء قراءة سليمة)، والنوم ليس عطلاً
+(`sleeping` يمنع تصنيف القراءة القديمة فشلاً). الاختبار: `test:daily-cycle` (+6) و`test:live-room` (145).
 
 **صدق المشرف: النوم ليس انقطاعاً + دليل Drive من التطبيق الرئيسي (2026-12-31):** عطلان في غرفة المالك
 («مركز الاستعادة لا يجيب» تحذير/حرج، و«تفويض Drive غير مُثبت» 130 تكراراً) كانا إنذارين كاذبين جزئياً:
