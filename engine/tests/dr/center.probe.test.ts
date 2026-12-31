@@ -168,6 +168,45 @@ async function main(): Promise<void> {
   check('عنوان مغلق ⇒ down بلا رمي', unreachable.verdict === 'down', unreachable.verdict);
   await new Promise<void>((r) => server.close(() => r()));
 
+  group('7ب) النوم/الإقلاع البارد لا يُعلن انقطاعاً — والدليل من التطبيق الرئيسي يُثبت التفويض');
+  const sleeping = judgeCenterProbe({ url: URL_OK, http: { status: 0, ms: 30000, error: 'timeout' }, nowMs: NOW, allTimedOut: true, attempts: 2 });
+  check('كل المحاولات مهلة ⇒ sleeping لا down', sleeping.verdict === 'sleeping' && sleeping.state === 'sleeping', `${sleeping.verdict}/${sleeping.state}`);
+  check('النوم لا يُنشئ سطر عطل (لا إنذار كاذب)', centerProbeFailureLine(sleeping) === null);
+  check('خطة النوم تحذير بيد المهندس لا حرج', (() => { const p = centerVerdictPlan('sleeping'); return p.severity === 'warning' && p.owner === 'engineer'; })());
+  const refused = judgeCenterProbe({ url: URL_OK, http: { status: 0, ms: 500, error: 'ECONNREFUSED' }, nowMs: NOW, allTimedOut: false, attempts: 2 });
+  check('رفض اتصال (لا مهلة) ⇒ down', refused.verdict === 'down' && refused.state === 'unreachable', `${refused.verdict}/${refused.state}`);
+
+  // حقيقي: خادم يتباطأ عن أول طلب (مهلة) ثم يستجيب ⇒ سليم/في إقلاع بارد، لا انقطاع.
+  let slowHits = 0;
+  const slow = http.createServer((req, res) => {
+    slowHits += 1;
+    if (slowHits === 1) { setTimeout(() => { try { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(healthyPayload())); } catch { /* */ } }, 1500); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(healthyPayload()));
+  });
+  await new Promise<void>((r) => slow.listen(0, '127.0.0.1', () => r()));
+  const slowBase = `http://127.0.0.1:${(slow.address() as any).port}`;
+  const woke = await probeCenterHealth({ url: slowBase, timeoutMs: 300, retryDelayMs: 10 });
+  check('إقلاع بارد: أول محاولة مهلة ثم نجاح ⇒ ok (لا down)', woke.verdict === 'ok' && woke.attempts === 2, `${woke.verdict}/${woke.attempts}`);
+  check('حالة الإقلاع البارد waking لا healthy', woke.state === 'waking', woke.state);
+  await new Promise<void>((r) => slow.close(() => r()));
+
+  // حقيقي: خادم يتجاهل كل طلب ⇒ كل المحاولات مهلة ⇒ sleeping (لا down).
+  const hang = http.createServer(() => { /* لا رد */ });
+  await new Promise<void>((r) => hang.listen(0, '127.0.0.1', () => r()));
+  const hangBase = `http://127.0.0.1:${(hang.address() as any).port}`;
+  const slept = await probeCenterHealth({ url: hangBase, timeoutMs: 200, retryDelayMs: 10 });
+  check('خادم لا يرد أبداً ⇒ sleeping لا down', slept.verdict === 'sleeping' && slept.attempts === 2, `${slept.verdict}/${slept.attempts}`);
+  await new Promise<void>((r) => hang.close(() => r()));
+
+  // الدليل من التطبيق الرئيسي: تفويض المركز غير مُبصم لكن نسخته متحققة حديثاً ⇒ ok (لا إعادة ربط بلا سبب).
+  const proven = judgeCenterProbe({ url: URL_OK, http: httpRes({ payload: healthyPayload({ drive: { configured: true, authStatus: 'unverified', tokenBindingRecorded: false } }) }), nowMs: NOW, ownerDriveProven: true, ownerDriveProvenDetail: 'آخر نسخة متحققة قبل 2 ساعة' });
+  check('unverified + نسخة رئيسية متحققة ⇒ ok (المفتاح مُثبت عملياً)', proven.verdict === 'ok' && proven.state === 'healthy', `${proven.verdict}/${proven.state}`);
+  check('التفصيل يعلن أن البصمة غائبة لكن المفتاح سليم', /غير مُبصم/.test(proven.detail) && /نسخة Drive متحققة/.test(proven.detail), proven.detail);
+  check('بلا دليل ⇒ يبقى unverified (لا ادّعاء)', judgeCenterProbe({ url: URL_OK, http: httpRes({ payload: healthyPayload({ drive: { configured: true, authStatus: 'unverified', tokenBindingRecorded: false } }) }), nowMs: NOW, ownerDriveProven: false }).verdict === 'unverified');
+  const centerVerified = judge(httpRes({ payload: healthyPayload({ drive: { configured: true, authStatus: 'verified', tokenBindingRecorded: true } }) }));
+  check('المركز يعلن verified (بصمة مطابقة) ⇒ ok', centerVerified.verdict === 'ok', centerVerified.verdict);
+
   group('8) التوصيل في الخادم: دورية + مشغّل + عرض للمالك (بلا تكرار وظائف)');
   const srv = fs.readFileSync(path.join(REPO_ROOT, 'server.ts'), 'utf8');
   check('دورية الفحص مربوطة بمؤقّت الحارس', /every\(\(\) => runCenterRound\(\), CENTER_PROBE_POLICY\.intervalMs\)/.test(srv));
@@ -177,8 +216,11 @@ async function main(): Promise<void> {
   check('غرفة الحارس تعرض حكم المركز', /center: centerLast \?/.test(srv) && /centerConfigured: centerProbeUrl/.test(srv));
   check('لا يوقظ المركز بلا زوار', /centerSkippedIdle \+= 1/.test(srv) && /CENTER_PROBE_POLICY\.selfWakeGuardMs/.test(srv));
   check('لا نداء شبكة خارج الإنتاج بلا DR_CENTER_URL صريح', /NODE_ENV !== "production"\) return centerLast/.test(srv));
-  check('سطر العطل يُكتب في السجل ليقرأه سجل الأعطال', /centerProbeFailureLine\(r\)/.test(srv) && /console\.warn\(line\)/.test(srv));
-  check('الفحص يمرّر وجود قناة المالك (لا تجميد لعطل قناة كاذب)', /ownerChannelReachable/.test(srv) && /probeCenterHealth\(\{ url, ownerChannelReachable \}\)/.test(srv));
+  check('سطر العطل يُكتب في السجل ليقرأه سجل الأعطال', /centerProbeFailureLine\(effective\)/.test(srv) && /console\.warn\(line\)/.test(srv));
+  check('الفحص يمرّر وجود قناة المالك (لا تجميد لعطل قناة كاذب)', /ownerChannelReachable/.test(srv) && /probeCenterHealth\(\{ url, ownerChannelReachable/.test(srv));
+  check('الدليل من التطبيق الرئيسي موصول (لا إعادة ربط بلا سبب)', /ownerDriveProofNow/.test(srv) && /ownerDriveProven: driveProof\.proven/.test(srv));
+  check('النوم لا يُنشئ عطلاً ويُصعَّد بعد تكراره', /centerSleepingRounds/.test(srv) && /escalateSleepingRounds/.test(srv));
+  check('إغلاق أعطال المركز عند عودته بدليل حي (لا صمت)', /reconcileCenterDefects/.test(srv) && /recordRepair\(defectLedger/.test(srv));
 
   group('9) لا سرّ في أي حكم أو سطر');
   const all = JSON.stringify([ok, down, changed, noToken, notConfigured, noAlert, unverified, cf, dead]);

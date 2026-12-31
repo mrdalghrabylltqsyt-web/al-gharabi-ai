@@ -21,6 +21,13 @@ export const CENTER_PROBE_POLICY = Object.freeze({
   /** لا فحص بلا زوار حقيقيين خلال هذه المدة: طلب المشرف لنفسه يبقي المركز مستيقظاً. */
   selfWakeGuardMs: 10 * 60 * 1000,
   expectedService: 'gharabi-recovery-center',
+  /**
+   * عدد الجولات المتتالية التي ينتهي فيها الفحص بمهلة (نوم/إقلاع بارد) قبل تصعيده انقطاعاً.
+   * نوم خدمة Render المجانية ليس عطلاً دائماً؛ لكن تكرار عدم الرد ساعات متتالية في نافذة العمل عطل حقيقي.
+   */
+  escalateSleepingRounds: 3,
+  /** عمر أقصى (ساعات) لاعتماد نسخة Drive متحققة من التطبيق الرئيسي كدليل على صلاحية المفتاح نفسه. */
+  ownerProofMaxAgeHours: 26,
 });
 
 /** عنوان المركز: متغيّر بيئة إن ضُبط، وإلا النشر المعروف. `DR_CENTER_PROBE=off` يوقف الرصد. */
@@ -42,6 +49,7 @@ export function centerHost(url: string): string {
 export type CenterVerdict =
   | 'ok'
   | 'down'
+  | 'sleeping'
   | 'challenge_blocked'
   | 'wrong_service'
   | 'unhealthy'
@@ -50,6 +58,19 @@ export type CenterVerdict =
   | 'drive_not_configured'
   | 'alert_channel_missing'
   | 'unverified';
+
+/**
+ * حالة مستقلة عن «الحكم» تخدم العرض والمالك: نائم/في إقلاع بارد ليس انقطاعاً دائماً.
+ * (ACTIVE/UNREACHABLE/AUTH_REQUIRED/CONFIGURATION_ERROR كما يطلب المالك.)
+ */
+export type CenterState =
+  | 'healthy'
+  | 'waking'
+  | 'sleeping'
+  | 'degraded'
+  | 'unreachable'
+  | 'auth_required'
+  | 'configuration_error';
 
 export interface CenterHttpResult {
   status: number;
@@ -68,6 +89,9 @@ export interface CenterProbeResult {
   ms: number;
   reachable: boolean;
   verdict: CenterVerdict;
+  state: CenterState;
+  /** عدد محاولات النداء في هذه الجولة (1 أو 2). */
+  attempts: number;
   service: string | null;
   build: string | null;
   driveAuthStatus: string | null;
@@ -93,22 +117,50 @@ const ORIGIN_HEADERS = ['x-render-origin-server', 'rndr-id', 'x-render-request-i
  * فحينها غياب قناة المركز المستقلة ليس فجوة تغطية: المهندس في التطبيق الرئيسي يفحص
  * المركز ويُنبّه بنفسه. لا نُعلن «بلا قناة» عطلاً إلا إن غابت القناتان فعلاً.
  */
-export function judgeCenterProbe(input: { url: string; http: CenterHttpResult; nowMs: number; ownerChannelReachable?: boolean }): CenterProbeResult {
+export function judgeCenterProbe(input: {
+  url: string;
+  http: CenterHttpResult;
+  nowMs: number;
+  ownerChannelReachable?: boolean;
+  /** نسخة Drive متحققة حديثاً في التطبيق الرئيسي بنفس المفتاح: تُثبت صلاحية التفويض بلا نداء Google من المركز. */
+  ownerDriveProven?: boolean;
+  ownerDriveProvenDetail?: string | null;
+  /** كل محاولات هذه الجولة انتهت بمهلة (نوم/إقلاع بارد) لا برفض اتصال — تُقرأ «نائم» لا «منقطع». */
+  allTimedOut?: boolean;
+  attempts?: number;
+}): CenterProbeResult {
   const { url, http, nowMs } = input;
   const host = centerHost(url);
   const headers = Object.fromEntries(Object.entries(http.headers || {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
   const payload = http.payload && typeof http.payload === 'object' ? http.payload : null;
   const reachable = http.status > 0;
+  const attempts = Math.max(1, Number(input.attempts) || 1);
   const base = {
-    at: new Date(nowMs).toISOString(), url, host, status: http.status, ms: http.ms, reachable,
+    at: new Date(nowMs).toISOString(), url, host, status: http.status, ms: http.ms, reachable, attempts,
     service: payload?.service ? String(payload.service) : null,
     build: payload?.build ? String(payload.build) : null,
     driveAuthStatus: payload?.drive?.authStatus ? String(payload.drive.authStatus) : null,
     alertChannelConfigured: typeof payload?.ownerAlert?.configured === 'boolean' ? payload.ownerAlert.configured : null,
   };
-  const done = (verdict: CenterVerdict, detail: string, action: string): CenterProbeResult => ({ ...base, verdict, detail, action });
+  const stateFor = (verdict: CenterVerdict): CenterState => {
+    switch (verdict) {
+      case 'ok': return attempts > 1 ? 'waking' : 'healthy';
+      case 'down': return 'unreachable';
+      case 'sleeping': return 'sleeping';
+      case 'unhealthy': return 'degraded';
+      case 'challenge_blocked': return 'degraded';
+      case 'drive_auth_missing': return 'auth_required';
+      case 'unverified': return 'auth_required';
+      default: return 'configuration_error';
+    }
+  };
+  const done = (verdict: CenterVerdict, detail: string, action: string): CenterProbeResult => ({ ...base, verdict, state: stateFor(verdict), detail, action });
 
   if (!reachable) {
+    // نوم Render المجاني: كل محاولات الجولة انتهت بمهلة (لا برفض اتصال/DNS) ⇒ نائم لا منقطع.
+    if (input.allTimedOut) {
+      return done('sleeping', `المركز لم يستجب ضمن المهلة (${attempts} محاولة) — يبدو نائماً أو في إقلاع بارد، لا عطلاً دائماً.`, 'لا إجراء: خدمة Render المجانية تنام بعد خمول وتستيقظ عند الطلب التالي. إن تكرّر في نافذة العمل جولاتٍ متتالية يُصعَّد انقطاعاً.');
+    }
     return done('down', `المركز غير قابل للوصول: ${String(http.error || 'لا رد').slice(0, 90)}`, 'تحقق من خدمة المركز في Render (توقّف/نشر فاشل/حدّ الساعات) ثم أعد النشر.');
   }
   const originReached = ORIGIN_HEADERS.some((h) => Boolean(headers[h]));
@@ -144,7 +196,14 @@ export function judgeCenterProbe(input: { url: string; http: CenterHttpResult; n
     return done('alert_channel_missing', 'قناة تنبيه المالك غير مضبوطة في المركز — عطله يبقى صامتاً حتى يفتحه أحد', 'أضف TELEGRAM_BOT_TOKEN وOWNER_TELEGRAM_CHAT_ID إلى بيئة خدمة المركز.');
   }
   if (base.driveAuthStatus === 'unverified') {
-    return done('unverified', 'لا دليل على صلاحية تفويض Drive في المركز (التفويض سابق لتسجيل البصمة)', 'أعد الربط مرة واحدة من التطبيق الرئيسي لتُسجَّل بصمة العميل، فيصير الحكم قاطعاً (match أو client_changed).');
+    // التفويض سابق لتسجيل البصمة (لا بصمة عميل محفوظة) فلا يستطيع المركز وحده الجزم. لكن إن كانت
+    // نسخة Drive في التطبيق الرئيسي **متحققة وحديثة بنفس المفتاح** (يقرأه المركز من نفس صفّ التحكّم)،
+    // فالمفتاح مُثبت عملياً: هذه ليست فجوة تفويض تستوجب إعادة ربط، بل غياب بصمة تاريخية فقط.
+    if (input.ownerDriveProven === true) {
+      const proof = input.ownerDriveProvenDetail ? ` — ${input.ownerDriveProvenDetail}` : '';
+      return done('ok', `المركز يعلن تفويض Drive غير مُبصم (تفويض سابق لتسجيل البصمة)، لكن التطبيق الرئيسي أنتج نسخة Drive متحققة حديثاً بالمفتاح نفسه${proof}: التفويض سليم عملياً ولا يلزم إجراء.`, 'none');
+    }
+    return done('unverified', 'لا دليل على صلاحية تفويض Drive في المركز (التفويض سابق لتسجيل البصمة) ولا نسخة متحققة حديثاً في التطبيق الرئيسي تُثبته', 'أعد الربط مرة واحدة من التطبيق الرئيسي لتُسجَّل بصمة العميل، فيصير الحكم قاطعاً (match أو client_changed) وتُثبت صلاحية المفتاح بنسخة متحققة.');
   }
   // قناة المركز المستقلة غير مضبوطة لكن التطبيق الرئيسي يُنبّه المالك فعلاً (بريد/تيليغرام):
   // ليست فجوة تغطية — تُذكر صراحةً في التفصيل ولا تُعلن عطلاً (كانت تُبقي صحة المشروع معلّقة للأبد).
@@ -158,6 +217,7 @@ export function judgeCenterProbe(input: { url: string; http: CenterHttpResult; n
 export function centerVerdictPlan(verdict: CenterVerdict): { kind: 'config' | 'provider'; severity: 'critical' | 'warning'; owner: 'owner' | 'engineer'; title: string } {
   switch (verdict) {
     case 'down': return { kind: 'provider', severity: 'critical', owner: 'engineer', title: 'مركز الاستعادة المستقل لا يجيب' };
+    case 'sleeping': return { kind: 'provider', severity: 'warning', owner: 'engineer', title: 'مركز الاستعادة نائم/في إقلاع بارد' };
     case 'unhealthy': return { kind: 'provider', severity: 'critical', owner: 'engineer', title: 'مركز الاستعادة المستقل يعلن عدم الصحة' };
     case 'wrong_service': return { kind: 'config', severity: 'critical', owner: 'owner', title: 'عنوان المركز يشير إلى خدمة أخرى' };
     case 'drive_client_changed': return { kind: 'config', severity: 'critical', owner: 'owner', title: 'مركز الاستعادة: عميل OAuth مختلف عن عميل التفويض' };
@@ -172,7 +232,8 @@ export function centerVerdictPlan(verdict: CenterVerdict): { kind: 'config' | 'p
 
 /** سطر السجل الذي يحوّله سجل الأعطال إلى عطل حقيقي بخطة تحقق. */
 export function centerProbeFailureLine(r: CenterProbeResult): string | null {
-  if (r.verdict === 'ok') return null;
+  // «سليم» و«نائم/إقلاع بارد» ليسا عطلاً مسجّلاً: النوم ليس انقطاعاً دائماً، والتصعيد يقع في الخادم بعد تكراره.
+  if (r.verdict === 'ok' || r.verdict === 'sleeping') return null;
   return `[center-probe] outcome=failed verdict=${r.verdict} host=${r.host} detail=${JSON.stringify(r.detail)}`;
 }
 
@@ -220,12 +281,24 @@ export async function probeCenterHealth(input: {
   nowMs?: number;
   /** هل التطبيق الرئيسي يملك قناة تنبيه للمالك فعلاً؟ يمنع إعلان «بلا قناة» عطلاً كاذباً. */
   ownerChannelReachable?: boolean;
+  /** نسخة Drive متحققة حديثاً في التطبيق الرئيسي بنفس المفتاح: تثبت صلاحية التفويض بلا نداء Google من المركز. */
+  ownerDriveProven?: boolean;
+  ownerDriveProvenDetail?: string | null;
 }): Promise<CenterProbeResult> {
   const sleep = input.sleep || ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const first = await probeCenterOnce(input);
   const needsRetry = first.status === 0 || first.status >= 500;
-  const http = needsRetry && (input.retryDelayMs ?? CENTER_PROBE_POLICY.retryDelayMs) > 0
-    ? (await sleep(input.retryDelayMs ?? CENTER_PROBE_POLICY.retryDelayMs), await probeCenterOnce(input))
-    : first;
-  return judgeCenterProbe({ url: input.url, http, nowMs: input.nowMs ?? Date.now(), ownerChannelReachable: input.ownerChannelReachable });
+  const retryDelay = input.retryDelayMs ?? CENTER_PROBE_POLICY.retryDelayMs;
+  const retried = needsRetry && retryDelay > 0 ? (await sleep(retryDelay), await probeCenterOnce(input)) : null;
+  const http = retried || first;
+  const attempts = retried ? 2 : 1;
+  const isTimeout = (x: CenterHttpResult) => x.status === 0 && /timeout/i.test(String(x.error || ''));
+  const allTimedOut = isTimeout(first) && (!retried || isTimeout(retried));
+  return judgeCenterProbe({
+    url: input.url, http, nowMs: input.nowMs ?? Date.now(),
+    ownerChannelReachable: input.ownerChannelReachable,
+    ownerDriveProven: input.ownerDriveProven,
+    ownerDriveProvenDetail: input.ownerDriveProvenDetail,
+    allTimedOut, attempts,
+  });
 }

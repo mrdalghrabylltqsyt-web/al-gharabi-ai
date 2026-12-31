@@ -95,6 +95,8 @@ async function main(): Promise<void> {
   check('★ العقل التجاري محجوب خارج النافذة', /if \(!periodicWorkAllowed\(\)\) return;\s*\n\s*\/\/ Kill Switch/.test(srv));
   check('★ الحارس (canary/edge/storage) محجوب خارج النافذة', (srv.match(/if \(!periodicWorkAllowed\(\)\) return;/g) || []).length >= 2);
   check('★ دورة تنبيه المالك لا تبدأ خارج النافذة', /if \(!periodicWorkAllowed\(\)\) return;\s*\n\s*ownerAlertTimer = setInterval/.test(srv));
+  // صدق اللوحة (Issue: لا «فشل» لمجرد النوم): تأخّر الدورات داخل نافذة النوم متوقّع، لا يُعلن النظام غير سليم.
+  check('★ صحة الدورات تفرّق النوم عن العطل', /function cycleHealthWarning\(workAllowed = periodicWorkAllowed\(\)\)/.test(srv) && /const sleeping = !workAllowed/.test(srv) && /expectedDuringSleep/.test(srv));
   const closeBlock = srv.slice(srv.indexOf('async function applyActiveWindowState'), srv.indexOf('function startActiveWindowScheduler'));
   check(
     '★ الإغلاق يفرّغ المعلّق قبل إيقاف المؤقّتات',

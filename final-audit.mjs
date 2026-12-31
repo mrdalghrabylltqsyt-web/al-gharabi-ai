@@ -5330,9 +5330,11 @@ add('watcher-advisory-not-authority',
   add('cycle-health-stale-warning',
     server.includes('staleCycleCount') &&
     server.includes('cycleStaleWarning') &&
-    server.includes('healthy: staleCycles.length === 0') &&
+    server.includes('const unexpected = sleeping ? [] : staleCycles') &&
+    server.includes('healthy: unexpected.length === 0') &&
+    server.includes('const sleeping = !workAllowed') &&
     server.includes('cycleHealth: cycleHealthWarning()'),
-    'تحذير الدورات الفائتة (>دورتين) مُعلن في cycleHealth (لا healthy كاذبة)');
+    'تحذير الدورات الفائتة (>دورتين) مُعلن في cycleHealth بلا healthy كاذبة، ويُفرّق النوم عن العطل (تأخّر النافذة ليس فشلاً)');
   add('neon-usage-module',
     neonUsageSrc.includes('neonUsageApiConfig') &&
     neonUsageSrc.includes('fetchNeonActualUsage') &&
@@ -6988,8 +6990,12 @@ add('watcher-advisory-not-authority',
     read('engine/ops/centerProbe.ts').includes('ORIGIN_HEADERS') &&
     read('engine/ops/centerProbe.ts').includes('CF_CHALLENGE_BODY') &&
     read('engine/ops/centerProbe.ts').includes('ownerChannelReachable') &&
-    server.includes('probeCenterHealth({ url, ownerChannelReachable })'),
-    '503 من أصل Render لا يُقرأ «حجب Cloudflare» فيُخفي انقطاع المركز، وغياب قناة تنبيه المركز ليس عطلاً إن كان التطبيق الرئيسي يُنبّه المالك فعلاً');
+    read('engine/ops/centerProbe.ts').includes("| 'sleeping'") &&
+    read('engine/ops/centerProbe.ts').includes('ownerDriveProven') &&
+    /probeCenterHealth\(\{ url, ownerChannelReachable/.test(server) &&
+    server.includes('ownerDriveProofNow') &&
+    server.includes('reconcileCenterDefects'),
+    '503 من أصل Render لا يُقرأ «حجب Cloudflare» فيُخفي انقطاع المركز، والنوم/الإقلاع البارد لا يُعلن انقطاعاً، وغياب قناة تنبيه المركز ليس عطلاً إن كان التطبيق الرئيسي يُنبّه المالك فعلاً');
   // ── حقيقة حالة المنصة: مصدر واحد يفصل سبعة معانٍ ──────────────────────
   add('platform-truth-single-source',
     fs.existsSync(path.join(root, 'engine/social/platformStatusTruth.ts')) &&
