@@ -85,6 +85,12 @@ export const PUBLIC_WATCHER_ALLOWED_KEYS: readonly string[] = Object.freeze([
   'missedCycles',
   // PR-A: الإرسال محجوب (Kill Switch) بينما القراءة مستمرة — حقل تقني منطقي فقط.
   'sendingPaused',
+  // دليل القراءة (2026-12-31): آخر قراءة ناجحة + نتيجة آخر محاولة + سبب تقني — أوقات
+  // ومنطقيات ونصّ تقني عام، بلا أي بيانات عميل. تُضاف كي لا يُتَّهم التخطّي بالنجاح.
+  'lastReadOkAt',
+  'lastPollOutcome',
+  'readOk',
+  'readReason',
 ]);
 
 /** الحقول التشغيلية التفصيلية التي يجب ألا تظهر في النقطتين العامتين (نُقلت للمالك). */

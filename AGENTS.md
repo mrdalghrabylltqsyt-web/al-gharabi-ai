@@ -23,7 +23,32 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 269 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة + مجموعة دورة اليوم + عقد أمر ignore في Netlify) · `final-audit` = 2108 فحصاً.
+**الأعداد الحالية:** `npm test` = 269 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة + مجموعة دورة اليوم + عقد أمر ignore في Netlify) · `final-audit` = 2115 فحصاً.
+
+**صدق حصة Render + بوابة الأولويات + دليل قراءة يوتيوب (2026-12-31، Issue #251):** ثلاثة أعطال
+إنتاجية مُثبتة في الشاشة (الحارس 79% · الخطة 98% render:critical · يوتيوب بلا نشاط حديث) أُصلحت من الجذر:
+(أ) **تقدير ساعات Render كان يضخّم نفسه:** `accrueRenderUptime` كان ينسب حتى **ساعة كاملة** لكل فجوة غير
+ملاحَظة (نوم Render المجاني 8–9 ساعات) → بلغ 98% موسوماً حرجاً فأُجّل العقل المركزي. الآن يُحتسب الزمن
+**الملاحَظ فقط** (خطوة 30 دقيقة = دورتا flush)، والفجوات تُعلن `unobservedMsThisMonth` ولا تُنسب تشغيلاً.
+ورُفعت نسخة الاحتساب إلى 2 (`RENDER_UPTIME_ACCRUAL_VERSION`): لقطة الطريقة القديمة تُهمل حكماً وتُعلن
+`legacyHoursDiscarded` (نفس سابقة `migrateUsageState` للنقل) فالرقم لا يُستبدل بصمت ولا يُستخدم كدليل.
+(ب) **ثلاث درجات يقين بدل رقم واحد:** المؤشّر يحمل `verification: verified|estimated|unknown` و`detail`
+(ملاحَظ/هامش/غير ملاحَظ/رسمي). القراءة الرسمية الوحيدة المتاحة بلا API مجاني يسجّلها المالك:
+`POST /api/owner/render-usage` (للمالك، الشهر الحالي فقط، تُصفَّر مع شهر جديد) فتصير `basis=measured`
+وتتقدّم على التقدير. الأرقام لا تُختلق: بلا دليل = `unknown` بنصّ صريح.
+(ج) **تقدير غير متحقق لا يوقف العمل:** `UsagePressureSignal.basis` يُمرَّر من كل مصدر، و`basisAllowsStop`
+تحكم: الإيقاف الحاسم (deferNonCritical/deferCriticalTick) يحتاج `measured|verified` فقط؛ التقدير **يُبطّئ**
+(مضاعف الفاصل) ولا يوقف. حماية الحصة المجانية تبقى: الإبطاء يخفض الاستهلاك وسقف المزوّد حدّ صلب، والمالك
+يفتح الإيقاف الحاسم بتسجيل القراءة الرسمية. لا يزال `deferIngest=false` دائماً.
+(د) **يوتيوب: آخر محاولة ≠ آخر قراءة:** كان `lastPollAt` (يُحدَّث حتى عند تخطّي الحصة/البوابة أو الفشل)
+يُعرض «آخر قراءة» فتبدو المراقبة سليمة بلا قراءة، و«0 تفاعل» نتيجة مؤكدة. الآن `engine/ops/readEvidence.ts`
+(`deriveReadEvidence`) يفصل: `lastReadOkAt` (دليل القراءة الفعلي، يُكتب **بعد** وصول الفيديوهات والتعليقات
+من المزوّد)، `lastPollOutcome` (read_ok/skipped_gate/skipped_quota_low/skipped_quota_paced/outside_window/error)،
+و`sleeping` يبقى ليس عطلاً. تخطّي الحصة يُسجَّل تأجيلاً صريحاً (`recordYouTubeWatcherDeferral`) ويظهر في
+`/api/health` (allow-list محدَّث في `healthPrivacy.ts`) فلا تخطّي صامت. شاشات المراقبة الخمس تقرأ الدليل نفسه.
+الاختبارات: `test:render-quota-honesty` (45) و`test:youtube-read-evidence` (29) و`test:free-tier-hardening`
+محدَّث (84) + 7 فحوص `render-*`/`usage-pressure-estimate-cannot-stop`/`youtube-read-evidence`/`youtube-quota-skip-declared` في final-audit.
+**قاعدة: لا تُعلن «قراءة سليمة» من وقت محاولة، ولا توقف عملاً ضرورياً بتقدير غير متحقق — الإيقاف بدليل.**
 
 **نافذة العمل 08:00–23:00 بغداد + نوم ليلي + استئناف صباحي متحقق (Issue #246، 2026-12-30):**
 قرار المالك: الموظف يعمل 08:00 → 23:00 بتوقيت بغداد (05:00 → 20:00 UTC) وينام 9 ساعات، وكل صباح
@@ -594,7 +619,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2108 فحصاً)
+npm run final-audit    # node final-audit.mjs (2115 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`

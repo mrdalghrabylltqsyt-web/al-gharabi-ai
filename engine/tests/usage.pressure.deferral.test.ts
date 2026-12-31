@@ -45,13 +45,16 @@ const ownerUser = { id: 'owner', name: 'مالك النظام', email: 'owner@ex
  * المتاحة لرفع الضغط دون شبكة/سرّ): المحتسَب الحارس = المقيس + هامش مركز
  * الاستعادة. لعتبة 96%: نضبط الساعات بحيث (hours + 60)/750 ≈ 0.96.
  */
-function seedUsageIndicators(dir: string, hoursThisMonth: number): void {
+function seedUsageIndicators(dir: string, hoursThisMonth: number, opts: { verifiedHours?: number } = {}): void {
+  // accrualVersion: 2 لازم — اللقطة بلا نسخة تُعدّ طريقة قديمة مبالغة فتُهمل حكماً (2026-12-31).
   writeFileSync(join(dir, '.gharabi-free-tier-usage.json'), JSON.stringify({
     month: new Date().toISOString().slice(0, 7),
     egressBytesMonth: 0,
     egressBytesSinceBoot: 0,
     updatedAt: new Date().toISOString(),
-    renderUptime: { month: new Date().toISOString().slice(0, 7), hoursThisMonth, lastAccruedAt: new Date().toISOString(), firstSeenAt: new Date().toISOString(), updatedAt: new Date().toISOString() },
+    renderUptime: { month: new Date().toISOString().slice(0, 7), hoursThisMonth, lastAccruedAt: new Date().toISOString(), firstSeenAt: new Date().toISOString(), updatedAt: new Date().toISOString(), unobservedMsThisMonth: 0, accrualVersion: 2 },
+    // القراءة الرسمية هي الطريق الصادق الوحيد لقياس متحقق (لا API مجاني من Render).
+    renderOfficial: opts.verifiedHours != null ? { month: new Date().toISOString().slice(0, 7), hours: opts.verifiedHours, recordedAt: new Date().toISOString() } : null,
   }), 'utf8');
 }
 
@@ -108,6 +111,7 @@ async function login(): Promise<Record<string, string>> {
 async function run(): Promise<void> {
   if (!existsSync(tsxCli)) { console.error('tsx CLI غير موجود — شغّل npm install أولاً.'); process.exit(1); }
   const criticalHours = Math.ceil(FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours * 0.96) - RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS;
+  const verifiedCriticalHours = Math.ceil(FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours * 0.96);
   const mock = await startFacebookMockServer(FB_PORT, createFacebookMock({
     feedPosts: [{ id: 'POST1', comments: [
       { id: 'C_USER', message: 'عاشت إيدكم على الخدمة', from: { id: 'U1', name: 'أحمد' }, created_time: '2026-01-01T00:00:00+0000' },
@@ -118,7 +122,8 @@ async function run(): Promise<void> {
     // ═══════════════════════════════════════════════════════════════════
     // السيناريو أ: ضغط critical (96%) — الاستقبال الخفيف يعمل، الثقيل يُؤجَّل.
     // ═══════════════════════════════════════════════════════════════════
-    seedUsageIndicators(stateDir, criticalHours);
+    // 2026-12-31: الإيقاف الحاسم يحتاج قراءة رسمية (قياس متحقق). التقدير وحده يُبطّئ فقط.
+    seedUsageIndicators(stateDir, 0, { verifiedHours: verifiedCriticalHours });
     writeFileSync(join(stateDir, '.gharabi-state.json'), JSON.stringify({
       schemaVersion: 16, savedAt: new Date().toISOString(), users: [ownerUser],
       revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],
@@ -136,7 +141,8 @@ async function run(): Promise<void> {
       const pressure = health1?.freeTierUsage?.pressure;
       check('pressure.level = critical عند 96%', pressure?.level === 'critical', JSON.stringify(pressure));
       check('pressure.deferIngest = false (الاستقبال لا يُؤجَّل)', pressure?.deferIngest === false, String(pressure?.deferIngest));
-      check('pressure.deferNonCritical = true (الثقيل يُؤجَّل)', pressure?.deferNonCritical === true, String(pressure?.deferNonCritical));
+      check('pressure.deferNonCritical = true (الثقيل يُؤجَّل بقراءة رسمية متحققة)', pressure?.deferNonCritical === true, String(pressure?.deferNonCritical));
+      check('pressure.gateBasis = verified (الإيقاف بدليل)', pressure?.gateBasis === 'verified', String(pressure?.gateBasis));
       check('freeTierUsage يحمل كتلة neonActual (قياس فعلي/تقدير معلن)', health1?.freeTierUsage?.neonActual !== undefined);
       check('مؤشّر النقل معلن basis', typeof health1?.freeTierUsage?.neonTransfer?.basis === 'string', String(health1?.freeTierUsage?.neonTransfer?.basis));
 
@@ -210,7 +216,7 @@ async function run(): Promise<void> {
     // السيناريو ج: حالة تأجيل مزروعة — /api/health تُعلن deferred لا healthy.
     // ═══════════════════════════════════════════════════════════════════
     const deferredDir = mkdtempSync(join(tmpdir(), 'gharabi-usage-deferred-'));
-    seedUsageIndicators(deferredDir, criticalHours);
+    seedUsageIndicators(deferredDir, criticalHours); // تقديري — لا يستخدمه هذا السيناريو حكماً
     writeFileSync(join(deferredDir, '.gharabi-state.json'), JSON.stringify({
       schemaVersion: 16, savedAt: new Date().toISOString(), users: [ownerUser],
       revokedSessions: [], userRevocations: [], audit: [], jobs: [], platformConnections: [],

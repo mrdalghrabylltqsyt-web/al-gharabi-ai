@@ -73,6 +73,13 @@ export interface UsageIndicator {
   warning: boolean;
   /** وصف مقروء + ملاحظة صريحة بحدود الدقة. بلا أي سرّ. */
   note: string;
+  /**
+   * فصل صريح لدرجة اليقين (2026-12-31): `verified` = قراءة رسمية مسجّلة من المزوّد،
+   * `estimated` = حساب داخلي، `unknown` = لا رقم موثوق. الغياب يعني السلوك القديم.
+   */
+  verification?: 'verified' | 'estimated' | 'unknown';
+  /** تفصيل الأرقام التي بُني عليها الحكم (ساعات/بايتات) — بلا سرّ. */
+  detail?: Record<string, number | string | null>;
 }
 
 export const USAGE_ALERT_THRESHOLD_DEFAULT = 80;
@@ -250,17 +257,76 @@ export function buildNeonTransferIndicator(input: {
 export interface RenderUptimeState {
   /** مفتاح الشهر (YYYY-MM). */
   month: string | null;
-  /** ساعات التشغيل المتراكمة في الشهر الحالي. */
+  /** ساعات التشغيل **الملاحَظة** المتراكمة في الشهر الحالي. */
   hoursThisMonth: number;
   /** آخر لحظة محسوبة (ISO) لحساب الفرق — أساس عدّاد المنحدر. */
   lastAccruedAt: string | null;
   /** أول لحظة بدأ فيها العدّ (ISO) للتوثيق. */
   firstSeenAt: string | null;
   updatedAt: string | null;
+  /**
+   * زمن مضى بين قراءتين أكبر من خطوة الملاحظة (نوم/توقّف/إعادة نشر) — **لم نلاحظه**
+   * فلا يُحتسب تشغيلاً. يُعرض للمالك كهامش عدم يقين صريح بدل نسبه إلى الاستهلاك.
+   */
+  unobservedMsThisMonth?: number;
+  /** نسخة طريقة الاحتساب (انظر `RENDER_UPTIME_ACCRUAL_VERSION`). */
+  accrualVersion?: number;
+  /**
+   * ساعات لقطة قديمة أُهملت لأنها حُسبت بطريقة مبالغة (قبل النسخة 2). تُعلن للتوثيق
+   * ولا تُحذف بصمت، لكنها لا تُستخدم حكماً.
+   */
+  legacyHoursDiscarded?: number | null;
 }
 
+/**
+ * خطوة الملاحظة: أقصى زمن يُنسب إلى التشغيل الفعلي بين قراءتين. دورة flush المركزية
+ * 15 دقيقة (periodicFlush) ونبضة الصحة كل 10 دقائق ⇒ خطوتان لهامش. أي فرق أكبر = فترة لم نلاحظ فيها
+ * العملية (نوم Render المجاني/توقّف/تبديل نسخة) فلا يُنسب إلى الاستهلاك.
+ *
+ * إصلاح جذري (2026-12-31): كان السقف ساعة، فأي استيقاظ بعد نوم ليلي (8–9 ساعات) يضيف
+ * ساعة كاملة كأنها تشغيل مؤكد — فيتضخّم العدّاد بلا دليل ويبلغ 98% فيوقف العمل الثقيل.
+ * الآن يُنسب الملاحَظ فقط ويُعلن الباقي `unobservedMsThisMonth` (هامش عدم يقين).
+ */
+export const RENDER_UPTIME_OBSERVED_STEP_MS = 30 * 60 * 1000;
 export const RENDER_UPTIME_MAX_STEP_HOURS = 1;
-export const RENDER_UPTIME_MAX_STEP_MS = 1 * 60 * 60 * 1000;
+/** للتوافق: يُبقى الاسم لكن القيمة صارت خطوة الملاحظة الصادقة. */
+export const RENDER_UPTIME_MAX_STEP_MS = RENDER_UPTIME_OBSERVED_STEP_MS;
+
+/**
+ * نسخة طريقة احتساب ساعات Render. 1 = الطريقة القديمة (تنسب حتى ساعة لكل فجوة غير
+ * ملاحَظة). 2 = الملاحَظ فقط + إعلان الفجوات. أي لقطة بنسخة أقدم تُهمل ساعاتها
+ * (لا نملك دليلاً على صحتها) ويبدأ العدّ النزيه، مع الإعلان عبر `legacyHoursDiscarded`.
+ */
+export const RENDER_UPTIME_ACCRUAL_VERSION = 2;
+
+/** يُهاجر لقطة ساعات تشغيل محفوظة إلى طريقة الاحتساب الحالية. */
+export function migrateRenderUptime(raw: any): RenderUptimeState {
+  const str = (v: any): string | null => (typeof v === 'string' ? v : null);
+  const version = Number.isFinite(Number(raw?.accrualVersion)) ? Number(raw.accrualVersion) : 1;
+  const legacyHours = Number.isFinite(Number(raw?.hoursThisMonth)) ? Math.max(0, Number(raw.hoursThisMonth)) : 0;
+  if (version < RENDER_UPTIME_ACCRUAL_VERSION) {
+    return {
+      month: str(raw?.month),
+      hoursThisMonth: 0,
+      lastAccruedAt: str(raw?.lastAccruedAt),
+      firstSeenAt: str(raw?.firstSeenAt),
+      updatedAt: new Date().toISOString(),
+      unobservedMsThisMonth: 0,
+      accrualVersion: RENDER_UPTIME_ACCRUAL_VERSION,
+      legacyHoursDiscarded: legacyHours > 0 ? Math.round(legacyHours * 10) / 10 : null,
+    };
+  }
+  return {
+    month: str(raw?.month),
+    hoursThisMonth: Math.max(0, legacyHours),
+    lastAccruedAt: str(raw?.lastAccruedAt),
+    firstSeenAt: str(raw?.firstSeenAt),
+    updatedAt: str(raw?.updatedAt),
+    unobservedMsThisMonth: Number.isFinite(Number(raw?.unobservedMsThisMonth)) ? Math.max(0, Number(raw.unobservedMsThisMonth)) : 0,
+    accrualVersion: RENDER_UPTIME_ACCRUAL_VERSION,
+    legacyHoursDiscarded: Number.isFinite(Number(raw?.legacyHoursDiscarded)) ? Number(raw.legacyHoursDiscarded) : null,
+  };
+}
 
 /**
  * هامش موثّق بالاحتساب الأسوأ لخدمة مركز الاستعادة (بلا نبضة ⇒ تنام غالباً).
@@ -270,14 +336,11 @@ export const RENDER_UPTIME_MAX_STEP_MS = 1 * 60 * 60 * 1000;
 export const RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS = 60;
 
 /**
- * يتراكم ساعات تشغيل العملية. الأساس تقديري صريح (لا API حقيقي من Render): نضيف
- * الزمن المنقضي بين القراءات. الملاحظة الحاكمة: خطة Render المجانية تشترك في 750
- * ساعة شهرياً بين كل الخدمات، وخدمة (recovery-center) بلا نبضة تنام غالباً —
- * فساعاتنا المقيسة تقدير **أدنى**؛ القرار الحارس يعتمد المقيس + هامش موثّق
- * (`RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS`) بدل افتراض استمرار الخدمتين.
- *
- * لا يُحتسب فرق أثناء التوقّف عن العمل (أعلى من خطوة واحدة ساعة) كي لا يتضخّم
- * العدّاد إذا بقي بين قراءتين ثم نام (لا نعرف إن كان يعمل فعلاً في تلك الفجوة).
+ * يتراكم ساعات تشغيل العملية من الزمن **الملاحَظ** بين القراءات (لا API حقيقي من
+ * Render). الفجوة الأطول من خطوة الملاحظة تحتوي زمناً لم نرَ فيه العملية (نوم Render
+ * المجاني، توقّف، تبديل نسخة) فلا تُنسب إلى الاستهلاك بل تُعلن في
+ * `unobservedMsThisMonth`. القرار الحارس يعتمد الملاحَظ + هامش موثّق
+ * (`RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS`) للخدمة المشتركة في نفس الحصّة.
  */
 export function accrueRenderUptime(state: RenderUptimeState, nowIso: string): RenderUptimeState {
   const nowMs = Date.parse(nowIso);
@@ -285,24 +348,33 @@ export function accrueRenderUptime(state: RenderUptimeState, nowIso: string): Re
   const mk = monthKey(nowIso);
   const monthRolled = state.month !== mk;
   const base: RenderUptimeState = monthRolled
-    ? { month: mk, hoursThisMonth: 0, lastAccruedAt: nowIso, firstSeenAt: state.firstSeenAt ?? nowIso, updatedAt: nowIso }
+    ? {
+        month: mk, hoursThisMonth: 0, lastAccruedAt: nowIso, firstSeenAt: state.firstSeenAt ?? nowIso, updatedAt: nowIso,
+        unobservedMsThisMonth: 0, accrualVersion: RENDER_UPTIME_ACCRUAL_VERSION, legacyHoursDiscarded: state.legacyHoursDiscarded ?? null,
+      }
     : {
         month: state.month,
         hoursThisMonth: Number.isFinite(state.hoursThisMonth) ? state.hoursThisMonth : 0,
         lastAccruedAt: state.lastAccruedAt ?? nowIso,
         firstSeenAt: state.firstSeenAt ?? nowIso,
         updatedAt: nowIso,
+        unobservedMsThisMonth: Number.isFinite(Number(state.unobservedMsThisMonth)) ? Number(state.unobservedMsThisMonth) : 0,
+        accrualVersion: RENDER_UPTIME_ACCRUAL_VERSION,
+        legacyHoursDiscarded: state.legacyHoursDiscarded ?? null,
       };
   if (!base.lastAccruedAt) return { ...base, lastAccruedAt: nowIso };
   const lastMs = Date.parse(base.lastAccruedAt);
   if (!Number.isFinite(lastMs)) return { ...base, lastAccruedAt: nowIso };
   const deltaMs = nowMs - lastMs;
   if (deltaMs <= 0) return { ...base, lastAccruedAt: nowIso };
-  const stepMs = Math.min(deltaMs, RENDER_UPTIME_MAX_STEP_MS);
-  const hours = stepMs / 3_600_000;
+  // الملاحَظ فقط: الفجوة الأطول من خطوة الملاحظة تشمل زمناً لم نرَ فيه العملية
+  // (نوم/توقّف/تبديل نسخة) فلا يُنسب تشغيلاً — يُعلن كهامش عدم يقين بدل تضخيم.
+  const observedMs = Math.min(deltaMs, RENDER_UPTIME_OBSERVED_STEP_MS);
+  const unobservedMs = Math.max(0, deltaMs - observedMs);
   return {
     ...base,
-    hoursThisMonth: base.hoursThisMonth + hours,
+    hoursThisMonth: base.hoursThisMonth + observedMs / 3_600_000,
+    unobservedMsThisMonth: (base.unobservedMsThisMonth ?? 0) + unobservedMs,
     lastAccruedAt: nowIso,
     firstSeenAt: base.firstSeenAt ?? nowIso,
     updatedAt: nowIso,
@@ -310,35 +382,68 @@ export function accrueRenderUptime(state: RenderUptimeState, nowIso: string): Re
 }
 
 /**
- * مؤشّر ساعات تشغيل Render. صدق مزدوج:
- *  - `usedBytes` يحمل **تقدير الأدنى المقيس** (ساعات خدمتنا فقط).
- *  - الحقل `worstCaseHours` والملاحظة يعرضان المقيس + هامش موثّق لخدمة مركز
- *    الاستعادة (تنام غالباً) لأن الحصّة 750 مشتركة — فالقرار الحارس يعتمد الأسوأ.
+ * مؤشّر ساعات تشغيل Render بثلاث درجات يقين صريحة:
+ *  - `verified`  : قراءة رسمية سجّلها المالك من لوحة Render (الحصّة مشتركة وتشمل كل الخدمات).
+ *  - `estimated` : حساب داخلي = ساعاتنا **الملاحَظة** + هامش موثّق لمركز الاستعادة.
+ *  - `unknown`   : لا ساعات ملاحَظة ولا قراءة رسمية.
+ * الفجوات غير الملاحَظة تُعلن ولا تُنسب إلى الاستهلاك. الأرقام لا تُختلق.
  */
 export function buildRenderUptimeIndicator(input: {
   measuredHoursThisMonth: number;
-  worstCaseWorkspaceHours: number;
+  /** توافق خلفي: احتساب أسوأ جاهز من المستدعي. */
+  worstCaseWorkspaceHours?: number;
+  allowanceHours?: number;
+  unobservedHoursThisMonth?: number;
+  /** قراءة رسمية من لوحة Render إن سجّلها المالك لهذا الشهر. */
+  verifiedHoursThisMonth?: number | null;
+  verifiedAt?: string | null;
+  legacyHoursDiscarded?: number | null;
   limitHours: number;
   alertThresholdPercent: number;
 }): UsageIndicator {
   const measured = Math.max(0, Number(input.measuredHoursThisMonth) || 0);
-  const worst = Math.max(measured, Number(input.worstCaseWorkspaceHours) || measured);
+  const allowance = Math.max(0, Number(input.allowanceHours ?? RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS) || 0);
+  const unobservedHours = Math.max(0, Number(input.unobservedHoursThisMonth) || 0);
+  const worstInput = Math.max(0, Number(input.worstCaseWorkspaceHours) || 0);
+  const estimatedWorst = Math.max(measured + allowance, worstInput);
+  const verified = input.verifiedHoursThisMonth != null && Number.isFinite(Number(input.verifiedHoursThisMonth))
+    ? Math.max(0, Number(input.verifiedHoursThisMonth))
+    : null;
   const limit = input.limitHours > 0 ? input.limitHours : FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours;
-  const percent = pct(worst, limit);
+  const used = verified != null ? verified : estimatedWorst;
+  const percent = pct(used, limit);
   const warning = percent != null && percent >= input.alertThresholdPercent;
+  const verification: 'verified' | 'estimated' | 'unknown' = verified != null ? 'verified' : (measured > 0 ? 'estimated' : 'unknown');
   const round1 = (n: number) => Math.round(n * 10) / 10;
+  const detail: Record<string, number | string | null> = {
+    observedHours: round1(measured),
+    allowanceHours: round1(allowance),
+    estimatedWorstHours: round1(estimatedWorst),
+    unobservedHours: round1(unobservedHours),
+    verifiedHours: verified == null ? null : round1(verified),
+    verifiedAt: input.verifiedAt ?? null,
+    legacyHoursDiscarded: input.legacyHoursDiscarded ?? null,
+    source: verified != null ? 'owner_reported_dashboard' : 'process_observed_uptime',
+  };
+  const base = `الحد 750 ساعة **مشتركة** بين خدمات Workspace كلها، ولا يوجد API مجاني من Render للقراءة الرسمية.`;
+  const note = verified != null
+    ? `قراءة رسمية سجّلها المالك من لوحة Render${input.verifiedAt ? ` بتاريخ ${String(input.verifiedAt).slice(0, 10)}` : ''}: ${round1(verified)} ساعة (${percent ?? 0}%). ${base}`
+    : measured > 0
+      ? `تقدير **غير متحقق**: ${round1(measured)} ساعة تشغيل **ملاحَظة** لخدمتنا هذا الشهر + هامش موثّق ${round1(allowance)} ساعة لمركز الاستعادة = ${round1(estimatedWorst)} ساعة (${percent ?? 0}%). ` +
+        `${unobservedHours > 0 ? `فجوات غير ملاحَظة (نوم/توقّف) ${round1(unobservedHours)} ساعة **لم تُحتسب** تشغيلاً. ` : ''}` +
+        `${input.legacyHoursDiscarded ? `لقطة قديمة بطريقة احتساب مبالغة أُهملت (${round1(Number(input.legacyHoursDiscarded))} ساعة) ولا تُستخدم حكماً. ` : ''}${base} الرقم الرسمي يحتاج تسجيل المالك من لوحة Render (POST /api/owner/render-usage).`
+      : `غير معروف: لم تُلاحَظ ساعات تشغيل بعد في هذه العملية، ولا قراءة رسمية مسجّلة. ${base}`;
   return {
     provider: 'render',
-    basis: 'estimated',
-    usedBytes: Math.round(measured),
+    basis: verified != null ? 'measured' : 'estimated',
+    usedBytes: verified != null ? Math.round(verified) : Math.round(measured),
     limitBytes: limit,
     usedPercent: percent,
     alertThresholdPercent: input.alertThresholdPercent,
     warning,
-    note:
-      `تقدير (لا API حقيقي من Render): ${round1(measured)} ساعة تشغيل مقيسة لخدمتنا هذا الشهر. ` +
-      `الحد 750 ساعة **مشتركة** بين خدمات Workspace كلها — والمحتسَب الحارس = المقيس + هامش موثّق ${RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS} ساعة لمركز الاستعادة = ${round1(worst)} ساعة (${percent ?? 0}%). ` +
-      `خدمة مركز الاستعادة بلا نبضة تنام غالباً، فالساعات الحقيقية أقل من الأسوأ — العدّاد لا يتضخّم (يُحتسب الفرق بين القراءات فقط، لا الفجوات).`,
+    note,
+    verification,
+    detail,
   };
 }
 

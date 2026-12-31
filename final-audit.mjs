@@ -5305,10 +5305,11 @@ add('watcher-advisory-not-authority',
     usagePressureSrc.includes('deferIngest: false'),
     'الفصل صريح: الاستقبال الخفيف لا يُؤجَّل عند critical (deferIngest=false دائماً)');
   add('usage-pressure-defer-noncritical-only',
-    usagePressureSrc.includes('deferNonCritical: true') &&
+    usagePressureSrc.includes('deferNonCritical: stop') &&
     usagePressureSrc.includes('deferNonCritical: false') &&
-    usagePressureSrc.includes('deferIngest: false'),
-    'التأجيل يقع على العمل الثقيل (deferNonCritical) فقط، والاستقبال الخفيف (deferIngest) ثابت false');
+    usagePressureSrc.includes('deferIngest: false') &&
+    usagePressureSrc.includes('basisAllowsStop'),
+    'التأجيل يقع على العمل الثقيل فقط (deferNonCritical) وبإذن دليل (basisAllowsStop)، والاستقبال الخفيف (deferIngest) ثابت false');
   add('usage-pressure-no-hard-block',
     server.includes('recordAuxiliaryDeferral') &&
     server.includes('cycleHealthWarning') &&
@@ -7200,6 +7201,58 @@ add('watcher-advisory-not-authority',
     read('engine/tests/product.launch.video.test.ts').includes('نفس مرجع المادة (رفع واحد)') &&
     read('engine/tests/product.launch.video.server.test.ts').includes('يوتيوب لم يُنشر بلا اعتماد المالك'),
     'اختبار منطق الفيديو + رحلة خادم حقيقي (رفع/تحقق/جاهزية/مسودات/اعتماد/نشر بمزوّد وهمي) يمنعان الرجوع');
+  // ── 2026-12-31: صدق ساعات Render + بوابة الأولويات + دليل قراءة يوتيوب ──
+  add('render-uptime-observed-only',
+    read('engine/ops/freeTierUsage.ts').includes('RENDER_UPTIME_OBSERVED_STEP_MS') &&
+    read('engine/ops/freeTierUsage.ts').includes('unobservedMsThisMonth') &&
+    read('engine/ops/freeTierUsage.ts').includes('const observedMs = Math.min(deltaMs, RENDER_UPTIME_OBSERVED_STEP_MS)') &&
+    read('engine/tests/free.tier.hardening.test.ts').includes('gap beyond observation declared unobserved') &&
+    read('engine/tests/render.quota.honesty.test.ts').includes('sleep gap credits only the observation step'),
+    'ساعات Render تُحتسب من الزمن الملاحَظ فقط، والفجوات تُعلن ولا تُنسب تشغيلاً (كانت ساعة/فجوة فتضخّم إلى 98%)');
+  add('render-quota-verification-split',
+    read('engine/ops/freeTierUsage.ts').includes("verification?: 'verified' | 'estimated' | 'unknown'") &&
+    read('engine/ops/freeTierUsage.ts').includes('migrateRenderUptime') &&
+    read('engine/ops/freeTierUsage.ts').includes('legacyHoursDiscarded') &&
+    server.includes('migrateRenderUptime(ru)') &&
+    server.includes('renderUptimeIndicatorNow()') &&
+    read('engine/tests/render.quota.honesty.test.ts').includes('legacy hours disclosed not silently deleted'),
+    'مؤشّر Render يفصل verified/estimated/unknown ويُرحّل اللقطة المبالغة معلَناً بدل استخدامها حكماً');
+  add('render-usage-owner-route',
+    server.includes('app.post("/api/owner/render-usage", requireOwner') &&
+    server.includes('RENDER_MONTH_NOT_CURRENT') &&
+    server.includes('renderOfficialReading') &&
+    read('engine/tests/render.quota.honesty.test.ts').includes('official reading wins over estimate'),
+    'قراءة رسمية من لوحة Render يسجّلها المالك فقط، وتتقدّم على التقدير، وتُرفض لشهر غير حالي');
+  add('usage-pressure-estimate-cannot-stop',
+    read('engine/ops/usagePressure.ts').includes('estimateOnlyCritical') &&
+    read('engine/ops/usagePressure.ts').includes('function basisAllowsStop') &&
+    read('engine/ops/usagePressure.ts').includes("basis === 'measured' || basis === 'verified'") &&
+    server.includes("basis: basisOf(render.verification)") &&
+    read('engine/tests/render.quota.honesty.test.ts').includes('estimated critical does NOT stop heavy work') &&
+    read('engine/tests/free.tier.hardening.test.ts').includes('critical estimated only throttles'),
+    'تقدير غير متحقق يُبطّئ ولا يوقف العمل؛ الإيقاف يحتاج قياساً/قراءة رسمية — فلا يتوقف العقل بسبب حساب خاطئ');
+  add('youtube-read-evidence',
+    fs.existsSync(path.join(root, 'engine/ops/readEvidence.ts')) &&
+    read('engine/ops/readEvidence.ts').includes('export function deriveReadEvidence') &&
+    server.includes("watcherState.lastReadOkAt = new Date(now).toISOString()") &&
+    server.includes('const ytEv = deriveReadEvidence(watcherState, nowMs)') &&
+    server.includes('const ytEvidence = deriveReadEvidence(watcherState)') &&
+    !server.includes('lastReadAt: (watcherState as any).lastPollAt || null') &&
+    read('engine/tests/youtube.read.evidence.test.ts').includes('lastPollAt وحده لا يعني قراءة ناجحة'),
+    'آخر قراءة = قراءة نجحت فعلاً، لا آخر محاولة؛ تخطّي الحصة/البوابة لا يُعلن «سليماً» (دليل مستقل + اختبار)');
+  add('youtube-quota-skip-declared',
+    server.includes("watcherState.lastPollOutcome = 'skipped_quota_paced'") &&
+    server.includes("watcherState.lastPollOutcome = 'skipped_quota_low'") &&
+    server.includes('recordYouTubeWatcherDeferral(`لم تُقرأ يوتيوب') &&
+    read('engine/social/healthPrivacy.ts').includes("'lastPollOutcome'") &&
+    read('engine/social/healthPrivacy.ts').includes("'lastReadOkAt'"),
+    'تخطّي الحصة يُسجَّل سبباً صريحاً في حالة المراقب وفي الكتلة العامة (allow-list محدَّث) بدل تخطٍّ صامت');
+  add('render-youtube-honesty-tests-wired',
+    pkg.scripts['test:render-quota-honesty'] === 'tsx engine/tests/render.quota.honesty.test.ts' &&
+    pkg.scripts['test:youtube-read-evidence'] === 'tsx engine/tests/youtube.read.evidence.test.ts' &&
+    read('package.json').includes('npm run test:render-quota-honesty') &&
+    read('package.json').includes('npm run test:youtube-read-evidence'),
+    'اختبارا الانحدار مُسجّلان في سلسلة npm test (لا يعملان يدوياً فقط)');
   add('agents-audit-count-accurate',
     read('AGENTS.md').includes(`final-audit.mjs (${auditCount} فحصاً)`),
     `AGENTS.md يذكر العدد الفعلي لفحوصات final-audit (${auditCount})`);
