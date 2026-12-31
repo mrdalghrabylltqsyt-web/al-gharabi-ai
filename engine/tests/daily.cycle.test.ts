@@ -226,6 +226,36 @@ function main(): void {
     quotaMonthReset: false, ownerActions: [],
   }).offlineMinutes === null);
 
+  // Phase 10: فصل النافذة الهادئة المخطّطة عن فجوة «آخر نقطة تفتيش → الاستيقاظ».
+  // السيناريو الإنتاجي: نشر أثناء النوم أعاد كتابة lastQuiescedAt عند 00:52، فصارت
+  // الفجوة 247 دقيقة بينما النافذة المخطّطة 540 دقيقة — لا يجوز تقديم 247 على أنها الانقطاع كله.
+  {
+    const deployMidQuiet: DailyCheckpoint = {
+      ...fresh,
+      phase: 'RECONCILING',
+      lastQuiescedAt: '2026-12-31T00:52:35.000Z', // إعادة تشغيل أثناء النوم
+      lastWakeVerifiedAt: '2026-12-31T05:00:00.000Z',
+      recovery: { ...fresh.recovery, startedAt: '2026-12-31T05:00:11.000Z', completedAt: '2026-12-31T05:00:12.000Z' },
+    };
+    const quiet = { startMs: Date.parse('2026-12-30T20:00:00.000Z'), endMs: Date.parse('2026-12-31T05:00:00.000Z'), ongoing: false };
+    const r = buildMorningReport({
+      nowMs: Date.parse('2026-12-31T05:00:12.000Z'),
+      checkpoint: deployMidQuiet,
+      platforms: [], recovered: { messages: 0, comments: 0, seriousBuyers: 0, processed: 0 },
+      pending: { inquiries: 0, comments: 67, scheduledPosts: 0, uncertainOperations: 0 },
+      duplicatesPrevented: 0, publishDecisions: [], uncertainPublishing: 0, unrecoverableGaps: [],
+      quota: { renderHoursThisMonth: 663.7, renderLimitHours: 750, renderBasis: 'estimated', noteAr: '' },
+      quotaMonthReset: false, ownerActions: [], quiet,
+    });
+    check('★ النافذة الهادئة المخطّطة = 540 دقيقة (9 ساعات)', r.plannedQuietMinutes === 540, String(r.plannedQuietMinutes));
+    check('★ فجوة آخر نقطة تفتيش → الاستيقاظ = 247 دقيقة (منفصلة عن المخطّطة)', r.offlineMinutes === 247, String(r.offlineMinutes));
+    check('★ الفترة غير المعالجة = 248 دقيقة (نقطة التفتيش → بدء الاستئناف)', r.unprocessedIntervalMinutes === 248, String(r.unprocessedIntervalMinutes));
+    const l = morningReportLinesAr(r);
+    check('★ التقرير يعرض النافذة المخطّطة صراحةً', l.some((x) => x.includes('النافذة الهادئة المخطّطة: 540')));
+    check('★ التقرير لا يقدّم 247 على أنها كامل الانقطاع', l.some((x) => x.includes('ليست كامل النافذة الهادئة')) && !l.some((x) => x.includes('مدة الانقطاع: 247')));
+    check('★ التقرير يعرض بدء/اكتمال الاستئناف والفترة غير المعالجة', l.some((x) => x.includes('بدأ الاستئناف')) && l.some((x) => x.includes('الفترة غير المعالجة')));
+  }
+
   // -------------------------------------------------------------------------
   group('6) أولويات المالك + سقوف الاستئناف');
   check('★ الزبون الجاد أولاً', RECOVERY_PRIORITIES[0].id === 'serious_buyers' && RECOVERY_PRIORITIES[1].id === 'unanswered_messages');

@@ -39,6 +39,9 @@ export const DailyCyclePanel: React.FC<Props> = ({ dc, now, busy, onRecover }) =
   const report = dc.lastReport || null;
   const quota = dc.quota || {};
   const offline = Number.isFinite(Number(dc.offlineMinutes)) ? `${dc.offlineMinutes} دقيقة` : 'غير معروفة';
+  const plannedQuiet = Number(dc.plannedQuietMinutes) > 0 ? `${dc.plannedQuietMinutes} دقيقة` : null;
+  const quietWin = dc.quietWindow || null;
+  const unprocessed = Number.isFinite(Number(dc.unprocessedIntervalMinutes)) ? `${dc.unprocessedIntervalMinutes} دقيقة` : null;
   return (
     <div aria-label="نافذة العمل والاستئناف الصباحي" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
@@ -54,7 +57,10 @@ export const DailyCyclePanel: React.FC<Props> = ({ dc, now, busy, onRecover }) =
       </div>
 
       <div style={{ fontSize: 11.5, color: '#C9D3EA', lineHeight: 1.8 }}>
-        آخر توقف: {stamp(dc.lastQuiescedAt)} · البدء المتحقق: {stamp(dc.lastWakeVerifiedAt)} · مدة الانقطاع: {offline}
+        آخر نقطة تفتيش: {stamp(dc.lastQuiescedAt)} · البدء المتحقق: {stamp(dc.lastWakeVerifiedAt)}
+        {' '}· فجوة آخر نقطة تفتيش ← الاستيقاظ: {offline} (ليست كامل النافذة الهادئة)
+        {plannedQuiet ? <div style={{ color: '#93A1C3' }}>النافذة الهادئة المخطّطة: {plannedQuiet}{quietWin ? ` (${stamp(quietWin.startAt)} → ${stamp(quietWin.endAt)})` : ''}{unprocessed ? ` · الفترة غير المعالجة: ${unprocessed}` : ''}</div> : null}
+        {(dc.recoveryStartedAt || dc.recoveryCompletedAt) ? <div style={{ color: '#93A1C3' }}>بدأ الاستئناف: {stamp(dc.recoveryStartedAt)} · اكتمل: {stamp(dc.recoveryCompletedAt)}</div> : null}
         {dc.blocksPublishing ? <div style={{ color: '#FBBF24' }}>⏳ النشر الخارجي محجوب الآن أثناء الاستئناف (لا نشر بلا موافقة ولا اندفاع عند الاستيقاظ).</div> : null}
         {dc.leaseHeld ? <div style={{ color: '#93A1C3' }}>قفل استئناف حيّ (يمنع تشغيلاً مزدوجاً).</div> : null}
         {dc.recovery?.lastError ? <div style={{ color: '#F87171' }}>آخر خطأ استئناف: {dc.recovery.lastError}</div> : null}

@@ -457,11 +457,96 @@ export function buildLiveModules(i: LiveRoomInput): Record<LiveModuleKey, LiveMo
 // -----------------------------------------------------------------------------
 // رؤى حية (الإصدار 2): كل ما يقرؤه المشروع عن زبائنه ومنشوراته — من السجلات الحقيقية فقط.
 // -----------------------------------------------------------------------------
+// -----------------------------------------------------------------------------
+// حقيقة المراقبة (Phase 14): تمييز «صفر حقيقي» عن «قراءة متوقفة/صلاحية ناقصة/مراقب معطّل».
+// مصدر واحد صافٍ يستهلكه الخادم والاختبار، فلا يُعرض صفر مضلّل بلا سبب.
+// -----------------------------------------------------------------------------
+export type MonitoringState = 'healthy' | 'stale_read' | 'no_data' | 'read_permission_missing' | 'watcher_disabled' | 'disconnected';
+
+export interface MonitoringInput {
+  platform: string;
+  connected: boolean;
+  providerVerified: boolean;
+  watcherActive: boolean;
+  /** آخر قراءة ناجحة من المزوّد (ISO) — آخر دورة سحب نجحت. */
+  lastReadAt: string | null;
+  /** آخر وقت استُقبل فيه حدث جديد فعلاً (ISO). */
+  lastNewEventAt: string | null;
+  /** رمز خطأ المزوّد الأخير (190/102/10/403 = صلاحية/تفويض). */
+  lastErrorCode?: string | number | null;
+}
+
+export interface MonitoringRow {
+  platform: string;
+  label: string;
+  state: MonitoringState;
+  watcherActive: boolean;
+  lastReadAt: string | null;
+  lastNewEventAt: string | null;
+  readAgeMinutes: number | null;
+  reasonAr: string;
+}
+
+/** قراءة أقدم من 30 دقيقة لا تُؤكّد المراقبة الآن (المراقبون يقرؤون كل 5 دقائق داخل النافذة). */
+export const MONITORING_STALE_READ_MS = 30 * 60 * 1000;
+
+const PERMISSION_CODES = new Set(['190', '102', '10', '403', 'OAuthException', 'ACCESS_TOKEN_EXPIRED', 'PERMISSION_DENIED']);
+
+const hoursOrDays = (ms: number): string => {
+  const h = Math.floor(ms / 3600000);
+  if (h < 1) return `${Math.max(1, Math.floor(ms / 60000))} دقيقة`;
+  if (h < 48) return `${h} ساعة`;
+  return `${Math.floor(h / 24)} يوماً`;
+};
+
+/**
+ * يحكم حالة مراقبة منصة واحدة من أدلة حقيقية فقط. الترتيب مهم: الانقطاع/التفويض قبل
+ * التعطّل، والتعطّل قبل قدم القراءة، لأن السبب الأقرب للمالك يجب أن يُعلن أولاً.
+ * `sleeping` يمنع اعتبار توقّف المراقبة الليلي «عطلاً» (المراقبون يُوقَفون عمداً خارج النافذة).
+ */
+export function deriveMonitoringState(input: MonitoringInput, nowMs: number, opts: { sleeping?: boolean } = {}): MonitoringRow {
+  const label = platformAr(input.platform);
+  const readMs = input.lastReadAt ? Date.parse(input.lastReadAt) : NaN;
+  const readAgeMinutes = Number.isFinite(readMs) ? Math.max(0, Math.round((nowMs - readMs) / 60000)) : null;
+  const newMs = input.lastNewEventAt ? Date.parse(input.lastNewEventAt) : NaN;
+  const sinceNew = Number.isFinite(newMs) ? `آخر حدث جديد قبل ${hoursOrDays(nowMs - newMs)}` : 'لا حدث جديد مسجَّل بعد';
+  const base = { platform: input.platform, label, watcherActive: input.watcherActive, lastReadAt: input.lastReadAt, lastNewEventAt: input.lastNewEventAt, readAgeMinutes };
+  const sleeping = opts.sleeping === true;
+  if (!input.connected || !input.providerVerified) {
+    return { ...base, state: 'disconnected', reasonAr: `${label}: غير مربوط أو غير موثّق — لا قراءة ولا استقبال.` };
+  }
+  if (!input.watcherActive) {
+    return { ...base, state: 'watcher_disabled', reasonAr: `${label}: المراقبة متوقفة${sleeping ? ' مؤقتاً (خارج نافذة العمل)' : ' (معطّلة)'} — لا قراءة جديدة.` };
+  }
+  const code = input.lastErrorCode == null ? '' : String(input.lastErrorCode);
+  if (code && PERMISSION_CODES.has(code)) {
+    return { ...base, state: 'read_permission_missing', reasonAr: `${label}: صلاحية القراءة مرفوضة من المزوّد (${code}) — يلزم إعادة الربط.` };
+  }
+  // رمز فشل غير صلاحي (آخر محاولة قراءة فشلت) ⇒ لا ندّعي قراءة سليمة حديثة.
+  if (code) {
+    return { ...base, state: 'stale_read', reasonAr: `${label}: آخر قراءة فشلت (${code}) — البيانات قد تكون قديمة.` };
+  }
+  if (!Number.isFinite(readMs)) {
+    return { ...base, state: 'no_data', reasonAr: `${label}: لا قراءة ناجحة بعد — لا يمكن تأكيد وجود تفاعلات.` };
+  }
+  if (nowMs - readMs > MONITORING_STALE_READ_MS && !sleeping) {
+    return { ...base, state: 'stale_read', reasonAr: `${label}: آخر قراءة ناجحة قبل ${hoursOrDays(nowMs - readMs)} — المراقبة غير مؤكدة الآن.` };
+  }
+  return { ...base, state: 'healthy', reasonAr: `${label}: القراءة سليمة${sleeping ? ' (نائم الآن، يستأنف عند الفتح)' : ''} · ${sinceNew}.` };
+}
+
+export function buildMonitoring(rows: MonitoringInput[] | undefined, nowMs: number, opts: { sleeping?: boolean } = {}): MonitoringRow[] {
+  return (rows || []).filter((r) => r && r.platform).map((r) => deriveMonitoringState(r, nowMs, opts));
+}
+
 export interface LiveInsightsInput {
   nowMs: number;
   comments: Array<{ createdAt?: string; platform?: string; kind?: string; text?: string; backfill?: boolean; classification?: { intent?: string; topic?: string; isBusinessInquiry?: boolean } }>;
   leads: Array<{ interestedProductName?: string | null; archived?: boolean; stage?: string }>;
   publishRecords: Array<{ platform?: string; state?: string; simulated?: boolean; providerPostId?: string; externalVideoId?: string; createdAt?: string; publishedAt?: string }>;
+  /** حالة مراقبة كل منصة (اختيارية) — تُعرض مع «0 تفاعل» لتفسير السبب بصدق. */
+  monitoring?: MonitoringInput[];
+  sleeping?: boolean;
 }
 
 export interface LiveInsights {
@@ -481,6 +566,8 @@ export interface LiveInsights {
   /** عدد التفاعلات المخزَّنة كلها (النوايا والمواضيع تُحسب عليها، لا على 24 ساعة). */
   storedTotal: number;
   leadStages: Array<{ key: string; count: number }>;
+  /** حالة مراقبة كل منصة — تفسير صادق لـ«0 تفاعل» (قراءة سليمة/متوقفة/صلاحية/منقطع). */
+  monitoring: MonitoringRow[];
 }
 
 const INTENT_AR: Record<string, string> = { business_inquiry: 'استفسار تجاري', question: 'سؤال', praise: 'مدح', complaint: 'شكوى', spam: 'سبام', other: 'أخرى' };
@@ -558,6 +645,7 @@ export function buildLiveInsights(i: LiveInsightsInput): LiveInsights {
     lastInboundAt: latestComments[0]?.at || null,
     storedTotal: real.length,
     leadStages: sorted(stages, (k, v) => ({ key: k, count: v }), (x) => x.count),
+    monitoring: buildMonitoring(i.monitoring, i.nowMs, { sleeping: i.sleeping === true }),
   };
 }
 
