@@ -118,7 +118,9 @@ async function call(path: string, token?: string, method = 'GET', body?: any) {
   return { status: res.status, json };
 }
 
-const month = new Date().toISOString().slice(0, 7);
+// شهر ثابت مطابق للبيانات المزروعة: كان `new Date()` فيفشل بعد تغيّر الشهر
+// (البيانات في 2026-12 والاستعلام في شهر التشغيل) — فحص دائم لا يعتمد التقويم.
+const month = '2026-12';
 const fileHash = (name: string) => crypto.createHash('sha256').update(readFileSync(join(stateDir, name))).digest('hex');
 
 try {
