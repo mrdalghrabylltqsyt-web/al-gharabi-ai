@@ -77,6 +77,7 @@ export const DailyCyclePanel: React.FC<Props> = ({ dc, now, busy, onRecover }) =
         <div>
           حصة Render: {quota.renderHoursThisMonth == null ? 'غير متاحة' : `${quota.renderHoursThisMonth} / ${quota.renderLimitHours} ساعة`}
           {' '}({quota.renderBasis === 'measured' ? 'مقيسة' : 'تقديرية'})
+          {quota.asOf ? <span style={{ color: '#93A1C3' }}> · لقطة محفوظة عند {stamp(quota.asOf)} (الرقم اللحظي في مؤشر الحصص)</span> : null}
         </div>
         {report ? (
           <div style={{ marginTop: 2, borderTop: '1px solid #1E293B', paddingTop: 4 }}>

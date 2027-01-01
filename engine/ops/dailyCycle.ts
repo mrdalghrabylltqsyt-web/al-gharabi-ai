@@ -217,6 +217,12 @@ export interface QuotaSnapshot {
   renderLimitHours: number;
   renderBasis: 'estimated' | 'measured';
   noteAr: string;
+  /**
+   * لحظة أخذ اللقطة. اللقطة تُحفظ في نقطة التفتيش وتشيخ، بينما مؤشّر الحصة الحيّ
+   * في `/api/health` يُحسب لكل طلب — بلا هذا الطابع يظهر رقمان مختلفان بالاسم نفسه
+   * (2.5 مقابل 4.8 ساعة) ولا يعرف القارئ أيّهما الآن.
+   */
+  asOf?: string | null;
 }
 
 export interface MorningReport {
@@ -369,6 +375,7 @@ export function normalizeDailyCheckpoint(raw: unknown, nowIso: string): DailyChe
         renderLimitHours: Number.isFinite(Number(r.quota.renderLimitHours)) && Number(r.quota.renderLimitHours) > 0 ? Number(r.quota.renderLimitHours) : 750,
         renderBasis: r.quota.renderBasis === 'measured' ? 'measured' as const : 'estimated' as const,
         noteAr: String(r.quota.noteAr || base.quota.noteAr).slice(0, 400),
+        asOf: isIso(r.quota.asOf) ? r.quota.asOf : null,
       }
     : base.quota;
   return {

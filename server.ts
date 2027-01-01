@@ -1953,6 +1953,8 @@ function buildDailyQuotaSnapshot(): QuotaSnapshot {
     renderLimitHours: FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours,
     renderBasis: render.basis === 'measured' ? 'measured' : 'estimated',
     noteAr: render.note,
+    // اللقطة تُحفظ في نقطة التفتيش ولا تُحدَّث بعدها، فطابعها يمنع قراءتها كرقم لحظي.
+    asOf: new Date().toISOString(),
   } as QuotaSnapshot;
 }
 
@@ -25821,6 +25823,9 @@ app.get("/api/health", (_req, res) => {
         wakeDelayMinutes: view.lastReport?.wakeDelayMinutes ?? null,
         recoveryDurationSeconds: view.lastReport?.recoveryDurationSeconds ?? null,
         verdict: view.lastReport?.verdict ?? null,
+        // حصة الدورة لقطة محفوظة وقت الاستئناف، لا قراءة لحظية — طابعها يفرقها عن
+        // `freeTierUsage.renderUptime` الحيّ في نفس الاستجابة.
+        quotaAsOf: view.quota?.asOf ?? null,
         pending: view.pending,
         quota: view.quota,
         lastReport: view.lastReport ? {

@@ -135,6 +135,12 @@ function main(): void {
   check('★ مؤشر المزامنة يُحفظ بمعرّفه', roundTrip.cursors[0]?.lastExternalId === 'c-1');
   check('★ إيصال النشر يُحفظ (منع نشر مزدوج)', roundTrip.receipts[0]?.providerPostId === 'fb-1');
   check('★ الحمل المعلّق يُحفظ كاملاً', roundTrip.pending.scheduledPosts === 1 && roundTrip.pending.uncertainOperations === 1);
+  // 2027-01-01: /api/health حمل 2.5 ساعة (لقطة) و4.8 (حيّ) بالاسم نفسه. الطابع يفصلهما.
+  const quotaWithStamp = normalizeDailyCheckpoint({ ...fresh, quota: { renderHoursThisMonth: 2.5, renderLimitHours: 750, renderBasis: 'estimated', noteAr: 'x', asOf: '2027-01-01T05:14:34.000Z' } }, nowIso);
+  check('★ طابع لقطة الحصة يُحفظ', quotaWithStamp.quota.asOf === '2027-01-01T05:14:34.000Z');
+  const quotaNoStamp = normalizeDailyCheckpoint({ ...fresh, quota: { renderHoursThisMonth: 2.5, renderLimitHours: 750, renderBasis: 'estimated', noteAr: 'x' } }, nowIso);
+  check('★ لقطة قديمة بلا طابع ⇒ null (لا طابع مخترع)', quotaNoStamp.quota.asOf === null);
+  check('★ طابع تالف ⇒ null', normalizeDailyCheckpoint({ ...fresh, quota: { ...fresh.quota, asOf: 'not-a-date' } }, nowIso).quota.asOf === null);
 
   group('3ب) قفل الاستئناف: لا تشغيل مزدوج، ويُستردّ بعد تعطّل');
   const t0 = at('2026-12-22T05:30:00Z');
@@ -387,8 +393,26 @@ function main(): void {
   check('★ اللوحة تعرض الأرقام الأربعة منفصلة', read('src/components/live/DailyCyclePanel.tsx').includes('تأخر الاستيقاظ') && read('src/components/live/DailyCyclePanel.tsx').includes('الحكم:'));
   const ka = read('.github/workflows/keep-alive.yml');
   check('★ لا نبضة ليلية في keep-alive', !ka.includes('*/10 5-20') && !ka.includes('*/10 0-23') && ka.includes('cron: "*/10 5-19 * * *"'));
+  // 2027-01-01: GitHub أسقط كل التشغيلات المجدولة فلم يستيقظ الموظف في 08:00.
+  // لا ضمان من cron المجاني — لكن ثلاث محاولات ترفع الفرصة، والإيقاظ المبكر ممنوع
+  // لأنه يوقظ الخدمة ثم تنام قبل فتح النافذة.
+  check('★ ثلاث محاولات استيقاظ صباحي (لا نقطة فشل واحدة)', ['45 4 * * *', '5 5 * * *', '25 5 * * *'].every((c) => ka.includes(`cron: "${c}"`)));
+  check('★ لا إيقاظ قبل فتح النافذة (ينتهي بتحذير بلا طلب)', ka.includes('لا إيقاظ مبكر') && /waited.*-ge 80/.test(ka));
+  check('★ التشغيل اليدوي يبقى قادراً على الإيقاظ', ka.includes("github.event.schedule != '*/10 5-19 * * *'"));
+  check('★ كل جداول النبضة داخل 04..19 UTC', [...ka.matchAll(/cron:\s*"([^"]+)"/g)].map((m) => m[1]).every((c) => {
+    const hour = c.split(/\s+/)[1];
+    return hour.split(',').every((part) => {
+      const range = /^(\d+)-(\d+)$/.exec(part);
+      if (range) return Number(range[1]) >= 4 && Number(range[2]) <= 19;
+      const n = Number(part);
+      return Number.isFinite(n) && n >= 4 && n <= 19;
+    });
+  }));
   const drift = read('.github/workflows/deploy-drift-watchdog.yml');
   check('★ حارس الانحراف لا يوقظ ليلاً', drift.includes('cron: "*/30 5-19 * * *"') && !drift.includes('5-20'));
+  // 2027-01-01: نفس /api/health حمل 2.5 ساعة في لقطة الدورة و4.8 في المؤشر الحيّ.
+  check('★ لقطة حصة الدورة تحمل طابعها (لا رقمان بلا تمييز)', read('engine/ops/dailyCycle.ts').includes('asOf?: string | null') && srv.includes('quotaAsOf: view.quota?.asOf ?? null') && srv.includes('asOf: new Date().toISOString(),'));
+  check('★ التطبيع يحفظ طابع اللقطة', read('engine/ops/dailyCycle.ts').includes('asOf: isIso(r.quota.asOf) ? r.quota.asOf : null'));
 
   console.log('\n' + '='.repeat(64));
   if (failures.length) { console.error(`FAILED: ${failures.length} — passed ${passed}`); for (const f of failures) console.error('  ✗ ' + f); process.exit(1); }

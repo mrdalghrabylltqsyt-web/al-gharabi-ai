@@ -3704,7 +3704,7 @@ add('watcher-advisory-not-authority',
     const wf = read(wfPath);
     const crons = [...wf.matchAll(/cron:\s*["']?([^"'\n]+)["']?/g)].map((m) => m[1].trim());
     if (crons.length === 0) return false;
-    const allowed = ['*/10 5-19 * * *', '45 4 * * *'];
+    const allowed = ['*/10 5-19 * * *', '45 4 * * *', '5 5 * * *', '25 5 * * *'];
     const allExpected = crons.every((c) => allowed.includes(c));
     const hasDaytime = crons.includes('*/10 5-19 * * *');
     const hasMorningWake = crons.includes('45 4 * * *');
@@ -3861,6 +3861,29 @@ add('watcher-advisory-not-authority',
       && drift.includes('cron: "*/30 5-19 * * *"')
       && !drift.includes('*/30 5-20');
   })(), 'لا نبضة ولا فحص انحراف بين 20:00 و04:59 UTC (نوم Render الحقيقي)');
+
+  // 2027-01-01: GitHub أسقط كل التشغيلات المجدولة (صفر في اليوم، 3 من 90 قبله) فلم
+  // يستيقظ الموظف في 08:00. لا ضمان من cron المجاني، لكن ثلاث محاولات داخل أول 25
+  // دقيقة ترفع الفرصة، ومنع الإيقاظ المبكر يمنع إهدار المحاولة (الخدمة تستيقظ ثم تنام
+  // قبل فتح النافذة). لا نبضة ليلية جديدة: كل الجداول داخل 04..19 UTC.
+  add('daily-cycle-morning-wake-redundant-and-not-early', (() => {
+    const ka = read('.github/workflows/keep-alive.yml');
+    const morning = ['45 4 * * *', '5 5 * * *', '25 5 * * *'].every((c) => ka.includes(`cron: "${c}"`));
+    const guard = ka.includes('لا إيقاظ مبكر') && /waited.*-ge 80/.test(ka);
+    const dispatchStillWakes = ka.includes("github.event.schedule != '*/10 5-19 * * *'");
+    return morning && guard && dispatchStillWakes;
+  })(), 'الاستيقاظ الصباحي ثلاث محاولات (04:45/05:05/05:25 UTC) ولا طلب قبل فتح النافذة — لا نبضة ليلية');
+
+  // 2027-01-01: نفس الاستجابة حملت رقمين للحصة (2.5 في لقطة الدورة و4.8 في المؤشر الحيّ)
+  // بلا تمييز. اللقطة تحمل طابعها الآن، فيعرف القارئ أيّ الرقمين لحظي.
+  add('daily-cycle-quota-snapshot-timestamped', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const srv = read('server.ts');
+    return src.includes('asOf?: string | null')
+      && src.includes('asOf: isIso(r.quota.asOf) ? r.quota.asOf : null')
+      && srv.includes('asOf: new Date().toISOString(),')
+      && srv.includes('quotaAsOf: view.quota?.asOf ?? null');
+  })(), 'حصة الدورة لقطة محفوظة بطابع زمني، مفصولة عن مؤشر الحصة الحيّ في نفس /api/health');
 
   // حارس انحراف النشر: خطوة إنشاء التذكرة تستخدم gh CLI بلا actions/checkout، فيجب
   // ضبط GH_REPO وإلا يفشل gh ("not a git repository") ويفشل الحارس صامتاً بلا إشعار —

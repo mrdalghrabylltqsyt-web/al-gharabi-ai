@@ -23,7 +23,7 @@
 تنبيه المالك البريدي مفعَّل كل 30 دقيقة (B1)، وفوري عبر Telegram عند ضبط `OWNER_TELEGRAM_CHAT_ID` ·
 لوحة «جاهزية البيع» أعلى مركز القيادة (`/api/control/sales-readiness`).
 
-**الأعداد الحالية:** `npm test` = 269 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة + مجموعة دورة اليوم + عقد أمر ignore في Netlify) · `final-audit` = 2120 فحصاً.
+**الأعداد الحالية:** `npm test` = 269 أمر تشغيل في السلسلة (منها 6 مجموعات مالية + 5 مجموعات الرحلة التجارية + مجموعتا حقيقة حالة المنصة + مجموعة دورة اليوم + عقد أمر ignore في Netlify) · `final-audit` = 2122 فحصاً.
 
 **صدق حصة Render + بوابة الأولويات + دليل قراءة يوتيوب (2026-12-31، Issue #251):** ثلاثة أعطال
 إنتاجية مُثبتة في الشاشة (الحارس 79% · الخطة 98% render:critical · يوتيوب بلا نشاط حديث) أُصلحت من الجذر:
@@ -81,13 +81,31 @@ ACTIVE مع `lastReconciledAt` من التقرير المحفوظ). النشر �
 **حالة العقل المركزي في التقرير:** `brainLastCycleAt` + `brainCycleAfterWake` من
 `brainRuntimeState.lastCycleCompletedAt` — لا ادعاء استئناف بلا دورة مسجّلة (النص: «لم تكتمل لحظة
 التقرير» أو «لا دليل»).
-**حدود الصدق المعلنة:** سبب إيقاظ 05:14 وسبب إنذار UptimeRobot الساعة 02:20Z (داخل النوم المخطّط)
-**غير مثبتين** من داخل التطبيق: لا Render API ولا UptimeRobot API متاحان، ولا سجلات Render. المثبت:
+**حدود الصدق المعلنة:** سبب إيقاظ 05:14 وسبب إنذار UptimeRobot ~02:20Z **غير مثبتين** من داخل
+التطبيق: لا Render API ولا UptimeRobot API متاحان، ولا سجلات Render. وتوقيت الإنذار يقع داخل النافذة
+الهادئة المخطّطة، **لكن لا يجوز نسبته إلى نوم الخدمة**: ساعات التشغيل الملاحَظة تُثبت تشغيلاً خارج
+الجدول في الساعات الأولى (بدقة 30 دقيقة لا تحدّد اللحظة)، فقد كانت العملية حيّة قرب ذلك الوقت. المثبت:
 الإقلاع، والاستئناف، وأن GitHub Actions لم يعمل، وأن الخدمة كانت حيّة داخل النوم. لا يُنسب الانقطاع
-إلى «انهيار» بلا دليل، ولا يُنفى بلا دليل.
-الاختبارات: `test:daily-cycle` (130) + 5 فحوص `daily-cycle-report-no-stale-completion`/
+إلى «انهيار» بلا دليل، ولا يُنفى بلا دليل. **إجراء المالك الوحيد الذي يحسم الأمر:** تصدير أحداث
+المراقب (أي مراقب، أي رابط، زمن الاستجابة) وضبط نافذة صيانة 23:00–08:00 بغداد.
+**استكمال 2027-01-01 (بعد الحادثة):** (أ) **الاستيقاظ لم يبقَ محاولة واحدة:** `keep-alive.yml` صار
+ثلاث محاولات داخل أول 25 دقيقة من النافذة (`45 4`/`5 5`/`25 5` UTC = 07:45/08:05/08:25 بغداد)، وكل
+محاولة idempotent تنتظر 08:00 ثم توقظ وتتحقق؛ **وممنوع الإيقاظ المبكر**: تشغيل يبدأ قبل 08:00 بأكثر
+من 20 دقيقة ينتهي بتحذير **بلا طلب**، لأن الإيقاظ المبكر يوقظ الخدمة ثم تنام قبل فتح النافذة فتهدر
+المحاولة. لا نبضة ليلية جديدة (كل الجداول داخل 04..19 UTC). هذا يرفع الفرصة فقط ولا يضمن 08:00 —
+**الضمان المجاني الوحيد بيد المالك: مراقب خارجي (UptimeRobot) يضرب الخدمة كل 5 د داخل نافذة العمل
+مع نافذة صيانة 23:00–08:00 بغداد** (فلا إنذار كاذب داخل النوم، ولا اعتماد على cron وحده).
+(ب) **حصة الدورة صارت لقطة موقّعة الزمن:** `/api/health` كان يحمل `dailyCycle.quota.renderHoursThisMonth=2.5`
+(لقطة نقطة التفتيش وقت الاستئناف) و`freeTierUsage.renderUptime.detail.observedHours=4.8` (حيّ) بلا
+تمييز — رقمان بالاسم نفسه. الآن `QuotaSnapshot.asOf` يُحفظ مع اللقطة ويُعلن في `quotaAsOf` وتُظهره
+اللوحة «لقطة محفوظة عند …». **قاعدة: كل رقم محفوظ يُعلن لحظته، ولا يُقرأ كرقم لحظي.**
+(ج) **حذف ملف اختبار مكرر بالخطأ:** `engine/tests/tiktok.conector.test.ts` (725 سطراً، نسخة حرفية من
+`tiktok.connector.test.ts` القديم) أُضيف سهواً في الجلسة السابقة وغير مربوط بأي أمر `npm` — حُذف.
+**قاعدة: لا يُضاف ملف اختبار غير موصول بسلسلة `npm test`.**
+الاختبارات: `test:daily-cycle` (139) + 7 فحوص `daily-cycle-report-no-stale-completion`/
 `daily-cycle-report-wake-delay-separated`/`daily-cycle-recovery-single-run-per-sleep`/
-`daily-cycle-off-schedule-declared`/`daily-cycle-report-brain-evidence` في final-audit.
+`daily-cycle-off-schedule-declared`/`daily-cycle-report-brain-evidence`/
+`daily-cycle-morning-wake-redundant-and-not-early`/`daily-cycle-quota-snapshot-timestamped` في final-audit.
 
 **نافذة العمل 08:00–23:00 بغداد + نوم ليلي + استئناف صباحي متحقق (Issue #246، 2026-12-30):**
 قرار المالك: الموظف يعمل 08:00 → 23:00 بتوقيت بغداد (05:00 → 20:00 UTC) وينام 9 ساعات، وكل صباح
@@ -658,7 +676,7 @@ npm install
 npm run dev            # tsx server.ts
 npm run lint           # tsc --noEmit
 npm run build          # vite build + esbuild server.ts -> dist/server.cjs
-npm run final-audit    # node final-audit.mjs (2120 فحصاً)
+npm run final-audit    # node final-audit.mjs (2122 فحصاً)
 npm test               # storage + engine + auth + ... + db + runtime
 ```
 - التشغيل الإنتاجي: `PORT=4517 NODE_ENV=production APP_URL=http://localhost:4517 node dist/server.cjs`
