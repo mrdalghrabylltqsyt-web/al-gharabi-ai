@@ -34,6 +34,25 @@ export const QUIET_HOURS_EXPECTED = 9;
  */
 export const MIN_OFFLINE_FOR_RECOVERY_MS = 60 * MIN_MS;
 
+/**
+ * هامش «الاستيقاظ في موعده»: أقل من هذه الدقائق بعد نهاية النافذة الهادئة يُعد
+ * التزاماً بالموعد (زمن الإقلاع البارد نفسه). ما فوقه تأخر معلن لا يُخفى.
+ */
+export const WAKE_DELAY_TOLERANCE_MINUTES = 3;
+
+/** أقل مدة رصد حياة خارج الجدول تُعلن — دونها قد تكون لقطة إغلاق النافذة نفسها. */
+export const OFF_SCHEDULE_MIN_MINUTES = 10;
+
+/** حكم زمني واحد يفصل النوم المخطّط عن تأخر الاستيقاظ عن استيقاظ غير مخطّط. */
+export type MorningVerdict = 'planned_sleep' | 'wake_delayed' | 'woke_during_quiet' | 'unknown';
+
+export const MORNING_VERDICT_LABELS_AR: Record<MorningVerdict, string> = {
+  planned_sleep: 'نوم مخطّط ثم استيقاظ في موعده — لا عطل.',
+  wake_delayed: 'استيقاظ متأخر بعد نهاية النافذة الهادئة: الخدمة كانت غير متاحة داخل نافذة العمل — تأخير إيقاظ معلن، لا انهيار مُثبت.',
+  woke_during_quiet: 'استيقاظ داخل النافذة الهادئة (غير مخطّط) — راجع سببه.',
+  unknown: 'لا دليل زمني كافٍ — لا حكم.',
+};
+
 /** سقوف الاستئناف الصباحي — تحفظ الحصص المجانية من اندفاع واحد عند الفتح. */
 export const RECOVERY_LIMITS = Object.freeze({
   /** دورة استيعاب واحدة لكل منصة (لا حلقات متتابعة تستهلك الحصة). */
@@ -198,6 +217,12 @@ export interface QuotaSnapshot {
   renderLimitHours: number;
   renderBasis: 'estimated' | 'measured';
   noteAr: string;
+  /**
+   * لحظة أخذ اللقطة. اللقطة تُحفظ في نقطة التفتيش وتشيخ، بينما مؤشّر الحصة الحيّ
+   * في `/api/health` يُحسب لكل طلب — بلا هذا الطابع يظهر رقمان مختلفان بالاسم نفسه
+   * (2.5 مقابل 4.8 ساعة) ولا يعرف القارئ أيّهما الآن.
+   */
+  asOf?: string | null;
 }
 
 export interface MorningReport {
@@ -215,6 +240,21 @@ export interface MorningReport {
   unprocessedIntervalMinutes?: number | null;
   recoveryStartedAt?: string | null;
   recoveryCompletedAt?: string | null;
+  /** مدة الاستعادة الفعلية (بدء الاستئناف → اكتماله) بالثواني. */
+  recoveryDurationSeconds?: number | null;
+  /** دقائق تأخر الاستيقاظ بعد نهاية النافذة الهادئة المخطّطة (0 = في موعده). */
+  wakeDelayMinutes?: number | null;
+  /** حكم زمني واحد: نوم مخطّط / تأخر إيقاظ / استيقاظ داخل النوم / بلا دليل. */
+  verdict?: MorningVerdict;
+  verdictAr?: string;
+  /** آخر لحظة رُصدت فيها العملية حيّة **بعد** إغلاق النافذة (دليل تشغيل خارج الجدول). */
+  offScheduleObservedUntil?: string | null;
+  offScheduleMinutes?: number | null;
+  offScheduleNoteAr?: string | null;
+  /** آخر دورة مكتملة للعقل المركزي كما رُئيت لحظة التقرير (لقطة، لا ادعاء). */
+  brainLastCycleAt?: string | null;
+  /** هل أكمل العقل دورة **بعد** الاستيقاظ المتحقق؟ null = لا دليل. */
+  brainCycleAfterWake?: boolean | null;
   lastActivityAt?: string | null;
   platforms: Array<{
     platform: string;
@@ -335,6 +375,7 @@ export function normalizeDailyCheckpoint(raw: unknown, nowIso: string): DailyChe
         renderLimitHours: Number.isFinite(Number(r.quota.renderLimitHours)) && Number(r.quota.renderLimitHours) > 0 ? Number(r.quota.renderLimitHours) : 750,
         renderBasis: r.quota.renderBasis === 'measured' ? 'measured' as const : 'estimated' as const,
         noteAr: String(r.quota.noteAr || base.quota.noteAr).slice(0, 400),
+        asOf: isIso(r.quota.asOf) ? r.quota.asOf : null,
       }
     : base.quota;
   return {
@@ -394,6 +435,17 @@ export function tryAcquireRecoveryLease(
 
 export function recoveryLeaseHeld(checkpoint: DailyCheckpoint, nowMs: number): boolean {
   return Boolean(checkpoint.lease && !isLeaseStale(checkpoint.lease, nowMs));
+}
+
+/**
+ * هل أُنجز استئناف هذه النومة فعلاً؟ الهوية هي **آخر نقطة تفتيش** لا الوقت: إعادة تشغيل
+ * الخادم أثناء الاستئناف (أو بعده قبل حفظ `lastReconciledAt`) كانت تُنتج نوبة ثانية
+ * وتقريراً/تنبيهاً مكرراً لنفس النومة. تقرير محفوظ لنفس نقطة التفتيش = لا تكرار.
+ */
+export function recoveryAlreadyReportedFor(checkpoint: DailyCheckpoint, shutdownAt: string | null): boolean {
+  if (!shutdownAt) return false;
+  const all = [checkpoint.recovery.lastReport, ...(checkpoint.recovery.reports || [])];
+  return all.some((r) => Boolean(r && r.shutdownAt && r.shutdownAt === shutdownAt));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -534,6 +586,13 @@ export interface MorningReportInput {
   ownerActions: string[];
   /** النافذة الهادئة المخطّطة (تُحسب من الجدول في الخادم) — لفصلها عن فجوة آخر نقطة تفتيش. */
   quiet?: QuietInterval | null;
+  /**
+   * آخر لحظة محفوظة رُصدت فيها العملية حيّة (لقطة مؤشر الحصة المحفوظة قبل الإقلاع).
+   * إن وقعت **بعد** إغلاق النافذة فهي دليل على تشغيل خارج الجدول يُعلن ولا يُخفى.
+   */
+  lastOffScheduleAliveAt?: string | null;
+  /** آخر دورة مكتملة للعقل المركزي (حقيقي من حالة التشغيل، لا تقدير). */
+  brainLastCycleAt?: string | null;
 }
 
 export function buildMorningReport(input: MorningReportInput): MorningReport {
@@ -550,6 +609,38 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
   const unprocessedIntervalMinutes = Number.isFinite(shutdownMs) && Number.isFinite(recoveryStartMs) && recoveryStartMs > shutdownMs
     ? Math.round((recoveryStartMs - shutdownMs) / MIN_MS)
     : null;
+  // الصدق الزمني: اكتمال أقدم من البدء ليس دليلاً على هذه النوبة (بقايا نوبة سابقة في
+  // checkpoint محفوظ) — يُعلن غير مسجّل بدل تقرير «اكتمل قبل أن يبدأ».
+  const recoveryDoneRawMs = input.checkpoint.recovery.completedAt ? Date.parse(input.checkpoint.recovery.completedAt) : NaN;
+  const recoveryDoneMs = Number.isFinite(recoveryDoneRawMs) && Number.isFinite(recoveryStartMs) && recoveryDoneRawMs >= recoveryStartMs
+    ? recoveryDoneRawMs
+    : NaN;
+  const recoveryCompletedAt = Number.isFinite(recoveryDoneMs) ? input.checkpoint.recovery.completedAt ?? null : null;
+  const recoveryDurationSeconds = Number.isFinite(recoveryDoneMs)
+    ? Math.max(0, Math.round((recoveryDoneMs - recoveryStartMs) / 1000))
+    : null;
+  // تأخر الاستيقاظ: من نهاية النافذة الهادئة إلى لحظة التحقق الفعلي. منفصل تماماً عن
+  // طول النافذة المخطّطة وعن فجوة نقطة التفتيش — ثلاثة أرقام لا رقم واحد.
+  const wakeDelayMinutes = Number.isFinite(startupMs) && quiet
+    ? Math.max(0, Math.round((startupMs - quiet.endMs) / MIN_MS))
+    : null;
+  const verdict: MorningVerdict = (() => {
+    if (!Number.isFinite(startupMs) || !Number.isFinite(shutdownMs) || startupMs <= shutdownMs) return 'unknown';
+    if (quiet && startupMs < quiet.endMs) return startupMs >= quiet.startMs ? 'woke_during_quiet' : 'planned_sleep';
+    return (wakeDelayMinutes ?? 0) >= WAKE_DELAY_TOLERANCE_MINUTES ? 'wake_delayed' : 'planned_sleep';
+  })();
+  // تشغيل خارج الجدول: لقطة محفوظة تثبت أن العملية كانت حيّة بعد إغلاق النافذة.
+  const offAliveMs = input.lastOffScheduleAliveAt ? Date.parse(input.lastOffScheduleAliveAt) : NaN;
+  const offScheduleObserved = Boolean(quiet)
+    && Number.isFinite(offAliveMs)
+    && offAliveMs > (quiet as QuietInterval).startMs + OFF_SCHEDULE_MIN_MINUTES * MIN_MS
+    && offAliveMs < (quiet as QuietInterval).endMs;
+  const offScheduleMinutes = offScheduleObserved ? Math.round((offAliveMs - (quiet as QuietInterval).startMs) / MIN_MS) : null;
+  // العقل المركزي: هل أكمل دورة **بعد** الاستيقاظ؟ دليل من وقت دورة حقيقي، لا ادعاء تشغيل.
+  const brainLastCycleMs = input.brainLastCycleAt ? Date.parse(input.brainLastCycleAt) : NaN;
+  const brainCycleAfterWake = Number.isFinite(brainLastCycleMs) && Number.isFinite(startupMs)
+    ? brainLastCycleMs >= startupMs
+    : null;
   const decisions = input.publishDecisions.slice(0, RECOVERY_LIMITS.maxPublishReconciliations);
   const missed = decisions.filter((d) => d.action !== 'not_due' && d.action !== 'already_published').length;
   const rescheduled = decisions.filter((d) => d.action === 'reschedule').length;
@@ -561,6 +652,18 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
   ];
   if (input.platforms.some((p) => p.catchUp === 'failed')) limitations.push('منصة أو أكثر تعذّر استرجاعها هذه الدورة — تُعاد في الدورة التالية بلا إعلان نجاح.');
   if (input.quotaMonthReset) limitations.push('تغيّر شهر الحصة أثناء الانقطاع: أرقام الحصة أدناه لقطة لحظة الاستئناف لا مجموع الشهر السابق.');
+  if (verdict === 'wake_delayed') {
+    limitations.push('تأخر الاستيقاظ معلن: جدولة GitHub Actions المجانية قد تتأخر أو تُسقط التشغيل، والاستيقاظ يحتاج طلباً وارداً — لا ضمان لموعد 08:00 بالضبط.');
+  }
+  if (verdict === 'woke_during_quiet') limitations.push('استيقاظ داخل النافذة الهادئة (غير مخطّط): السبب غير مُثبت من داخل التطبيق — يحتاج سجل المزوّد.');
+  if (offScheduleMinutes != null) {
+    limitations.push(`تشغيل خارج الجدول: رُصدت العملية حيّة بعد إغلاق النافذة (${offScheduleMinutes} دقيقة بعد بدء النوم) — هذه الدقائق داخل الساعات الملاحَظة ولا تُحتسب نومًا.`);
+  }
+  // التأخر الزمني إجراء مالك صريح يُشتق من الأرقام نفسها (مصدر واحد، بلا تكرار في الخادم).
+  const ownerActions = [...input.ownerActions];
+  if (verdict === 'wake_delayed' && wakeDelayMinutes != null) {
+    ownerActions.push(`تأخر الاستيقاظ ${wakeDelayMinutes} دقيقة بعد نهاية النافذة الهادئة: تحقّق من جدولة النبضة (GitHub Actions قد يتأخر أو يُسقط التشغيل) ومن وجود طلب وارد يوقظ الخدمة.`);
+  }
   return {
     id: `morning-${new Date(input.nowMs).toISOString().replace(/[:.]/g, '-')}`,
     generatedAt: new Date(input.nowMs).toISOString(),
@@ -572,7 +675,18 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
     quietWindowEndAt: quiet ? new Date(quiet.endMs).toISOString() : null,
     unprocessedIntervalMinutes,
     recoveryStartedAt: input.checkpoint.recovery.startedAt ?? null,
-    recoveryCompletedAt: input.checkpoint.recovery.completedAt ?? null,
+    recoveryCompletedAt,
+    recoveryDurationSeconds,
+    wakeDelayMinutes,
+    verdict,
+    verdictAr: MORNING_VERDICT_LABELS_AR[verdict],
+    offScheduleObservedUntil: offScheduleMinutes != null ? input.lastOffScheduleAliveAt ?? null : null,
+    offScheduleMinutes,
+    offScheduleNoteAr: offScheduleMinutes != null
+      ? 'آخر لقطة محفوظة تُثبت أن العملية كانت حيّة بعد إغلاق النافذة (قد تتأخر اللقطة حتى ~30 دقيقة). زمن التشغيل خارج الجدول يُحتسب ضمن الساعات الملاحَظة، فلا يُقدَّم النوم المخطّط كله انقطاعاً.'
+      : null,
+    brainLastCycleAt: Number.isFinite(brainLastCycleMs) ? input.brainLastCycleAt ?? null : null,
+    brainCycleAfterWake,
     lastActivityAt: input.checkpoint.lastActiveAt ?? null,
     platforms: input.platforms,
     recovered: input.recovered,
@@ -585,7 +699,7 @@ export function buildMorningReport(input: MorningReportInput): MorningReport {
     unrecoverableGaps: input.unrecoverableGaps,
     quota: input.quota,
     quotaResetDetected: input.quotaMonthReset,
-    ownerActions: [...new Set(input.ownerActions.filter(Boolean))],
+    ownerActions: [...new Set(ownerActions.filter(Boolean))],
     limitationsAr: limitations,
   };
 }
@@ -606,8 +720,27 @@ export function morningReportLinesAr(report: MorningReport): string[] {
   // الصدق: هذه فجوة آخر نقطة تفتيش → الاستيقاظ، وقد تكون أقصر من النافذة المخطّطة
   // إن حدث نشر/إعادة تشغيل أثناء النوم. لا تُقدَّم على أنها كامل الانقطاع المخطّط.
   lines.push(`آخر نقطة تفتيش ← الاستيقاظ: ${report.offlineMinutes == null ? 'غير معروفة' : `${report.offlineMinutes} دقيقة`} (ليست كامل النافذة الهادئة)`);
+  // أربعة أرقام منفصلة: النوم المخطّط · تأخر الاستيقاظ · مدة الاستعادة · أي تشغيل خارج الجدول.
+  if (report.wakeDelayMinutes != null) {
+    lines.push(report.wakeDelayMinutes > 0
+      ? `تأخر الاستيقاظ بعد نهاية النافذة الهادئة: ${report.wakeDelayMinutes} دقيقة (الخدمة كانت غير متاحة داخل نافذة العمل)`
+      : 'الاستيقاظ في موعده: بلا تأخر بعد نهاية النافذة الهادئة');
+  }
+  if (report.verdict) lines.push(`الحكم: ${report.verdictAr || report.verdict}`);
   if (report.recoveryStartedAt || report.recoveryCompletedAt) {
-    lines.push(`بدأ الاستئناف: ${stamp(report.recoveryStartedAt)} · اكتمل: ${stamp(report.recoveryCompletedAt)}`);
+    const dur = report.recoveryDurationSeconds != null ? ` (${report.recoveryDurationSeconds} ثانية)` : '';
+    lines.push(`بدأ الاستئناف: ${stamp(report.recoveryStartedAt)} · اكتمل: ${stamp(report.recoveryCompletedAt)}${dur}`);
+  }
+  if (report.offScheduleMinutes != null) {
+    lines.push(`تشغيل خارج الجدول: رُصدت العملية حيّة حتى ${stamp(report.offScheduleObservedUntil)} (${report.offScheduleMinutes} دقيقة بعد بدء النوم) — تُحتسب ضمن الساعات الملاحَظة`);
+  }
+  // العقل المركزي: لقطة لحظة التقرير — الدورة الأولى بعد الاستيقاظ قد تقع بعد التقرير.
+  if (report.brainCycleAfterWake === true) {
+    lines.push(`العقل المركزي: أكمل دورة بعد الاستيقاظ (${stamp(report.brainLastCycleAt)})`);
+  } else if (report.brainCycleAfterWake === false) {
+    lines.push(`العقل المركزي: أول دورة بعد الاستيقاظ لم تكتمل لحظة التقرير (آخر دورة مكتملة: ${stamp(report.brainLastCycleAt)}) — تُرى في /api/health`);
+  } else {
+    lines.push('العقل المركزي: لا دليل على دورة بعد الاستيقاظ (غير متاح) — لا ادعاء تشغيل');
   }
   if (report.unprocessedIntervalMinutes != null) {
     lines.push(`الفترة غير المعالجة (آخر نقطة تفتيش → بدء الاستئناف): ${report.unprocessedIntervalMinutes} دقيقة`);

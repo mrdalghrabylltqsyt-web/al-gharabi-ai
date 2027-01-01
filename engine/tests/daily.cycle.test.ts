@@ -26,6 +26,7 @@ import {
   normalizeDailyCheckpoint,
   orderRecoveryWork,
   phaseAllowsPeriodicWork,
+  recoveryAlreadyReportedFor,
   phaseBlocksPublishing,
   RECOVERY_PRIORITIES,
   RECOVERY_LIMITS,
@@ -134,6 +135,12 @@ function main(): void {
   check('★ مؤشر المزامنة يُحفظ بمعرّفه', roundTrip.cursors[0]?.lastExternalId === 'c-1');
   check('★ إيصال النشر يُحفظ (منع نشر مزدوج)', roundTrip.receipts[0]?.providerPostId === 'fb-1');
   check('★ الحمل المعلّق يُحفظ كاملاً', roundTrip.pending.scheduledPosts === 1 && roundTrip.pending.uncertainOperations === 1);
+  // 2027-01-01: /api/health حمل 2.5 ساعة (لقطة) و4.8 (حيّ) بالاسم نفسه. الطابع يفصلهما.
+  const quotaWithStamp = normalizeDailyCheckpoint({ ...fresh, quota: { renderHoursThisMonth: 2.5, renderLimitHours: 750, renderBasis: 'estimated', noteAr: 'x', asOf: '2027-01-01T05:14:34.000Z' } }, nowIso);
+  check('★ طابع لقطة الحصة يُحفظ', quotaWithStamp.quota.asOf === '2027-01-01T05:14:34.000Z');
+  const quotaNoStamp = normalizeDailyCheckpoint({ ...fresh, quota: { renderHoursThisMonth: 2.5, renderLimitHours: 750, renderBasis: 'estimated', noteAr: 'x' } }, nowIso);
+  check('★ لقطة قديمة بلا طابع ⇒ null (لا طابع مخترع)', quotaNoStamp.quota.asOf === null);
+  check('★ طابع تالف ⇒ null', normalizeDailyCheckpoint({ ...fresh, quota: { ...fresh.quota, asOf: 'not-a-date' } }, nowIso).quota.asOf === null);
 
   group('3ب) قفل الاستئناف: لا تشغيل مزدوج، ويُستردّ بعد تعطّل');
   const t0 = at('2026-12-22T05:30:00Z');
@@ -257,6 +264,102 @@ function main(): void {
   }
 
   // -------------------------------------------------------------------------
+  // 5ج) حادثة الإنتاج 2027-01-01: التقرير أعلن «اكتمل» قبل «بدأ»، ولم يفصل تأخر
+  // الاستيقاظ عن النوم المخطّط، ولم يُعلن أن العملية كانت حيّة داخل النافذة الهادئة.
+  // الأرقام أدناه من /api/health الحقيقي صباح ذلك اليوم.
+  group('5ج) صدق تقرير الاستئناف: اكتمال مسبق + تأخر استيقاظ + تشغيل خارج الجدول');
+  {
+    const quiet = { startMs: Date.parse('2026-12-31T20:00:00.000Z'), endMs: Date.parse('2027-01-01T05:00:00.000Z'), ongoing: false };
+    const prodCheckpoint: DailyCheckpoint = {
+      ...fresh,
+      phase: 'RECONCILING',
+      lastQuiescedAt: '2026-12-31T20:00:00.504Z',
+      lastWakeVerifiedAt: '2027-01-01T05:14:34.411Z',
+      recovery: {
+        ...fresh.recovery,
+        attempt: 2,
+        startedAt: '2027-01-01T05:14:34.356Z',
+        // بقايا نوبة الأمس — هذا بالضبط ما ظهر في التقرير الإنتاجي.
+        completedAt: '2026-12-31T05:00:11.931Z',
+      },
+    };
+    const base = {
+      nowMs: Date.parse('2027-01-01T05:14:43.420Z'),
+      checkpoint: prodCheckpoint,
+      platforms: [], recovered: { messages: 0, comments: 0, seriousBuyers: 0, processed: 0 },
+      pending: { inquiries: 0, comments: 67, scheduledPosts: 0, uncertainOperations: 0 },
+      duplicatesPrevented: 0, publishDecisions: [], uncertainPublishing: 0, unrecoverableGaps: [],
+      quota: { renderHoursThisMonth: 2.5, renderLimitHours: 750, renderBasis: 'estimated' as const, noteAr: '' },
+      quotaMonthReset: false, ownerActions: [] as string[], quiet,
+    };
+    const stale = buildMorningReport(base);
+    check('★ اكتمال أقدم من البدء لا يُعرض كدليل (لا «اكتمل قبل أن يبدأ»)', stale.recoveryCompletedAt === null, String(stale.recoveryCompletedAt));
+    check('★ النوم المخطّط 540 دقيقة يبقى منفصلاً', stale.plannedQuietMinutes === 540, String(stale.plannedQuietMinutes));
+    check('★ فجوة آخر نقطة تفتيش ← الاستيقاظ = 555 دقيقة', stale.offlineMinutes === 555, String(stale.offlineMinutes));
+    check('★ تأخر الاستيقاظ معلن = 15 دقيقة بعد نهاية النافذة', stale.wakeDelayMinutes === 15, String(stale.wakeDelayMinutes));
+    check('★ الحكم = تأخر إيقاظ (لا نوم مخطّط ولا انهيار)', stale.verdict === 'wake_delayed', String(stale.verdict));
+    check('★ الحكم يُترجم عربياً بلا ادعاء عطل', Boolean(stale.verdictAr && stale.verdictAr.includes('تأخير إيقاظ')));
+    check('★ مدة الاستعادة غير معروفة بلا اكتمال (لا صفر مخترع)', stale.recoveryDurationSeconds === null);
+    check('★ التأخر يُنتج إجراء مالك صريحاً', stale.ownerActions.some((a) => a.includes('تأخر الاستيقاظ 15')));
+    check('★ قيود التقرير تذكر أن جدولة GitHub لا تضمن الموعد', stale.limitationsAr.some((l) => l.includes('GitHub Actions')));
+    const staleLines = morningReportLinesAr(stale);
+    check('★ الأسطر تعرض التأخر والحكم صراحةً', staleLines.some((l) => l.includes('تأخر الاستيقاظ بعد نهاية النافذة الهادئة: 15')) && staleLines.some((l) => l.includes('الحكم:')));
+    check('★ لا سطر يدّعي اكتمالاً في تاريخ سابق', !staleLines.some((l) => l.includes('اكتمل: 2026-12-31')));
+
+    // نفس النوبة لكن الاكتمال الحقيقي بعد البدء ⇒ مدة استعادة حقيقية.
+    const done = buildMorningReport({
+      ...base,
+      checkpoint: { ...prodCheckpoint, recovery: { ...prodCheckpoint.recovery, completedAt: '2027-01-01T05:14:43.420Z' } },
+    });
+    check('★ اكتمال بعد البدء ⇒ مدة الاستعادة بالثواني', done.recoveryDurationSeconds === 9, String(done.recoveryDurationSeconds));
+    check('★ الاكتمال الصحيح يُعرض كما هو', done.recoveryCompletedAt === '2027-01-01T05:14:43.420Z');
+
+    // استيقاظ في موعده (05:00:11) ⇒ نوم مخطّط بلا تأخر.
+    const onTime = buildMorningReport({
+      ...base,
+      checkpoint: { ...prodCheckpoint, lastWakeVerifiedAt: '2027-01-01T05:00:11.000Z', recovery: { ...prodCheckpoint.recovery, startedAt: '2027-01-01T05:00:11.000Z', completedAt: '2027-01-01T05:00:20.000Z' } },
+    });
+    check('★ استيقاظ في موعده ⇒ تأخر 0 وحكم نوم مخطّط', onTime.wakeDelayMinutes === 0 && onTime.verdict === 'planned_sleep', `${onTime.wakeDelayMinutes}/${onTime.verdict}`);
+    check('★ لا إجراء مالك للتأخر حين لا تأخر', !onTime.ownerActions.some((a) => a.includes('تأخر الاستيقاظ')));
+
+    // استيقاظ داخل النافذة الهادئة = غير مخطّط.
+    const duringQuiet = buildMorningReport({
+      ...base,
+      checkpoint: { ...prodCheckpoint, lastQuiescedAt: '2026-12-31T20:00:00.000Z', lastWakeVerifiedAt: '2027-01-01T02:00:00.000Z', recovery: { ...prodCheckpoint.recovery, startedAt: '2027-01-01T02:00:00.000Z' } },
+    });
+    check('★ استيقاظ داخل النافذة الهادئة ⇒ حكم woke_during_quiet', duringQuiet.verdict === 'woke_during_quiet', String(duringQuiet.verdict));
+
+    // تشغيل خارج الجدول: لقطة محفوظة تُثبت حياة العملية بعد إغلاق النافذة (إنتاج: 02:35Z).
+    const offSchedule = buildMorningReport({ ...base, lastOffScheduleAliveAt: '2027-01-01T02:35:00.000Z' });
+    check('★ تشغيل خارج الجدول يُعلن بالدقائق بعد بدء النوم', offSchedule.offScheduleMinutes === 395, String(offSchedule.offScheduleMinutes));
+    check('★ لحظة الرصد تُعرض كما هي', offSchedule.offScheduleObservedUntil === '2027-01-01T02:35:00.000Z');
+    check('★ القيود تعلن أن هذه الدقائق ليست نوماً', (offSchedule.offScheduleNoteAr || '').includes('الساعات الملاحَظة') && offSchedule.limitationsAr.some((l) => l.includes('تشغيل خارج الجدول')));
+    check('★ الأسطر تعرض التشغيل خارج الجدول', morningReportLinesAr(offSchedule).some((l) => l.includes('تشغيل خارج الجدول')));
+    const noEvidence = buildMorningReport({ ...base, lastOffScheduleAliveAt: '2026-12-31T20:05:00.000Z' });
+    check('★ لقطة قريبة من إغلاق النافذة لا تُعدّ تشغيلاً خارج الجدول', noEvidence.offScheduleMinutes === null);
+    const afterQuiet = buildMorningReport({ ...base, lastOffScheduleAliveAt: '2027-01-01T05:14:00.000Z' });
+    check('★ لقطة بعد نهاية النافذة ليست تشغيلاً خارج الجدول', afterQuiet.offScheduleMinutes === null);
+
+    // العقل المركزي: التقرير يقول ما يملكه من دليل فقط.
+    const brainAfter = buildMorningReport({ ...base, brainLastCycleAt: '2027-01-01T05:29:00.000Z' });
+    check('★ العقل أكمل دورة بعد الاستيقاظ ⇒ معلن بدليل', brainAfter.brainCycleAfterWake === true && morningReportLinesAr(brainAfter).some((l) => l.includes('أكمل دورة بعد الاستيقاظ')));
+    const brainBefore = buildMorningReport({ ...base, brainLastCycleAt: '2026-12-31T19:45:00.000Z' });
+    check('★ دورة قديمة لا تُقدَّم كاستئناف للعقل', brainBefore.brainCycleAfterWake === false && morningReportLinesAr(brainBefore).some((l) => l.includes('لم تكتمل لحظة التقرير')));
+    const brainUnknown = buildMorningReport(base);
+    check('★ بلا دليل دورة ⇒ غير متاح بلا ادعاء', brainUnknown.brainCycleAfterWake === null && morningReportLinesAr(brainUnknown).some((l) => l.includes('لا دليل على دورة بعد الاستيقاظ')));
+    // منع تكرار الاستئناف: تقرير محفوظ لنفس نقطة التفتيش = لا نوبة ثانية.
+    const withReport: DailyCheckpoint = {
+      ...prodCheckpoint,
+      lastReconciledAt: null,
+      recovery: { ...prodCheckpoint.recovery, completedAt: '2027-01-01T05:14:43.420Z', lastReport: done, reports: [done] },
+    };
+    check('★ تقرير محفوظ لنفس النومة يمنع استئنافاً مكرراً', recoveryAlreadyReportedFor(withReport, withReport.lastQuiescedAt) === true);
+    check('★ نومة جديدة (نقطة تفتيش أخرى) تستحق استئنافاً', recoveryAlreadyReportedFor(withReport, '2027-01-02T20:00:00.000Z') === false);
+    check('★ بلا نقطة تفتيش ⇒ لا ادعاء تكرار', recoveryAlreadyReportedFor(withReport, null) === false);
+    check('★ بلا تقرير محفوظ ⇒ لا تكرار', recoveryAlreadyReportedFor({ ...prodCheckpoint, recovery: { ...prodCheckpoint.recovery, lastReport: null, reports: [] } }, prodCheckpoint.lastQuiescedAt) === false);
+  }
+
+  // -------------------------------------------------------------------------
   group('6) أولويات المالك + سقوف الاستئناف');
   check('★ الزبون الجاد أولاً', RECOVERY_PRIORITIES[0].id === 'serious_buyers' && RECOVERY_PRIORITIES[1].id === 'unanswered_messages');
   check('★ التحليلات آخراً', RECOVERY_PRIORITIES[RECOVERY_PRIORITIES.length - 1].id === 'analytics');
@@ -280,10 +383,36 @@ function main(): void {
   check('★ /api/health يعلن الحالة والنافذة', srv.includes('dailyCycle: (() => {') && srv.includes('activeWindow: activeWindowSnapshot(Date.now(), ACTIVE_WINDOW)'));
   check('★ المسار مضاف لفحص الشاشات', read('engine/ops/engineerProactive.ts').includes("path: '/api/owner/daily-cycle'"));
   check('★ لا نشر بلا موافقة في المصالحة', srv.includes("post.scheduledPublishApproved = false") && srv.includes('SCHEDULED_DURING_SLEEP_NEEDS_OWNER'));
+  // 2027-01-01: التقرير الإنتاجي حمل «اكتمل» من نوبة الأمس. الحارس: تصفير الاكتمال مع كل نوبة.
+  check('★ completedAt يُصفَّر مع كل نوبة استئناف', /startedAt: new Date\(\)\.toISOString\(\), completedAt: null/.test(srv));
+  check('★ وقت الاكتمال يُثبَّت قبل بناء التقرير (مدة استعادة حقيقية)', srv.includes('const completedAtIso = new Date(nowMs).toISOString();') && srv.indexOf('const completedAtIso') < srv.indexOf('const report = buildMorningReport({'));
+  check('★ نوبة واحدة لكل نومة (لا تقرير مكرر بعد إعادة تشغيل)', srv.includes('recoveryAlreadyReportedFor(dailyCycleState, dailyCycleState.lastQuiescedAt)') && srv.includes("res.error === 'ALREADY_REPORTED'"));
+  check('★ دليل التشغيل خارج الجدول يُمرَّر من لقطة الحصة المحفوظة', srv.includes('lastOffScheduleAliveAt: lastObservedAliveBeforeBoot') && srv.includes('lastObservedAliveBeforeBoot = migratedRu.lastAccruedAt'));
+  check('★ /api/health يعلن تأخر الاستيقاظ والحكم', srv.includes('wakeDelayMinutes: view.lastReport.wakeDelayMinutes') && srv.includes('verdict: view.lastReport.verdict'));
+  check('★ التقرير يأخذ وقت دورة العقل من حالته الحقيقية', srv.includes('brainLastCycleAt: brainRuntimeState.lastCycleCompletedAt || null'));
+  check('★ اللوحة تعرض الأرقام الأربعة منفصلة', read('src/components/live/DailyCyclePanel.tsx').includes('تأخر الاستيقاظ') && read('src/components/live/DailyCyclePanel.tsx').includes('الحكم:'));
   const ka = read('.github/workflows/keep-alive.yml');
   check('★ لا نبضة ليلية في keep-alive', !ka.includes('*/10 5-20') && !ka.includes('*/10 0-23') && ka.includes('cron: "*/10 5-19 * * *"'));
+  // 2027-01-01: GitHub أسقط كل التشغيلات المجدولة فلم يستيقظ الموظف في 08:00.
+  // لا ضمان من cron المجاني — لكن ثلاث محاولات ترفع الفرصة، والإيقاظ المبكر ممنوع
+  // لأنه يوقظ الخدمة ثم تنام قبل فتح النافذة.
+  check('★ ثلاث محاولات استيقاظ صباحي (لا نقطة فشل واحدة)', ['45 4 * * *', '5 5 * * *', '25 5 * * *'].every((c) => ka.includes(`cron: "${c}"`)));
+  check('★ لا إيقاظ قبل فتح النافذة (ينتهي بتحذير بلا طلب)', ka.includes('لا إيقاظ مبكر') && /waited.*-ge 80/.test(ka));
+  check('★ التشغيل اليدوي يبقى قادراً على الإيقاظ', ka.includes("github.event.schedule != '*/10 5-19 * * *'"));
+  check('★ كل جداول النبضة داخل 04..19 UTC', [...ka.matchAll(/cron:\s*"([^"]+)"/g)].map((m) => m[1]).every((c) => {
+    const hour = c.split(/\s+/)[1];
+    return hour.split(',').every((part) => {
+      const range = /^(\d+)-(\d+)$/.exec(part);
+      if (range) return Number(range[1]) >= 4 && Number(range[2]) <= 19;
+      const n = Number(part);
+      return Number.isFinite(n) && n >= 4 && n <= 19;
+    });
+  }));
   const drift = read('.github/workflows/deploy-drift-watchdog.yml');
   check('★ حارس الانحراف لا يوقظ ليلاً', drift.includes('cron: "*/30 5-19 * * *"') && !drift.includes('5-20'));
+  // 2027-01-01: نفس /api/health حمل 2.5 ساعة في لقطة الدورة و4.8 في المؤشر الحيّ.
+  check('★ لقطة حصة الدورة تحمل طابعها (لا رقمان بلا تمييز)', read('engine/ops/dailyCycle.ts').includes('asOf?: string | null') && srv.includes('quotaAsOf: view.quota?.asOf ?? null') && srv.includes('asOf: new Date().toISOString(),'));
+  check('★ التطبيع يحفظ طابع اللقطة', read('engine/ops/dailyCycle.ts').includes('asOf: isIso(r.quota.asOf) ? r.quota.asOf : null'));
 
   console.log('\n' + '='.repeat(64));
   if (failures.length) { console.error(`FAILED: ${failures.length} — passed ${passed}`); for (const f of failures) console.error('  ✗ ' + f); process.exit(1); }

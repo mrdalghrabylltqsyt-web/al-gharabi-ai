@@ -550,6 +550,21 @@ async function integrationTests(): Promise<void> {
 
     // --- مصالحة تلقائية للتسليم بلا تدخّل المالك ---
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    // فاصل المصالحة = 1000ms × مضاعف ضغط الاستهلاك (×2 عند watch). وفي أول أيام الشهر
+    // يتجاوز هامش مركز الاستعادة الثابت (60 ساعة = 8%) مسموح الإيقاع فيصير watch، فكان
+    // انتظار ثابت 1600ms يفشل في أول كل شهر بلا عيب في المصالحة نفسها. ننتظر حتى المهلة.
+    const waitForPublishRecord = async (predicate: (r: any) => boolean, timeoutMs = 15000): Promise<any | null> => {
+      const deadline = Date.now() + timeoutMs;
+      let last: any = null;
+      while (Date.now() < deadline) {
+        const h = await (await fetch(`${BASE}/api/platforms/tiktok/publishes`, { headers: auth })).json();
+        last = (h.publishes || []).find((r: any) => r.providerPublishId === lastId()) || last;
+        if (last && predicate(last)) return last;
+        await sleep(400);
+      }
+      return last;
+    };
+    let lastId = () => 'publish_recon_pending';
     group('16b) تكامل: مصالحة تلقائية — لا published بلا تأكيد المزود');
     // سجل بانتظار التسليم: نضع المزود على حالة قيد المعالجة.
     mock.state.publishStatus = 'PROCESSING_UPLOAD';
@@ -560,18 +575,15 @@ async function integrationTests(): Promise<void> {
     const pendingRec = (histPending.publishes || []).find((r: any) => r.providerPublishId === 'publish_recon_pending');
     check('السجل المحفوظ في حالة publishing بلا تسليم', pendingRec?.state === 'publishing' && pendingRec?.delivered === false);
     // دورة مصالحة: المزود ما زال يعالج => يبقى publishing (لا ادعاء).
-    await sleep(1600);
-    const histStill = await (await fetch(`${BASE}/api/platforms/tiktok/publishes`, { headers: auth })).json();
-    const stillRec = (histStill.publishes || []).find((r: any) => r.providerPublishId === 'publish_recon_pending');
-    check('قيد المعالجة => يبقى publishing بلا تسليم', stillRec?.state === 'publishing' && stillRec?.delivered === false);
+    const stillRec = await waitForPublishRecord((r) => typeof r.lastCheckedAt === 'string');
+    check('قيد المعالجة => يبقى publishing بلا تسليم', stillRec?.state === 'publishing' && stillRec?.delivered === false, JSON.stringify(stillRec));
     check('سجل الانتظار استُعلم عنه فعلاً (lastCheckedAt)', typeof stillRec?.lastCheckedAt === 'string');
     // الآن يُعلن المزود PUBLISH_COMPLETE => مصالحة تلقائية تُثبت التسليم بمعرّف المزود.
     mock.state.publishStatus = 'PUBLISH_COMPLETE';
     mock.state.publiclyAvailablePostId = 'video_recon_delivered_1';
-    await sleep(1600);
+    const doneRec = await waitForPublishRecord((r) => r.state === 'published');
     const histDone = await (await fetch(`${BASE}/api/platforms/tiktok/publishes`, { headers: auth })).json();
-    const doneRec = (histDone.publishes || []).find((r: any) => r.providerPublishId === 'publish_recon_pending');
-    check('PUBLISH_COMPLETE => published تلقائياً بلا تدخّل', doneRec?.state === 'published' && doneRec?.delivered === true);
+    check('PUBLISH_COMPLETE => published تلقائياً بلا تدخّل', doneRec?.state === 'published' && doneRec?.delivered === true, JSON.stringify(doneRec));
     check('معرّف المنشور من المزود مثبت في السجل', doneRec?.providerPostId === 'video_recon_delivered_1');
     check('سجل النشر بلا أي سرّ', !JSON.stringify(histDone).includes(TT_CLIENT_SECRET));
     const pubAnon = await fetch(`${BASE}/api/platforms/tiktok/publishes`);
@@ -581,10 +593,9 @@ async function integrationTests(): Promise<void> {
     mock.state.failReason = 'video_too_long';
     mock.state.publishId = 'publish_recon_failed';
     await fetch(`${BASE}/api/platforms/tiktok/publish`, { method: 'POST', headers: auth, body: JSON.stringify({ content: 'فشل متوقع', approved: true, videoUrl: 'https://example.invalid/fail.mp4', postMode: 'DIRECT_POST' }) });
-    await sleep(1600);
-    const histFail = await (await fetch(`${BASE}/api/platforms/tiktok/publishes`, { headers: auth })).json();
-    const failRec = (histFail.publishes || []).find((r: any) => r.providerPublishId === 'publish_recon_failed');
-    check('FAILED => failed بلا ادعاء تسليم', failRec?.state === 'failed' && failRec?.delivered === false);
+    lastId = () => 'publish_recon_failed';
+    const failRec = await waitForPublishRecord((r) => r.state === 'failed');
+    check('FAILED => failed بلا ادعاء تسليم', failRec?.state === 'failed' && failRec?.delivered === false, JSON.stringify(failRec));
     // نُعيد المزود إلى النجاح قبل بقية الاختبارات.
     mock.state.publishStatus = 'PUBLISH_COMPLETE';
     mock.state.publiclyAvailablePostId = 'video_post_id_9876543210';

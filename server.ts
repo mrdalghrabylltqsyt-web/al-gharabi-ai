@@ -727,6 +727,7 @@ import {
   normalizeDailyCheckpoint,
   phaseBlocksPublishing,
   RECOVERY_LIMITS,
+  recoveryAlreadyReportedFor,
   recoveryLeaseHeld,
   tryAcquireRecoveryLease,
   type DailyCheckpoint,
@@ -1626,6 +1627,11 @@ const watcherStateFlushQueue = new PendingFlushQueue<unknown>((key, value) => st
 // الإقلاع، فتُنتج فجوة ~90 ثانية عن flush المركزي تكسر خمول Neon. تُؤجَّل إلى نفس flush.
 const brainControlFlushQueue = new PendingFlushQueue<true>((_key, _value) => storageAdapter.write(STORAGE_KEY_CONTROL, buildControlState()));
 const renderUptimeState: RenderUptimeState = { month: null, hoursThisMonth: 0, lastAccruedAt: null, firstSeenAt: null, updatedAt: null };
+/**
+ * آخر لحظة محفوظة رُصدت فيها العملية حيّة قبل هذا الإقلاع (من لقطة عدّاد الحصة).
+ * دليل صريح على تشغيل خارج الجدول إن وقعت بعد إغلاق النافذة — لا يُفترض نوم كامل بلا دليل.
+ */
+let lastObservedAliveBeforeBoot: string | null = null;
 // قراءة رسمية اختيارية يسجّلها المالك من لوحة Render (لا API مجاني). لا تُختلق:
 // بلا تسجيل يبقى الرقم تقديرياً موسوماً `verification=estimated` ولا يُقدَّم كقياس.
 let renderOfficialReading: { month: string; hours: number; recordedAt: string } | null = null;
@@ -1947,6 +1953,8 @@ function buildDailyQuotaSnapshot(): QuotaSnapshot {
     renderLimitHours: FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours,
     renderBasis: render.basis === 'measured' ? 'measured' : 'estimated',
     noteAr: render.note,
+    // اللقطة تُحفظ في نقطة التفتيش ولا تُحدَّث بعدها، فطابعها يمنع قراءتها كرقم لحظي.
+    asOf: new Date().toISOString(),
   } as QuotaSnapshot;
 }
 
@@ -2194,6 +2202,12 @@ async function runMorningRecovery(trigger: string): Promise<{ ok: boolean; repor
   if (dailyRecoveryInFlight) return { ok: false, report: null, error: 'RECOVERY_IN_FLIGHT' };
   if (!isWithinActiveWindow(Date.now(), ACTIVE_WINDOW)) return { ok: false, report: null, error: 'OUTSIDE_ACTIVE_WINDOW' };
   if (!dailyCycleLoaded) return { ok: false, report: null, error: 'STATE_NOT_LOADED' };
+  // نوبة واحدة لكل نومة: إعادة تشغيل أثناء الاستئناف كانت تُنتج تقريراً وتنبيهات مكررة
+  // لنفس نقطة التفتيش. الهوية = آخر نقطة تفتيش، لا الوقت.
+  if (recoveryAlreadyReportedFor(dailyCycleState, dailyCycleState.lastQuiescedAt)) {
+    console.log('[daily-cycle] recovery skipped: already reported for this quiet window — no duplicate run/report');
+    return { ok: false, report: null, error: 'ALREADY_REPORTED' };
+  }
   dailyRecoveryInFlight = true;
   const startedMs = Date.now();
   let acquired = false;
@@ -2207,7 +2221,9 @@ async function runMorningRecovery(trigger: string): Promise<{ ok: boolean; repor
     acquired = true;
     dailyCycleState = {
       ...dailyCycleState,
-      recovery: { ...dailyCycleState.recovery, attempt: dailyCycleState.recovery.attempt + 1, startedAt: new Date().toISOString(), lastError: null },
+      // completedAt يُصفَّر مع كل نوبة: بقاء قيمة النوبة السابقة كان يُنتج تقريراً يقول
+      // «اكتمل» قبل «بدأ» (عُثر عليه في الإنتاج: اكتمال 2026-12-31 مقابل بدء 2027-01-01).
+      recovery: { ...dailyCycleState.recovery, attempt: dailyCycleState.recovery.attempt + 1, startedAt: new Date().toISOString(), completedAt: null, lastError: null },
     };
     await persistDailyCycle('recovery:lease');
 
@@ -2240,6 +2256,14 @@ async function runMorningRecovery(trigger: string): Promise<{ ok: boolean; repor
     if (catchUp.failedPlatforms.length) ownerActions.push(`تحقق من المنصات المتعذّرة: ${catchUp.failedPlatforms.join('، ')}.`);
     if (quotaMonthReset) ownerActions.push('تغيّر شهر الحصة أثناء الانقطاع: راجع أرقام Render/Neon من لوحة المزود.');
 
+    // وقت الاكتمال يُثبَّت **قبل** بناء التقرير كي يحمل التقرير مدة استعادة حقيقية
+    // (بدء → اكتمال) بدل قيمة نوبة سابقة أو قيمة غائبة.
+    const completedAtIso = new Date(nowMs).toISOString();
+    dailyCycleState = {
+      ...dailyCycleState,
+      recovery: { ...dailyCycleState.recovery, completedAt: completedAtIso },
+    };
+
     const report = buildMorningReport({
       nowMs,
       checkpoint: dailyCycleState,
@@ -2254,6 +2278,9 @@ async function runMorningRecovery(trigger: string): Promise<{ ok: boolean; repor
       quotaMonthReset,
       ownerActions,
       quiet: lastQuietInterval(nowMs, ACTIVE_WINDOW),
+      lastOffScheduleAliveAt: lastObservedAliveBeforeBoot,
+      // لقطة حقيقية من حالة تشغيل العقل — لا ادعاء أن العقل استأنف بلا دورة مسجّلة.
+      brainLastCycleAt: brainRuntimeState.lastCycleCompletedAt || null,
     });
 
     const reports = [...dailyCycleState.recovery.reports, report].slice(-RECOVERY_LIMITS.reportsKept);
@@ -2337,6 +2364,14 @@ async function onDailyWindowOpened(reason: string): Promise<void> {
   }
   await setDailyPhase('WAKING', `استيقاظ بعد انقطاع ${Math.round((Date.now() - quiescedMs) / 60000)} دقيقة (${reason}).`);
   const res = await runMorningRecovery(reason);
+  if (!res.ok && res.error === 'ALREADY_REPORTED') {
+    // إعادة تشغيل بعد استئناف منجز لنفس النومة: لا نوبة ثانية ولا تقرير ثانٍ.
+    const doneAt = dailyCycleState.recovery.lastReport?.generatedAt || new Date().toISOString();
+    dailyCycleState = { ...dailyCycleState, lastReconciledAt: doneAt };
+    await persistDailyCycle('recovery:already_reported');
+    await setDailyPhase('ACTIVE', 'استئناف هذه النومة أُنجز سابقاً (تقرير محفوظ لنفس نقطة التفتيش) — لا تكرار تقرير ولا نشر.');
+    return;
+  }
   if (!res.ok) console.warn(`[daily-cycle] morning recovery not completed: ${res.error}`);
 }
 
@@ -2388,6 +2423,11 @@ function applyFreeTierUsageSnapshot(raw: any): void {
   const ru = raw.renderUptime;
   if (ru && typeof ru === "object") {
     const migratedRu = migrateRenderUptime(ru);
+    // دليل «حياة العملية قبل هذا الإقلاع»: آخر لحظة رصدها عدّاد الحصة. يُقرأ **قبل** أي
+    // تحديث لاحق، ويُستعمل في التقرير الصباحي ليعلن تشغيلاً خارج الجدول بدل افتراض نوم كامل.
+    if (typeof migratedRu.lastAccruedAt === "string" && Number.isFinite(Date.parse(migratedRu.lastAccruedAt))) {
+      lastObservedAliveBeforeBoot = migratedRu.lastAccruedAt;
+    }
     renderUptimeState.month = migratedRu.month;
     renderUptimeState.hoursThisMonth = migratedRu.hoursThisMonth;
     renderUptimeState.lastAccruedAt = migratedRu.lastAccruedAt;
@@ -25779,6 +25819,13 @@ app.get("/api/health", (_req, res) => {
         unprocessedIntervalMinutes: view.unprocessedIntervalMinutes,
         recoveryStartedAt: view.recoveryStartedAt,
         recoveryCompletedAt: view.recoveryCompletedAt,
+        // الأرقام الأربعة منفصلة: نوم مخطّط · تأخر استيقاظ · مدة استعادة · تشغيل خارج الجدول.
+        wakeDelayMinutes: view.lastReport?.wakeDelayMinutes ?? null,
+        recoveryDurationSeconds: view.lastReport?.recoveryDurationSeconds ?? null,
+        verdict: view.lastReport?.verdict ?? null,
+        // حصة الدورة لقطة محفوظة وقت الاستئناف، لا قراءة لحظية — طابعها يفرقها عن
+        // `freeTierUsage.renderUptime` الحيّ في نفس الاستجابة.
+        quotaAsOf: view.quota?.asOf ?? null,
         pending: view.pending,
         quota: view.quota,
         lastReport: view.lastReport ? {
@@ -25791,6 +25838,12 @@ app.get("/api/health", (_req, res) => {
           unprocessedIntervalMinutes: view.lastReport.unprocessedIntervalMinutes,
           recoveryStartedAt: view.lastReport.recoveryStartedAt,
           recoveryCompletedAt: view.lastReport.recoveryCompletedAt,
+          recoveryDurationSeconds: view.lastReport.recoveryDurationSeconds,
+          wakeDelayMinutes: view.lastReport.wakeDelayMinutes,
+          verdict: view.lastReport.verdict,
+          verdictAr: view.lastReport.verdictAr,
+          offScheduleObservedUntil: view.lastReport.offScheduleObservedUntil,
+          offScheduleMinutes: view.lastReport.offScheduleMinutes,
           recovered: view.lastReport.recovered,
           pending: view.lastReport.pending,
           missedSchedules: view.lastReport.missedSchedules,

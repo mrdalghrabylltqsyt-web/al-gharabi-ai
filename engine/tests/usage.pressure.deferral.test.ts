@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { createFacebookMock, startFacebookMockServer } from './helpers/facebookMock';
 import { FREE_TIER_QUOTAS, RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS } from '../ops/freeTierUsage';
+import { paceAllowedPercent } from '../ops/quotaPacing';
 import { reserveFreePort } from './helpers/freePort';
 
 let passed = 0;
@@ -204,7 +205,16 @@ async function run(): Promise<void> {
       await login();
       group('5) ضغط < 80%: لا تأجيل، الحالة طبيعية');
       const h = await (await fetch(`${BASE}/api/health`)).json();
-      check('pressure.level = normal', h?.freeTierUsage?.pressure?.level === 'normal', JSON.stringify(h?.freeTierUsage?.pressure));
+      // الإيقاع يوزّع الحصة على الشهر، وهامش مركز الاستعادة الثابت (60 ساعة = 8%) وحده
+      // يتجاوز المسموح في أول أيام الشهر. فالحكم «normal» ممكن بالتقويم لا بالسلوك؛
+      // في أول الشهر نتحقق من الثابت السلوكي (لا تأجيل بتقدير غير متحقق) بلا ادعاء normal.
+      const allowanceFloorPercent = (RENDER_RECOVERY_CENTER_ALLOWANCE_HOURS / FREE_TIER_QUOTAS.renderWorkspaceMonthlyHours) * 100;
+      const paceAllowsNormal = paceAllowedPercent(Date.now(), 'month_utc') > allowanceFloorPercent + 3;
+      if (paceAllowsNormal) {
+        check('pressure.level = normal', h?.freeTierUsage?.pressure?.level === 'normal', JSON.stringify(h?.freeTierUsage?.pressure));
+      } else {
+        check('أول الشهر: التصنيف من الإيقاع لا العتبة — لا تأجيل بتقدير غير متحقق', h?.freeTierUsage?.pressure?.gateBasis === 'estimated' && h?.freeTierUsage?.pressure?.estimateOnlyCritical === true, JSON.stringify({ gateBasis: h?.freeTierUsage?.pressure?.gateBasis, level: h?.freeTierUsage?.pressure?.level }));
+      }
       check('pressure.deferNonCritical = false', h?.freeTierUsage?.pressure?.deferNonCritical === false);
       check('pressure.deferIngest = false', h?.freeTierUsage?.pressure?.deferIngest === false);
       check('cycleHealth.healthy صحيح (لا دورات فائتة في إقلاع نظيف)', h?.cycleHealth?.healthy === true, JSON.stringify(h?.cycleHealth));
