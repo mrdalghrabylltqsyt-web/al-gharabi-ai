@@ -42,6 +42,9 @@ export const DailyCyclePanel: React.FC<Props> = ({ dc, now, busy, onRecover }) =
   const plannedQuiet = Number(dc.plannedQuietMinutes) > 0 ? `${dc.plannedQuietMinutes} دقيقة` : null;
   const quietWin = dc.quietWindow || null;
   const unprocessed = Number.isFinite(Number(dc.unprocessedIntervalMinutes)) ? `${dc.unprocessedIntervalMinutes} دقيقة` : null;
+  const wakeDelay = report && Number.isFinite(Number(report.wakeDelayMinutes)) ? Number(report.wakeDelayMinutes) : null;
+  const recoverySecs = report && Number.isFinite(Number(report.recoveryDurationSeconds)) ? Number(report.recoveryDurationSeconds) : null;
+  const offSchedule = report && Number.isFinite(Number(report.offScheduleMinutes)) ? Number(report.offScheduleMinutes) : null;
   return (
     <div aria-label="نافذة العمل والاستئناف الصباحي" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
@@ -60,7 +63,10 @@ export const DailyCyclePanel: React.FC<Props> = ({ dc, now, busy, onRecover }) =
         آخر نقطة تفتيش: {stamp(dc.lastQuiescedAt)} · البدء المتحقق: {stamp(dc.lastWakeVerifiedAt)}
         {' '}· فجوة آخر نقطة تفتيش ← الاستيقاظ: {offline} (ليست كامل النافذة الهادئة)
         {plannedQuiet ? <div style={{ color: '#93A1C3' }}>النافذة الهادئة المخطّطة: {plannedQuiet}{quietWin ? ` (${stamp(quietWin.startAt)} → ${stamp(quietWin.endAt)})` : ''}{unprocessed ? ` · الفترة غير المعالجة: ${unprocessed}` : ''}</div> : null}
-        {(dc.recoveryStartedAt || dc.recoveryCompletedAt) ? <div style={{ color: '#93A1C3' }}>بدأ الاستئناف: {stamp(dc.recoveryStartedAt)} · اكتمل: {stamp(dc.recoveryCompletedAt)}</div> : null}
+        {(dc.recoveryStartedAt || dc.recoveryCompletedAt) ? <div style={{ color: '#93A1C3' }}>بدأ الاستئناف: {stamp(dc.recoveryStartedAt)} · اكتمل: {stamp(dc.recoveryCompletedAt)}{recoverySecs != null ? ` (${recoverySecs} ثانية)` : ''}</div> : null}
+        {wakeDelay != null ? <div style={{ color: wakeDelay > 0 ? '#FBBF24' : '#6EE7B7' }}>{wakeDelay > 0 ? `تأخر الاستيقاظ: ${wakeDelay} دقيقة بعد نهاية النافذة الهادئة` : 'الاستيقاظ في موعده: بلا تأخر'}</div> : null}
+        {report?.verdictAr ? <div style={{ color: '#93A1C3' }}>الحكم: {report.verdictAr}</div> : null}
+        {offSchedule != null ? <div style={{ color: '#FBBF24' }}>تشغيل خارج الجدول: رُصدت العملية حيّة حتى {stamp(report?.offScheduleObservedUntil)} ({offSchedule} دقيقة بعد بدء النوم) — تُحتسب ضمن الساعات الملاحَظة.</div> : null}
         {dc.blocksPublishing ? <div style={{ color: '#FBBF24' }}>⏳ النشر الخارجي محجوب الآن أثناء الاستئناف (لا نشر بلا موافقة ولا اندفاع عند الاستيقاظ).</div> : null}
         {dc.leaseHeld ? <div style={{ color: '#93A1C3' }}>قفل استئناف حيّ (يمنع تشغيلاً مزدوجاً).</div> : null}
         {dc.recovery?.lastError ? <div style={{ color: '#F87171' }}>آخر خطأ استئناف: {dc.recovery.lastError}</div> : null}

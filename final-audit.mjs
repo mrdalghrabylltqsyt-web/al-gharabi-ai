@@ -3803,6 +3803,55 @@ add('watcher-advisory-not-authority',
       && srv.includes('morningReportLinesAr(report)');
   })(), 'التقرير الصباحي يُبنى من عدّادات حقيقية (لا أرقام ثابتة) ويُرسل عبر طابور المالك القائم');
 
+  // حادثة 2027-01-01 (الإنتاج): التقرير الصباحي أعلن «اكتمل: 2026-12-31» مع «بدأ: 2027-01-01»،
+  // ولم يفصل تأخر الاستيقاظ (14.6 دقيقة) عن النوم المخطّط (540)، ولم يُعلن أن العملية كانت
+  // حيّة داخل النافذة الهادئة. الفحوص تمنع عودة الأربعة.
+  add('daily-cycle-report-no-stale-completion', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const srv = read('server.ts');
+    return src.includes('recoveryDoneRawMs >= recoveryStartMs')
+      && src.includes('const recoveryCompletedAt = Number.isFinite(recoveryDoneMs)')
+      && /startedAt: new Date\(\)\.toISOString\(\), completedAt: null/.test(srv)
+      && srv.includes('const completedAtIso = new Date(nowMs).toISOString();');
+  })(), 'التقرير لا يعرض اكتمالاً أقدم من البدء: تصفير مع كل نوبة + رفض البقايا المحفوظة');
+
+  add('daily-cycle-report-wake-delay-separated', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const srv = read('server.ts');
+    return src.includes('export const WAKE_DELAY_TOLERANCE_MINUTES')
+      && src.includes('wakeDelayMinutes')
+      && src.includes('MORNING_VERDICT_LABELS_AR')
+      && src.includes("'wake_delayed'")
+      && src.includes('recoveryDurationSeconds')
+      && srv.includes('wakeDelayMinutes: view.lastReport.wakeDelayMinutes')
+      && read('src/components/live/DailyCyclePanel.tsx').includes('تأخر الاستيقاظ');
+  })(), 'أربعة أرقام منفصلة: نوم مخطّط · تأخر استيقاظ · مدة استعادة · حكم صريح (لا رقم واحد مضلّل)');
+
+  add('daily-cycle-recovery-single-run-per-sleep', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const srv = read('server.ts');
+    return src.includes('export function recoveryAlreadyReportedFor')
+      && src.includes('r.shutdownAt === shutdownAt')
+      && srv.includes('recoveryAlreadyReportedFor(dailyCycleState, dailyCycleState.lastQuiescedAt)')
+      && srv.includes("res.error === 'ALREADY_REPORTED'");
+  })(), 'نوبة استئناف واحدة لكل نومة: إعادة التشغيل أثناءها لا تُنتج تقريراً/تنبيهاً مكرراً');
+
+  add('daily-cycle-off-schedule-declared', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const srv = read('server.ts');
+    return src.includes('offScheduleMinutes')
+      && src.includes('OFF_SCHEDULE_MIN_MINUTES')
+      && srv.includes('lastObservedAliveBeforeBoot = migratedRu.lastAccruedAt')
+      && srv.includes('lastOffScheduleAliveAt: lastObservedAliveBeforeBoot');
+  })(), 'تشغيل خارج الجدول يُعلن بدليل (لقطة حصة محفوظة) بدل تقديم النوم المخطّط كله انقطاعاً');
+
+  add('daily-cycle-report-brain-evidence', (() => {
+    const src = read('engine/ops/dailyCycle.ts');
+    const srv = read('server.ts');
+    return src.includes('brainCycleAfterWake') && src.includes('لا دليل على دورة بعد الاستيقاظ')
+      && srv.includes('brainLastCycleAt: brainRuntimeState.lastCycleCompletedAt || null');
+  })(), 'حالة العقل المركزي في التقرير من وقت دورة حقيقي — لا ادعاء استئناف بلا دليل');
+
   add('daily-cycle-quiet-hours-no-night-wake', (() => {
     const ka = read('.github/workflows/keep-alive.yml');
     const drift = read('.github/workflows/deploy-drift-watchdog.yml');
